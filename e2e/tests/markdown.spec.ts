@@ -1,5 +1,5 @@
 import { test, expect } from '../fixtures/weaver';
-import { writeFileSync } from 'fs';
+import { readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 
 // loom's Markdown rendering pipeline (MarkdownView + markdown.ts): GFM
@@ -38,9 +38,15 @@ test.describe('rich markdown rendering', () => {
   test('renders GFM, code, an inline image, and a mermaid diagram', async ({ page, weaver }) => {
     const session = await weaver.seedSession({ goal: 'write docs', name: 'md-preview' });
 
-    // The image the doc references lives in the worktree; inline images resolve
-    // against the session's raw-bytes endpoint regardless of the hosting view.
-    writeFileSync(join(session.work_dir, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    // The image the doc references lives in the worktree; inline images
+    // resolve against the session's image endpoint regardless of the hosting
+    // view. Real PNG bytes — a truncated stub would now degrade to the
+    // fallback card (MarkdownImage swaps out an <img> whose load fails), and
+    // the point here is a source that resolves *and* displays.
+    writeFileSync(
+      join(session.work_dir, 'shot.png'),
+      readFileSync(join(__dirname, '../../crates/loom/frontend/src/favicon-32.png')),
+    );
     await weaver.writeArtifact(session, 'design', DOC, { title: 'Design Doc' });
 
     await page.goto(`${weaver.baseUrl}/s/${session.id}/artifacts/design`);
@@ -73,10 +79,11 @@ test.describe('rich markdown rendering', () => {
     const localLink = body.locator('a', { hasText: 'local doc' });
     await expect(localLink).not.toHaveAttribute('target', '_blank');
 
-    // The relative image resolves to the session's raw-bytes endpoint.
+    // The relative image resolves to the session's image endpoint — the
+    // sniffed, raster-only download — regardless of the hosting view.
     await expect(body.locator('img')).toHaveAttribute(
       'src',
-      new RegExp(`/api/sessions/raw\\?session=${session.id}&path=shot\\.png$`),
+      new RegExp(`/api/sessions/image\\?session=${session.id}&path=shot\\.png$`),
     );
 
     // The mermaid block is rendered to an SVG. Its bundle is lazy-loaded and the

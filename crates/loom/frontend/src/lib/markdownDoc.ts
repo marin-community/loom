@@ -16,8 +16,8 @@ import type { IssueRefStatus } from '../types';
 
 /** The props both surfaces share (each may carry more). */
 export interface MarkdownDocProps {
-  /** Session id — resolves relative images to the raw-bytes endpoint and builds
-   *  `artifact:` deep links. */
+  /** Session id — resolves relative images to the session's image endpoint and
+   *  builds `artifact:` deep links. */
   id: string;
   /** Repo-relative path of the markdown (its directory anchors images). */
   path: string;
@@ -63,7 +63,9 @@ export function useMarkdownDoc(
         loadSanitizer(),
       ]);
       if (mine !== runId) return;
-      ctx.value = { ...renderContext(), sanitize };
+      // The sanitiser resolves raw-HTML `<img src>` against this document's
+      // context, so HTML islands fetch from the same endpoints as token images.
+      ctx.value = { ...renderContext(), sanitize: (html) => sanitize(html, renderContext()) };
       tokens.value = toks;
       error.value = '';
       await nextTick();
