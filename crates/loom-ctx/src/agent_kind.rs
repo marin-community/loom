@@ -19,11 +19,17 @@ pub enum BuiltinAgentKind {
     Codex,
     OpenCode,
     CursorAgent,
+    Antigravity,
 }
 
 impl BuiltinAgentKind {
-    pub const ALL: [BuiltinAgentKind; 4] =
-        [Self::Claude, Self::Codex, Self::OpenCode, Self::CursorAgent];
+    pub const ALL: [BuiltinAgentKind; 5] = [
+        Self::Claude,
+        Self::Codex,
+        Self::OpenCode,
+        Self::CursorAgent,
+        Self::Antigravity,
+    ];
 
     /// The wire id — what a session's `agent_kind` column and the picker store.
     pub fn as_str(self) -> &'static str {
@@ -32,6 +38,7 @@ impl BuiltinAgentKind {
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
             Self::CursorAgent => "cursor-agent",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -71,7 +78,7 @@ pub fn auto_approves_permissions_for(kind: Option<BuiltinAgentKind>, mode: &str)
         // bypass posture is a no-prompt mode in that vocabulary.
         Some(BuiltinAgentKind::CursorAgent) => mode.trim() == "bypassPermissions",
         // Opencode prompts per its own permission config in both of its modes.
-        Some(BuiltinAgentKind::OpenCode) => false,
+        Some(BuiltinAgentKind::OpenCode | BuiltinAgentKind::Antigravity) => false,
         _ => auto_approves_permissions(mode),
     }
 }
@@ -124,6 +131,13 @@ pub fn acp_mode_for(kind: BuiltinAgentKind, mode: &str) -> Option<&'static str> 
             "acceptEdits" => "acceptEdits",
             "plan" => "plan",
             "bypassPermissions" => "bypassPermissions",
+            _ => return None,
+        }),
+        BuiltinAgentKind::Antigravity => Some(match mode {
+            "" | "auto" => "auto",
+            "default" => "default",
+            "acceptEdits" | "accept-edits" => "accept-edits",
+            "plan" => "plan",
             _ => return None,
         }),
     }
@@ -218,6 +232,10 @@ mod tests {
             ),
             (BuiltinAgentKind::OpenCode, &["build", "plan"]),
             (BuiltinAgentKind::CursorAgent, &["agent", "plan", "ask"]),
+            (
+                BuiltinAgentKind::Antigravity,
+                &["auto", "default", "accept-edits", "plan"],
+            ),
         ];
         for (kind, ids) in native {
             for id in *ids {

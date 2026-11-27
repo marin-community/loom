@@ -202,6 +202,11 @@ pub async fn credential_fingerprint(db: &Db, harness: &str) -> String {
         "opencode" => &["OPENCODE_CONFIG_CONTENT"],
         "claude" => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
         "codex" => &["OPENAI_API_KEY"],
+        "antigravity" => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+        ],
         _ => &[],
     };
     let stored = crate::agent_env::pairs(db).await.unwrap_or_default();
