@@ -566,12 +566,7 @@ impl GithubApp {
         }
         let jwt = self.current_jwt().await?;
         let fresh = self
-            .fetch_installation_token(
-                &jwt,
-                installation_id,
-                &[],
-                RepositoryTokenPermissions::Write,
-            )
+            .fetch_installation_token(&jwt, installation_id, None)
             .await?;
         tracing::info!(
             installation = installation_id,
@@ -746,8 +741,7 @@ impl GithubApp {
         &self,
         jwt: &str,
         installation_id: i64,
-        repositories: &[String],
-        permissions: RepositoryTokenPermissions,
+        scope: Option<(&[String], RepositoryTokenPermissions)>,
     ) -> Result<CachedToken> {
         let url = format!(
             "{}/app/installations/{}/access_tokens",
@@ -759,7 +753,7 @@ impl GithubApp {
             .header(reqwest::header::ACCEPT, GH_ACCEPT)
             .header("X-GitHub-Api-Version", GH_API_VERSION)
             .bearer_auth(jwt);
-        if !repositories.is_empty() {
+        if let Some((repositories, permissions)) = scope {
             let permissions = match permissions {
                 RepositoryTokenPermissions::Write => serde_json::json!({
                     "actions": "write",
@@ -842,7 +836,7 @@ impl GithubApp {
         let names = slugs.into_iter().map(|slug| slug.name).collect::<Vec<_>>();
         let jwt = self.current_jwt().await?;
         let fresh = self
-            .fetch_installation_token(&jwt, installation_id, &names, permissions)
+            .fetch_installation_token(&jwt, installation_id, Some((&names, permissions)))
             .await?;
         let token = fresh.token.clone();
         self.tokens
