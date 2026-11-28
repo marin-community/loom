@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sqlx::FromRow;
 use tokio::task::JoinSet;
 use weaver_api::{operations::runs::create::Input, RunView};
@@ -65,23 +64,54 @@ async fn rules(db: &Db) -> Result<Vec<Rule>> {
     .map_err(anyhow::Error::msg)
 }
 
-fn delivery_from_payload(payload: &Value) -> Option<Delivery> {
-    let repository_id = payload["repository"]["id"].as_i64()?;
-    let number = payload["number"].as_i64()?;
-    let pull = &payload["pull_request"];
-    if number <= 0
-        || pull["draft"].as_bool()?
-        || pull["head"]["repo"]["id"].as_i64()? != repository_id
-    {
-        return None;
+// Decode only the fixed fields used by the rule matcher. GitHub includes
+// other fields in the envelope and can add more without a schema change here.
+#[derive(Deserialize)]
+struct PullRequestDelivery {
+    repository: PullRequestRepository,
+    number: i64,
+    action: String,
+    pull_request: PullRequestFields,
+    label: Option<LabelFields>,
+}
+
+#[derive(Deserialize)]
+struct PullRequestFields {
+    draft: bool,
+    head: HeadFields,
+}
+
+#[derive(Deserialize)]
+struct HeadFields {
+    repo: Option<RepositoryId>,
+}
+
+#[derive(Deserialize)]
+struct RepositoryId {
+    id: i64,
+}
+
+#[derive(Deserialize)]
+struct LabelFields {
+    name: String,
+}
+
+impl PullRequestDelivery {
+    fn into_delivery(self) -> Option<Delivery> {
+        if self.number <= 0
+            || self.pull_request.draft
+            || self.pull_request.head.repo?.id != self.repository.id
+        {
+            return None;
+        }
+        Some(Delivery {
+            repository_id: self.repository.id,
+            repository: self.repository.full_name,
+            number: self.number,
+            action: self.action,
+            label: self.label.map(|label| label.name),
+        })
     }
-    Some(Delivery {
-        repository_id,
-        repository: payload["repository"]["full_name"].as_str()?.to_string(),
-        number,
-        action: payload["action"].as_str()?.to_string(),
-        label: payload["label"]["name"].as_str().map(str::to_string),
-    })
 }
 
 /// Store the PR identity and event action needed to resolve the current head.
@@ -89,14 +119,14 @@ pub(super) async fn enqueue(db: &Db, id: &str, body: &[u8]) -> Result<bool> {
     if body.len() > MAX_WEBHOOK_BODY_BYTES {
         bail!("GitHub webhook body exceeds the pull request payload limit");
     }
-    let payload: Value = match serde_json::from_slice(body) {
+    let payload: PullRequestDelivery = match serde_json::from_slice(body) {
         Ok(payload) => payload,
         Err(error) => {
             tracing::warn!(delivery = id, %error, "invalid pull request webhook");
             return Ok(false);
         }
     };
-    let Some(delivery) = delivery_from_payload(&payload) else {
+    let Some(delivery) = payload.into_delivery() else {
         return Ok(false);
     };
     if !rules(db).await?.iter().any(|rule| delivery.matches(rule)) {

@@ -112,7 +112,13 @@ struct CachedToken {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TokenScope {
     Installation(i64),
-    Repositories(Vec<String>),
+    Repositories(Vec<String>, RepositoryTokenPermissions),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RepositoryTokenPermissions {
+    Write,
+    PullRequest,
 }
 
 impl CachedToken {
@@ -560,7 +566,12 @@ impl GithubApp {
         }
         let jwt = self.current_jwt().await?;
         let fresh = self
-            .fetch_installation_token(&jwt, installation_id, &[])
+            .fetch_installation_token(
+                &jwt,
+                installation_id,
+                &[],
+                RepositoryTokenPermissions::Write,
+            )
             .await?;
         tracing::info!(
             installation = installation_id,
@@ -736,6 +747,7 @@ impl GithubApp {
         jwt: &str,
         installation_id: i64,
         repositories: &[String],
+        permissions: RepositoryTokenPermissions,
     ) -> Result<CachedToken> {
         let url = format!(
             "{}/app/installations/{}/access_tokens",
@@ -748,15 +760,22 @@ impl GithubApp {
             .header("X-GitHub-Api-Version", GH_API_VERSION)
             .bearer_auth(jwt);
         if !repositories.is_empty() {
-            request = request.json(&serde_json::json!({
-                "repositories": repositories,
-                "permissions": {
+            let permissions = match permissions {
+                RepositoryTokenPermissions::Write => serde_json::json!({
                     "actions": "write",
                     "contents": "write",
                     "issues": "write",
                     "pull_requests": "write",
                     "workflows": "write"
-                }
+                }),
+                RepositoryTokenPermissions::PullRequest => serde_json::json!({
+                    "contents": "read",
+                    "pull_requests": "write"
+                }),
+            };
+            request = request.json(&serde_json::json!({
+                "repositories": repositories,
+                "permissions": permissions,
             }));
         }
         let resp = request
@@ -785,9 +804,12 @@ impl GithubApp {
         self.installation_token(installation_id).await
     }
 
-    /// Mint a token constrained to the named repositories and the fixed write
-    /// policy used by session profiles, including Actions and workflow files.
-    pub async fn token_for_repositories(&self, repositories: &[String]) -> Result<String> {
+    /// Mint a token constrained to the named repositories and permission scope.
+    pub async fn token_for_repositories(
+        &self,
+        repositories: &[String],
+        permissions: RepositoryTokenPermissions,
+    ) -> Result<String> {
         if repositories.is_empty() {
             bail!("GitHub repository allowlist is empty");
         }
@@ -801,8 +823,10 @@ impl GithubApp {
         if slugs.iter().any(|slug| slug.owner != owner) {
             bail!("GitHub repository allowlist must use one owner");
         }
-        let scope =
-            TokenScope::Repositories(slugs.iter().map(crate::repo::RepoSlug::slug).collect());
+        let scope = TokenScope::Repositories(
+            slugs.iter().map(crate::repo::RepoSlug::slug).collect(),
+            permissions,
+        );
         if let Some(token) = self.cached_token(&scope) {
             return Ok(token);
         }
@@ -818,7 +842,7 @@ impl GithubApp {
         let names = slugs.into_iter().map(|slug| slug.name).collect::<Vec<_>>();
         let jwt = self.current_jwt().await?;
         let fresh = self
-            .fetch_installation_token(&jwt, installation_id, &names)
+            .fetch_installation_token(&jwt, installation_id, &names, permissions)
             .await?;
         let token = fresh.token.clone();
         self.tokens
@@ -1541,23 +1565,43 @@ MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBALB1n9OQb2v0gQ0F0G0t0Q0G0t0Q0G0t
             "marin-community/vllm".to_string(),
         ];
 
-        app.token_for_repositories(&repositories).await.unwrap();
-        app.token_for_repositories(&repositories).await.unwrap();
+        app.token_for_repositories(&repositories, RepositoryTokenPermissions::Write)
+            .await
+            .unwrap();
+        app.token_for_repositories(&repositories, RepositoryTokenPermissions::Write)
+            .await
+            .unwrap();
 
-        assert_eq!(mock.token_mints.load(Ordering::SeqCst), 1);
-        assert_eq!(mock.installation_lookups.load(Ordering::SeqCst), 2);
+        app.token_for_repositories(&repositories, RepositoryTokenPermissions::PullRequest)
+            .await
+            .unwrap();
+        app.token_for_repositories(&repositories, RepositoryTokenPermissions::PullRequest)
+            .await
+            .unwrap();
+
+        assert_eq!(mock.token_mints.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.installation_lookups.load(Ordering::SeqCst), 4);
         assert_eq!(
             mock.token_requests.lock().unwrap().as_slice(),
-            &[json!({
-                "repositories": ["marin", "vllm"],
-                "permissions": {
-                    "actions": "write",
-                    "contents": "write",
-                    "issues": "write",
-                    "pull_requests": "write",
-                    "workflows": "write"
-                }
-            })]
+            &[
+                json!({
+                    "repositories": ["marin", "vllm"],
+                    "permissions": {
+                        "actions": "write",
+                        "contents": "write",
+                        "issues": "write",
+                        "pull_requests": "write",
+                        "workflows": "write"
+                    }
+                }),
+                json!({
+                    "repositories": ["marin", "vllm"],
+                    "permissions": {
+                        "contents": "read",
+                        "pull_requests": "write"
+                    }
+                })
+            ]
         );
     }
 

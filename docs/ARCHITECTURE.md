@@ -1290,7 +1290,10 @@ single-owner. The `gh` wrapper translates the selected mode into the stock
 CLI's native authentication contract for each invocation. In broker mode every
 invocation asks Loom for a current token, so long-running programs can make
 calls beyond GitHub's one-hour installation-token lifetime without managing the
-credential themselves.
+credential themselves. The deployment setting
+`github.pull_request_token_profiles` lists profiles whose brokered tokens
+grant read access to repository contents and write access to pull requests.
+The cache keys include the selected permission scope.
 
 In Codex ACP `agent` mode, Loom also allows `github.com` and `api.github.com`
 through the sandbox network proxy when the session uses `broker` or `direct`

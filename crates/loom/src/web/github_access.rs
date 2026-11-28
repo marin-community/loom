@@ -12,6 +12,8 @@ use weaver_api::operations::permissions as permission_operations;
 use weaver_api::operations::sessions as session_operations;
 use weaver_api::SessionGithubAccessView;
 
+use crate::github_app::RepositoryTokenPermissions;
+
 use super::operations::OperationContext;
 use super::{require_session, ApiResult, AppError, AppState};
 
@@ -65,7 +67,7 @@ pub(super) async fn validate_github_write(st: &AppState, repository: &str) -> Ap
             "GitHub App credential is unavailable",
         ));
     }
-    app.token_for_repositories(&repositories)
+    app.token_for_repositories(&repositories, RepositoryTokenPermissions::Write)
         .await
         .map_err(|error| {
             AppError::new(
