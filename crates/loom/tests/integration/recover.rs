@@ -3,7 +3,9 @@
 //! of the terminal `archived` state and into the live fleet — structured like
 //! adopting an orphaned session, but starting from a torn-down worktree.
 
+use std::future::Future;
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::json;
 use serial_test::serial;
@@ -544,11 +546,12 @@ async fn reconciliation_finishes_an_abandoned_archive_without_a_restart() {
         .unwrap();
 }
 
-/// A transition this process still owns is live work: a concurrent archive must
-/// keep refusing it rather than tearing down a session mid-operation.
+/// A marker stamped by this live server is abandoned too when its operation was
+/// dropped: nothing holds the lifecycle lock while the marker sits there. A
+/// person must be able to archive such a session without a server restart.
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn archive_still_refuses_a_transition_owned_by_this_server() {
+async fn archive_takes_over_a_marker_left_by_a_dropped_operation() {
     let ts = TestServer::start().await;
     let client = &ts.client;
 
@@ -566,13 +569,141 @@ async fn archive_still_refuses_a_transition_owned_by_this_server() {
             .unwrap()
     );
 
-    let error = client
+    client
         .post("/api/sessions/archive", json!({ "session": id }))
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("already archiving"), "{error}");
+        .unwrap();
 
-    loom::session::clear_transition(&ts.state.db, &id, "archiving")
+    let detail = client
+        .post("/api/sessions/get", json!({ "session": id }))
+        .await
+        .unwrap();
+    assert_eq!(detail["status"], "archived");
+    assert!(detail["transition"].is_null(), "{detail}");
+
+    client
+        .post("/api/sessions/delete", json!({ "session": id }))
+        .await
+        .unwrap();
+}
+
+/// The same take-over releases an `adopting` marker left by a dropped adopt, so
+/// retrying the operation recovers the session instead of refusing until the
+/// server restarts.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_takes_over_its_own_abandoned_marker() {
+    let ts = TestServer::start().await;
+    let client = &ts.client;
+
+    let sess = client
+        .post(
+            "/api/sessions/launch",
+            json!({ "goal": "stuck adopting", "cwd": ts.cwd(), "agent": "shell" }),
+        )
+        .await
+        .unwrap();
+    let id = sess["id"].as_str().unwrap().to_string();
+    let term = sess["term_session"].as_str().unwrap().to_string();
+    backend::kill_session(&term).await.unwrap();
+    client
+        .post(
+            "/api/sessions/update",
+            json!({ "session": id, "status": "error" }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        loom::session::begin_transition(&ts.state.db, &id, "adopting", "Resuming agent")
+            .await
+            .unwrap()
+    );
+
+    let adopted = client
+        .post("/api/sessions/adopt", json!({ "session": id }))
+        .await
+        .unwrap();
+    assert!(adopted["transition"].is_null(), "{adopted}");
+    assert_ne!(adopted["status"], "orphaned", "{adopted}");
+
+    client
+        .post("/api/sessions/archive", json!({ "session": id }))
+        .await
+        .unwrap();
+    client
+        .post("/api/sessions/delete", json!({ "session": id }))
+        .await
+        .unwrap();
+}
+
+/// Dropping the caller's future — what a disconnected request handler does —
+/// must not cancel the adoption. The operation is handed to a server-owned task
+/// before its first suspension point, so abandoning that future leaves the task
+/// running instead of stranding an `adopting` marker this process cannot tell
+/// apart from live work.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_survives_a_dropped_caller() {
+    let ts = TestServer::start().await;
+    let client = &ts.client;
+
+    let sess = client
+        .post(
+            "/api/sessions/launch",
+            json!({ "goal": "adopt after disconnect", "cwd": ts.cwd(), "agent": "shell" }),
+        )
+        .await
+        .unwrap();
+    let id = sess["id"].as_str().unwrap().to_string();
+    let term = sess["term_session"].as_str().unwrap().to_string();
+    backend::kill_session(&term).await.unwrap();
+    client
+        .post(
+            "/api/sessions/update",
+            json!({ "session": id, "status": "error" }),
+        )
+        .await
+        .unwrap();
+
+    let (session, branch) = loom::session::with_branch(&ts.state.db, &id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Holding the lifecycle lock keeps the spawned task from finishing, so the
+    // future is dropped while the operation is still in flight.
+    let lifecycle = loom::runtime::LIFECYCLE_LOCK.lock().await;
+    {
+        let adopt = loom::lifecycle::adopt(&ts.state, &session, &branch);
+        tokio::pin!(adopt);
+        // One poll spawns the server-owned task and parks on its result; leaving
+        // this block then drops the future, exactly as a closed connection does.
+        let parked =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(adopt.as_mut().poll(cx))).await;
+        assert!(
+            parked.is_pending(),
+            "adopt must hand off and park while the lock is held: {parked:?}"
+        );
+    }
+    drop(lifecycle);
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let session = loom::session::get(&ts.state.db, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            if session.lifecycle_transition.is_none() && session.status != "error" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("adoption should finish after its request disconnects");
+
+    client
+        .post("/api/sessions/archive", json!({ "session": id }))
         .await
         .unwrap();
     client

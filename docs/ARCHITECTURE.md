@@ -968,10 +968,15 @@ flight. REST detail/summary views expose these as `transition`; the SPA shows
 the stage and suppresses lifecycle actions until completion. Transition claims
 are atomic across overlapping server generations. A marker whose owner process
 is gone, or that has outlived `TRANSITION_STALE_SECS`, is abandoned: startup
-reconciles it before normal supervisor inventory runs, the monitor reconciles it
-again on the retention cadence, and a user-driven archive or recovery takes it
-over rather than refusing. A live marker still refuses concurrent operations, so
-a draining generation keeps its in-flight teardown.
+reconciles it before normal supervisor inventory runs, and the monitor
+reconciles it again on the retention cadence. Those passes judge the marker
+alone, so a marker this very process stamped is never stale to them: only an
+operation that holds the lifecycle lock takes over a marker its own process
+left behind, because every owner holds that lock for the marker's whole life
+and a cancelled request or panicked operation drops the lock without clearing
+the marker it published. Another generation's marker keeps the owner-pid rule,
+so a draining server still refuses concurrent transitions and finishes its
+in-flight teardown.
 
 **Retention and automation lifecycle.** Ordinary interactive sessions inherit a
 ten-day idle archive policy (`864000` seconds); a profile override is stamped

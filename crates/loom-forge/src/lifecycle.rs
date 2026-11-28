@@ -455,6 +455,10 @@ fn owner_pid_alive(pid: Option<i64>) -> bool {
 }
 
 /// Whether this session's transition marker is abandoned and may be taken over.
+///
+/// This judges the marker alone, so it is safe without
+/// [`crate::runtime::LIFECYCLE_LOCK`]: a marker stamped by this process may
+/// still belong to live work.
 pub fn transition_abandoned(session: &Session) -> bool {
     session.lifecycle_transition.is_some()
         && transition_is_stale(
@@ -466,6 +470,21 @@ pub fn transition_abandoned(session: &Session) -> bool {
         )
 }
 
+/// Whether this session's marker is abandoned, as judged by a caller holding
+/// [`crate::runtime::LIFECYCLE_LOCK`].
+///
+/// Every operation that publishes a transition holds that lock for the marker's
+/// whole life, so a marker this process stamped and still finds while holding
+/// the lock has no live owner: a cancelled request or a panicked operation drops
+/// its future, and with it the lock, without clearing the marker it published. A
+/// marker from another process keeps the [`transition_abandoned`] rule, so an
+/// overlapping server generation still drains its own in-flight teardown.
+pub fn transition_abandoned_locked(session: &Session) -> bool {
+    transition_abandoned(session)
+        || (session.lifecycle_transition.is_some()
+            && session.lifecycle_transition_owner_pid == Some(i64::from(std::process::id())))
+}
+
 /// Release an abandoned transition marker so a new operation can run, and return
 /// the refreshed row. A live transition is left alone — the caller's
 /// [`require_no_transition`] refuses against it as usual.
@@ -474,7 +493,18 @@ pub fn transition_abandoned(session: &Session) -> bool {
 /// committing its status locks the session out of both archive and adopt until
 /// the server restarts.
 pub async fn release_abandoned_transition(db: &Db, session: &Session) -> Result<Session> {
-    if !transition_abandoned(session) {
+    release_transition_marker(db, session, transition_abandoned(session)).await
+}
+
+/// [`release_abandoned_transition`] for a caller holding
+/// [`crate::runtime::LIFECYCLE_LOCK`]: a marker this process stamped is
+/// abandoned even when the pid is still alive.
+pub async fn release_abandoned_transition_locked(db: &Db, session: &Session) -> Result<Session> {
+    release_transition_marker(db, session, transition_abandoned_locked(session)).await
+}
+
+async fn release_transition_marker(db: &Db, session: &Session, abandoned: bool) -> Result<Session> {
+    if !abandoned {
         return Ok(session.clone());
     }
     let transition = session
@@ -573,7 +603,7 @@ pub async fn archive_locked(
     tracing::info!(session = %session.id, branch = %branch.id, "archiving session");
     // A person archiving a session is asking for it to go away; an abandoned
     // marker from a dead operation must not be able to refuse that forever.
-    let refreshed = release_abandoned_transition(&st.db, session).await?;
+    let refreshed = release_abandoned_transition_locked(&st.db, session).await?;
     let session = &refreshed;
     if session.status == "archived" {
         // A row is reached twice when a fleet batch sweeps a child through its
@@ -791,7 +821,7 @@ pub async fn suspend_locked(
     branch: &Branch,
     reason: &str,
 ) -> Result<Vec<String>> {
-    let refreshed = release_abandoned_transition(&st.db, session).await?;
+    let refreshed = release_abandoned_transition_locked(&st.db, session).await?;
     let session = &refreshed;
     require_no_transition(session)?;
     if session_mod::is_suspended(&session.status) {
@@ -891,11 +921,9 @@ pub async fn suspend_locked(
 /// suspended is returned unchanged, so every ingress path can call it before
 /// driving a session. Returns the refreshed session row.
 ///
-/// The locked body runs in a server-owned task, like archive and suspend: a
-/// client disconnecting mid-wake must not cancel a respawn whose `waking`
-/// marker is already published — this process owns the marker, so no
-/// reconciliation would ever release it, and the session would refuse every
-/// transition until a server restart.
+/// The locked body runs in a server-owned task, like archive, suspend, and
+/// adopt: a client disconnecting mid-wake must not cancel a respawn whose
+/// `waking` marker is already published.
 pub async fn wake(st: &AppState, session: &Session) -> Result<Session> {
     // Re-read rather than trust the caller's snapshot: a row handed over just
     // before a suspend's CAS would otherwise pass through as awake.
@@ -980,7 +1008,7 @@ async fn wake_locked(
     current_session: Session,
     current_branch: Branch,
 ) -> Result<Session> {
-    let refreshed = release_abandoned_transition(&st.db, &current_session).await?;
+    let refreshed = release_abandoned_transition_locked(&st.db, &current_session).await?;
     let session = &refreshed;
     let branch = &current_branch;
     if !session_mod::is_suspended(&session.status) {
@@ -1915,25 +1943,43 @@ pub async fn require_resume_capacity(
 /// expected to still be on disk (an orphaned session only lost its terminal); a
 /// missing worktree is an error here — recovering a *torn-down* (archived)
 /// session, which rebuilds the worktree first, goes through [`recover`].
+///
+/// The `adopting` marker is published inside a server-owned task, like archive,
+/// suspend, wake, and handoff: a client disconnecting mid-adopt must not cancel
+/// a respawn whose marker is already stamped, because this process owns that
+/// marker and no reconciliation can tell it apart from live work.
 pub async fn adopt(st: &AppState, session: &Session, _branch: &Branch) -> Result<()> {
+    let st = st.clone();
+    let session_id = session.id.clone();
+    let (result_tx, result_rx) = oneshot::channel();
+    weaver_core::spawn_boxed(Box::pin(async move {
+        let result = adopt_locked(&st, &session_id).await;
+        let _ = result_tx.send(result);
+    }));
+    result_rx
+        .await
+        .map_err(|_| anyhow!("adopt task stopped before reporting its result"))?
+}
+
+async fn adopt_locked(st: &AppState, session_id: &str) -> Result<()> {
     // Lock order shared with handoff/archive/delete: source session, global
     // lifecycle mutation, then profile lifetime/admission. Profile CRUD never
     // waits on a session/lifecycle lock, so this order cannot form a cycle.
-    let _source_permit = st.launch_gate.acquire_session(&session.id).await;
+    let _source_permit = st.launch_gate.acquire_session(session_id).await;
     let _lifecycle = crate::runtime::LIFECYCLE_LOCK.lock().await;
     let Some((current_session, _current_branch)) =
-        session_mod::with_branch(&st.db, &session.id).await?
+        session_mod::with_branch(&st.db, session_id).await?
     else {
         return Err(anyhow!("session not found"));
     };
     let session = &current_session;
     let _profile_permit = st.launch_gate.acquire_profile(&session.profile).await;
     let Some((current_session, current_branch)) =
-        session_mod::with_branch(&st.db, &session.id).await?
+        session_mod::with_branch(&st.db, session_id).await?
     else {
         return Err(anyhow!("session not found"));
     };
-    let refreshed = release_abandoned_transition(&st.db, &current_session).await?;
+    let refreshed = release_abandoned_transition_locked(&st.db, &current_session).await?;
     let session = &refreshed;
     let branch = &current_branch;
     require_no_transition(session)?;
@@ -2348,7 +2394,7 @@ pub async fn recover_acp_runtime(st: &AppState, session: &Session) -> Result<()>
     else {
         return Err(anyhow!("session not found"));
     };
-    let refreshed = release_abandoned_transition(&st.db, &current_session).await?;
+    let refreshed = release_abandoned_transition_locked(&st.db, &current_session).await?;
     let session = &refreshed;
     require_no_transition(session)?;
     if session.protocol != "acp" {
