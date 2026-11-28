@@ -353,6 +353,37 @@ test.describe('session detail view', () => {
     await expect(issuePill).toHaveText('Issue —');
   });
 
+  test('edits the user-owned notes memo from beside the rename pencil', async ({
+    page,
+    weaver,
+  }) => {
+    const s = await weaver.seedSession({ goal: 'Keep a memo', name: 'notes-task' });
+    await page.goto(`${weaver.baseUrl}/s/${s.id}`);
+
+    const notesButton = page.getByRole('button', { name: 'Session notes' });
+    await notesButton.click();
+    const overlay = page.getByTestId('session-notes-popover');
+    await expect(overlay).toBeVisible();
+    await expect(overlay.getByLabel(/Operator memo/)).toHaveValue('');
+
+    // Escape closes the nonmodal overlay and returns focus to its trigger.
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    await expect(notesButton).toBeFocused();
+
+    await notesButton.click();
+    await overlay.getByLabel(/Operator memo/).fill('remember the staging deploy');
+    await overlay.getByRole('button', { name: 'Save' }).click();
+    await expect(overlay).toHaveCount(0);
+    await expect
+      .poll(async () => (await weaver.getSession(s.id)).notes)
+      .toBe('remember the staging deploy');
+
+    // The saved memo reopens as the draft.
+    await notesButton.click();
+    await expect(overlay.getByLabel(/Operator memo/)).toHaveValue('remember the staging deploy');
+  });
+
   test('viewing a session acknowledges current attention and later signals can return', async ({
     page,
     weaver,

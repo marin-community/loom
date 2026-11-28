@@ -28,6 +28,7 @@ import StatusBadge from './StatusBadge.vue';
 import SignalChip from './SignalChip.vue';
 import TagPill from './TagPill.vue';
 import SessionDetailsPopover from './SessionDetailsPopover.vue';
+import SessionNotesEditor from './SessionNotesEditor.vue';
 import SessionRemedyButton from './SessionRemedyButton.vue';
 import GithubAssociations from './GithubAssociations.vue';
 import LaunchOverrides from './LaunchOverrides.vue';
@@ -403,6 +404,14 @@ async function submitHandoff() {
         >
           ✎
         </button>
+        <!-- The user-owned notes memo, one glyph over from the rename pencil:
+             opens a small overlay instead of swapping the title inline. -->
+        <SessionNotesEditor
+          class="hidden opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 sm:block"
+          :session-id="ws.id"
+          :notes="ws.notes"
+          @saved="emit('reload')"
+        />
       </div>
 
       <div

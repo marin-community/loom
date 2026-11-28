@@ -695,6 +695,7 @@ mod tests {
             parent_session_id: None,
             automation_run_id: None,
             mutation_revision: 1,
+            notes: String::new(),
         }
     }
 

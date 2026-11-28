@@ -390,6 +390,38 @@ test.describe('durable session workbench', () => {
     await expect(row.getByTestId('session-preview')).toContainText(goal);
   });
 
+  test('session notes ride the mailbox side pane', async ({ page, weaver }) => {
+    const session = await weaver.seedSession({
+      goal: 'Carry a user memo',
+      name: 'pane-notes',
+    });
+    const setNotes = (notes: string) =>
+      fetch(`${weaver.baseUrl}/api/sessions/update`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ session: session.id, notes }),
+      });
+    expect((await setNotes('deploy env: staging first')).ok).toBe(true);
+
+    await page.goto(weaver.baseUrl);
+    const preview = page.getByTestId('session-mailbox-preview');
+    await expect(preview).toContainText('pane-notes');
+    await expect(preview).toContainText('deploy env: staging first');
+
+    // The ☰ beside the title opens the same overlay the session page header
+    // carries; saving refreshes the pane's cached detail in place.
+    await preview.getByTestId('session-notes-edit').click();
+    const overlay = page.getByTestId('session-notes-popover');
+    await expect(overlay.getByLabel(/Operator memo/)).toHaveValue('deploy env: staging first');
+    await overlay.getByLabel(/Operator memo/).fill('deploy env: prod only');
+    await overlay.getByRole('button', { name: 'Save' }).click();
+    await expect(overlay).toHaveCount(0);
+    await expect(preview).toContainText('deploy env: prod only');
+    await expect
+      .poll(async () => (await weaver.getSession(session.id)).notes)
+      .toBe('deploy env: prod only');
+  });
+
   test('row actions menu paints above the rows it drops across', async ({ page, weaver }) => {
     await weaver.seedSession({ goal: 'Row hosting the open menu', name: 'menu-host' });
     await weaver.seedSession({ goal: 'Row the menu drops across', name: 'menu-neighbour' });

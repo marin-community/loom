@@ -6,6 +6,7 @@ import { timeAgo } from '../lib/time';
 import AgentUsage from './AgentUsage.vue';
 import GithubStatus from './GithubStatus.vue';
 import KeyHint from './KeyHint.vue';
+import SessionNotesEditor from './SessionNotesEditor.vue';
 
 const props = defineProps<{
   session?: SessionSummary;
@@ -21,6 +22,7 @@ defineEmits<{
   open: [event: MouseEvent];
   toggleSelect: [];
   toggleDetails: [];
+  refresh: [];
 }>();
 
 const title = computed(
@@ -63,9 +65,21 @@ const repoName = computed(() => {
             <span class="text-accent">loom@local</span>:{{ repoName }}$ inspect
             {{ session.id.slice(0, 8) }}
           </p>
-          <h2 class="break-words font-mono text-lg font-semibold leading-6 text-fg">
-            {{ title }}
-          </h2>
+          <div class="flex items-start justify-between gap-1.5">
+            <h2
+              class="min-w-0 flex-1 break-words font-mono text-lg font-semibold leading-6 text-fg"
+            >
+              {{ title }}
+            </h2>
+            <!-- The user-owned notes memo lives beside the title: the same
+                 ☰ affordance the session page header carries. -->
+            <SessionNotesEditor
+              align="right"
+              :session-id="session.id"
+              :notes="detail?.notes ?? ''"
+              @saved="$emit('refresh')"
+            />
+          </div>
           <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs uppercase">
             <span
               class="inline-flex items-center gap-1.5"
@@ -85,6 +99,13 @@ const repoName = computed(() => {
               {{ timeAgo(session.last_activity_at) }}
             </span>
           </div>
+        </section>
+
+        <section v-if="detail?.notes" class="terminal-preview-section">
+          <h3>NOTES</h3>
+          <p class="whitespace-pre-wrap font-sans text-sm leading-5 text-fg">
+            {{ detail.notes }}
+          </p>
         </section>
 
         <section v-if="statusMessage || attention?.note" class="terminal-preview-section">

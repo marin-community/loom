@@ -621,8 +621,8 @@ function rowExpanded(id: string) {
   return expandedRows.value.has(id);
 }
 
-async function loadRowDetail(id: string) {
-  if (rowDetails.value[id] || rowDetailLoading.value.has(id)) return;
+async function loadRowDetail(id: string, force = false) {
+  if ((!force && rowDetails.value[id]) || rowDetailLoading.value.has(id)) return;
   rowDetailLoading.value = new Set(rowDetailLoading.value).add(id);
   const errors = { ...rowDetailErrors.value };
   delete errors[id];
@@ -1872,6 +1872,7 @@ function scrollSpaces(direction: number) {
         @open="cursorSession && recordSessionLinkOpen($event, cursorSession.id)"
         @toggle-select="toggleCursorSelection"
         @toggle-details="toggleCursorDetails"
+        @refresh="cursorSession && loadRowDetail(cursorSession.id, true)"
       />
     </div>
 

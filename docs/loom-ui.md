@@ -167,6 +167,11 @@ a linked GitHub issue or pull request opens directly from its labelled pill;
 reassociation is an adjacent secondary action, and an empty pill remains a
 discoverable setup action.
 
+Beside the rename pencil, a ☰ affordance opens a small overlay for the
+session's **notes** — a user-owned free-form memo that never reaches the agent.
+The Sessions side pane shows the memo under the cursor session's title and
+carries the same editor, so a note is both visible and editable in place.
+
 **Details** is a popover, not a work tab. It owns task and launch metadata,
 status history, lifecycle actions, handoff, and auto-archive policy. The
 embedded editor is an optional **Advanced → Open editor** escape hatch. The

@@ -450,6 +450,7 @@ pub(crate) async fn session_view(
         origin: session.origin.clone(),
         class: session.class.clone(),
         turn_count: session.turn_count,
+        notes: session.notes.clone(),
         tracking_issue: session.tracking_issue_id,
         park: legacy_park,
         sort_order: legacy_sort_order,

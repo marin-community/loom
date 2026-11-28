@@ -1453,6 +1453,58 @@ async fn automation_class_hidden_from_the_default_listing() {
         .unwrap();
 }
 
+/// A session carries a user-owned notes memo: `sessions.update` writes it,
+/// `sessions.get` reads it back, and an empty string clears it.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_notes_round_trip() {
+    let ts = TestServer::start().await;
+    let client = &ts.client;
+
+    let ws = client
+        .post(
+            "/api/sessions/launch",
+            json!({
+                "goal": "keep a user memo",
+                "cwd": ts.cwd(),
+                "agent": "shell",
+            }),
+        )
+        .await
+        .unwrap();
+    let id = ws["id"].as_str().unwrap().to_string();
+    assert_eq!(ws["notes"], "", "a fresh session carries no notes");
+
+    let updated = client
+        .post(
+            "/api/sessions/update",
+            json!({ "session": id, "notes": "check the deploy env before merging" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["notes"], "check the deploy env before merging");
+
+    let fetched = client
+        .post("/api/sessions/get", json!({ "session": id }))
+        .await
+        .unwrap();
+    assert_eq!(fetched["notes"], "check the deploy env before merging");
+
+    let cleared = client
+        .post(
+            "/api/sessions/update",
+            json!({ "session": id, "notes": "" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared["notes"], "");
+
+    client
+        .post("/api/sessions/delete", json!({ "session": id }))
+        .await
+        .unwrap();
+}
+
 /// Archiving a session frees its branch slot: a fresh session can attach to the
 /// same branch via `existing_branch`. The branch key then resolves to the live tenant.
 #[serial]

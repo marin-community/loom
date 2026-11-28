@@ -67,6 +67,8 @@ export interface Session {
   /** Exact immutable session id of the launcher, when recorded. */
   parent_session_id: string | null;
   tracking_issue: number | null;
+  /** The user-owned free-form memo, edited from the dashboard. */
+  notes: string;
   branch: Branch;
 }
 

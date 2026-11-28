@@ -242,6 +242,9 @@ export const regenerateSessionTitle = (id: string) =>
   invokeOperation('sessions.title.regenerate', { session: id });
 export const setSessionTitleGeneration = (id: string, enabled: boolean) =>
   invokeOperation('sessions.title.generation.set', { enabled, session: id });
+/** Replace the session's user-owned notes memo. Empty clears it. */
+export const saveSessionNotes = (id: string, notes: string) =>
+  invokeOperation('sessions.update', { notes, session: id });
 /** Read the cached session update. */
 export const getResumptionCue = (id: string) =>
   invokeOperation('sessions.resumption_cue.get', { session: id });

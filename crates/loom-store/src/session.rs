@@ -129,6 +129,10 @@ pub struct Session {
     pub automation_run_id: Option<String>,
     /// Optimistic generation for lifecycle/status/goal ordering.
     pub mutation_revision: i64,
+    /// A user-owned free-form memo, edited from the dashboard. Never written
+    /// by the agent or surfaced into its context.
+    #[serde(default)]
+    pub notes: String,
 }
 
 /// The fields needed on each liveness tick. Launch snapshots and policy text
@@ -183,7 +187,7 @@ const SESSION_COLUMNS: &str = "\
     profile_lifetime, policy_strict, policy_env_clear, policy_ambient_allowlist, \
     policy_idle_archive_secs, policy_turn_budget, policy_prelude, policy_restricted, \
     policy_github_repositories, policy_allowed_tools, policy_mcp_access, launch_snapshot, creator_kind, creator_subject, \
-    parent_session_id, automation_run_id, mutation_revision";
+    parent_session_id, automation_run_id, mutation_revision, notes";
 
 fn select_sessions(suffix: &str) -> String {
     // Explicit columns, not `SELECT *`: sqlx caches the query's column layout
@@ -1347,6 +1351,16 @@ pub async fn set_inflight(db: &Db, id: &str, inflight: Option<&str>) -> Result<b
             Ok(true)
         }
     }
+}
+
+/// Replace the session's user-owned notes memo. An empty string clears it.
+pub async fn set_notes(db: &Db, id: &str, notes: &str) -> Result<()> {
+    sqlx::query("UPDATE sessions SET notes = ? WHERE id = ?")
+        .bind(notes)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// Record the session's current ACP mode id (the gating posture).
