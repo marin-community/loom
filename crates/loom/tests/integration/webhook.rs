@@ -497,6 +497,13 @@ async fn github_webhook_launches_the_configured_run_once_across_transports() {
     )
     .await
     .unwrap();
+    // Recreate the provisioning window after the session row is inserted
+    // but before the webhook request publishes the run as running.
+    sqlx::query("UPDATE automation_runs SET status = 'creating' WHERE id = ?")
+        .bind(&run.id)
+        .execute(&ts.state.db)
+        .await
+        .unwrap();
     let duplicate: serde_json::Value = reqwest::Client::new()
         .post(format!("http://{}/api/runs/create", ts.addr))
         .bearer_auth(token.token)
@@ -510,6 +517,10 @@ async fn github_webhook_launches_the_configured_run_once_across_transports() {
         .await
         .unwrap();
     assert_eq!(duplicate["id"], run.id);
+    assert_eq!(duplicate["status"], "creating");
+    assert!(loom::runs::launched(&ts.state.db, &run.id, &run.session_id)
+        .await
+        .unwrap());
     assert_eq!(session_count(&ts).await, 1);
 }
 
