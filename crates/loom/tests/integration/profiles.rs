@@ -980,13 +980,15 @@ async fn automation_channel_reuses_one_acp_session_without_replaying_deliveries(
         .execute(&ts.state.db)
         .await
         .unwrap();
+    let client = reqwest::Client::new();
     for request in [&first_request, &second_request] {
-        let error = ts
-            .client
-            .post("/api/runs/create", request.clone())
+        let response = client
+            .post(format!("http://{}/api/runs/create", ts.addr))
+            .json(request)
+            .send()
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("server returned 503"), "{error}");
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
     assert!(loom::runs::launched(&ts.state.db, first_run, session_id)
         .await

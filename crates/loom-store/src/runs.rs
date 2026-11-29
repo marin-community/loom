@@ -829,6 +829,8 @@ mod tests {
         .await
         .unwrap();
 
+        assert!(launched(&db, &first.id, &first.session_id).await.unwrap());
+
         let second = match reserve(
             &db,
             NewRun {
