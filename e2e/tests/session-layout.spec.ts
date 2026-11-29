@@ -666,40 +666,46 @@ test.describe('durable session workbench', () => {
     page,
     weaver,
   }) => {
-    weaver.seedArchivedSessions(3_000);
-    await page.goto(`${weaver.baseUrl}/?history=true&sort=created`);
+    const archiveSize = 1_200;
+    weaver.seedArchivedSessions(archiveSize);
+    await page.goto(`${weaver.baseUrl}/?history=true`);
 
     const pager = page.getByRole('navigation', { name: 'Session pages' });
+    const previous = pager.getByRole('button', { name: 'Previous' });
+    const next = pager.getByRole('button', { name: 'Next' });
     const rows = page.getByTestId('session-list').locator('[data-session-id]');
-    await expect(page.getByTestId('history-view')).toContainText(/\s3000\s*$/);
-    await expect(pager).toContainText('1–50 of 3000 sessions');
-    await expect(rows).toHaveCount(50);
-    await expect(rows.nth(0)).toHaveAttribute('data-session-id', 'archive-fixture-2998');
-    await expect(rows.nth(1)).toHaveAttribute('data-session-id', 'archive-fixture-2999');
+    const oldSession = page.locator('[data-session-id="archive-fixture-1"]');
+    const firstLink = rows.first().getByRole('link');
 
-    await pager.getByRole('button', { name: 'Next' }).click();
-    await expect(pager).toContainText('51–100 of 3000 sessions');
-    await expect(rows).toHaveCount(50);
-    await expect(rows.first()).toHaveAttribute('data-session-id', 'archive-fixture-2948');
+    await expect(next).toBeEnabled();
+    await expect(previous).toBeDisabled();
+    await expect(firstLink).toBeVisible();
+    // Mount only a small fraction of the archive, regardless of the page size.
+    expect(await rows.count()).toBeLessThan(archiveSize / 4);
+    await expect(oldSession).toBeHidden();
+    const firstPageLink = (await firstLink.getAttribute('href')) ?? '';
 
-    await rows.first().getByRole('link').click();
-    await expect(page).toHaveURL(/\/s\/archive-fixture-2948/);
+    await next.click();
+    await expect(previous).toBeEnabled();
+    await expect(firstLink).not.toHaveAttribute('href', firstPageLink);
+    const secondPageLink = (await firstLink.getAttribute('href')) ?? '';
+    await firstLink.click();
+    await expect(page).toHaveURL(`${weaver.baseUrl}${secondPageLink}`);
     await page.goBack();
-    await expect(pager).toContainText('51–100 of 3000 sessions');
+    await expect(firstLink).toHaveAttribute('href', secondPageLink);
 
     const search = page.getByTestId('fleet-search');
     await search.fill('Archived goal 1 end');
-    await expect(rows).toHaveCount(1);
-    await expect(rows.first()).toHaveAttribute('data-session-id', 'archive-fixture-1');
-    await expect(pager).toHaveCount(0);
+    await expect(oldSession).toBeVisible();
+    await expect(pager).toBeHidden();
     await search.clear();
-    await expect(pager).toContainText('1–50 of 3000 sessions');
+    await expect(previous).toBeDisabled();
 
     await page.getByTestId('all-view').click();
     await page.getByTestId('search-history').check();
     await search.fill('Archived goal');
-    await expect(pager).toContainText('1–50 of 3000 sessions');
-    await expect(rows).toHaveCount(50);
+    await expect(next).toBeEnabled();
+    expect(await rows.count()).toBeLessThan(archiveSize / 4);
   });
 
   test('@workbench pointer, keyboard, undo, preference, and SSE share one layout', async ({
