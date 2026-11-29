@@ -499,6 +499,11 @@ pub(super) async fn create_run_core(
     }
     let run = match reservation {
         crate::runs::Reservation::Existing(run) => {
+            // The session row can appear before provisioning finishes. Only
+            // the reservation owner may promote it while its lease is live.
+            if !crate::runs::claim_stale(&st.db, &run.id).await? {
+                return run_view(st, &run.id).await;
+            }
             if let Some(session) = crate::session::get(&st.db, &run.session_id).await? {
                 // A failed launch deliberately leaves a recoverable session
                 // record. Idempotent delivery must return that failed run, not
@@ -509,9 +514,6 @@ pub(super) async fn create_run_core(
                 let run = crate::runs::get(&st.db, &run.id)
                     .await?
                     .ok_or_else(|| AppError::not_found("automation run"))?;
-                return Ok(run.into());
-            }
-            if !crate::runs::claim_stale(&st.db, &run.id).await? {
                 return Ok(run.into());
             }
             run
