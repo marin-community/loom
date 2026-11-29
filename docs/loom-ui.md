@@ -56,6 +56,9 @@ disclosure, or a session page. Cursor changes are debounced and each fetched
 detail is reused by row disclosure. Search still matches goal text on the
 server, so this transport hierarchy does not weaken discovery.
 
+History and searches that include archived sessions show up to 50 sessions per
+page. Search, sorting, and filters apply across pages.
+
 The status, attention, and creator filters and the sort order of the session
 list are per-operator preferences: each change is saved on the user, and the
 saved values reapply whenever the list is opened without explicit filter query

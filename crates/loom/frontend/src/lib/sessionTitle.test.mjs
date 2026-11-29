@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sessionTitleParts } from './sessionTitle.ts';
+import { sessionTitleParents, sessionTitleParts } from './sessionTitle.ts';
 
 test('a top-level title keeps a slash in the foreground', () => {
   assert.deepEqual(sessionTitleParts('Save sessions filter / sort'), [
@@ -39,4 +39,25 @@ test('ancestor matching ignores case and skips a blank group', () => {
     { text: 'Area', muted: true },
     { text: 'Task', muted: false },
   ]);
+});
+
+test('title parents use the closest unique prefix with locale-aware matching', () => {
+  const titles = [
+    'Area / Task / Step',
+    'Area / Other / Step',
+    'AREA / Task',
+    'Area',
+    'Area / Other',
+    'area / Óther',
+    'Area 2 / Task',
+  ];
+  assert.deepEqual(
+    sessionTitleParents(titles, (title) => title),
+    new Map([
+      ['Area / Other', 'Area'],
+      ['area / Óther', 'Area'],
+      ['AREA / Task', 'Area'],
+      ['Area / Task / Step', 'AREA / Task'],
+    ]),
+  );
 });

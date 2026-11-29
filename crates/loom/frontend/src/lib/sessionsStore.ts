@@ -15,6 +15,8 @@ import type { AutomationRun, SessionLayout, SessionSummary } from '../types';
 
 const activeSessions = ref<SessionSummary[]>([]);
 const archivedSessions = ref<SessionSummary[]>([]);
+const archivedIds = computed(() => new Set(archivedSessions.value.map(({ id }) => id)));
+const historyLoading = ref(false);
 const sessions = computed(() => [...activeSessions.value, ...archivedSessions.value]);
 const runs = ref<AutomationRun[]>([]);
 const layout = ref<SessionLayout | null>(null);
@@ -62,15 +64,13 @@ async function refreshActive(): Promise<void> {
           const next = result.value as SessionSummary[];
           const nextIds = new Set(next.map((session) => session.id));
           const leftTheFleet = activeSessions.value.some((session) => !nextIds.has(session.id));
-          const returnedFromHistory = archivedSessions.value.some((session) =>
-            nextIds.has(session.id),
-          );
+          const returnedFromHistory = next.some((session) => archivedIds.value.has(session.id));
           activeSessions.value = next;
           // An archived snapshot that just went stale: a session left the
           // active fleet (archived or deleted elsewhere) or an archived one
           // reappeared (recovered). Reload it so the counts stay correct
           // without ever putting history on the tick.
-          if (leftTheFleet || returnedFromHistory) void loadHistory().catch(() => {});
+          if (leftTheFleet || returnedFromHistory) void loadHistory();
         }
         if (resource === 'runs') runs.value = result.value as AutomationRun[];
         if (resource === 'layout') layout.value = result.value as SessionLayout;
@@ -92,6 +92,7 @@ let historyInflight: Promise<void> | null = null;
 let historyLoaded = false;
 async function loadHistory(): Promise<void> {
   if (historyInflight) return historyInflight;
+  historyLoading.value = true;
   historyInflight = listSessionSummaries({
     archived: true,
     archivedOnly: true,
@@ -109,10 +110,10 @@ async function loadHistory(): Promise<void> {
         ...resourceErrors.value,
         history: (cause as Error).message,
       };
-      throw cause;
     })
     .finally(() => {
       historyInflight = null;
+      historyLoading.value = false;
     });
   return historyInflight;
 }
@@ -144,7 +145,7 @@ function startFleetPoll(): void {
   refreshActive();
   // One history fetch up front so the archived counts are right from the
   // start; the tick below stays on the active projection.
-  void loadHistory().catch(() => {});
+  void loadHistory();
   timer = window.setInterval(refreshActive, POLL_MS);
   layoutEvents = openTopic('layout');
   layoutEvents.on('session_layout', () => void refreshActive());
@@ -161,6 +162,9 @@ function stopFleetPoll(): void {
 export function useFleet() {
   return {
     sessions,
+    activeSessions,
+    archivedSessions,
+    historyLoading,
     runs,
     layout,
     resourceErrors,

@@ -662,6 +662,46 @@ test.describe('durable session workbench', () => {
     await expect(badge).toContainText(/\s1\s*$/);
   });
 
+  test('@workbench browses and searches a large archive in bounded pages', async ({
+    page,
+    weaver,
+  }) => {
+    weaver.seedArchivedSessions(3_000);
+    await page.goto(`${weaver.baseUrl}/?history=true&sort=created`);
+
+    const pager = page.getByRole('navigation', { name: 'Session pages' });
+    const rows = page.getByTestId('session-list').locator('[data-session-id]');
+    await expect(page.getByTestId('history-view')).toContainText(/\s3000\s*$/);
+    await expect(pager).toContainText('1–50 of 3000 sessions');
+    await expect(rows).toHaveCount(50);
+    await expect(rows.nth(0)).toHaveAttribute('data-session-id', 'archive-fixture-2998');
+    await expect(rows.nth(1)).toHaveAttribute('data-session-id', 'archive-fixture-2999');
+
+    await pager.getByRole('button', { name: 'Next' }).click();
+    await expect(pager).toContainText('51–100 of 3000 sessions');
+    await expect(rows).toHaveCount(50);
+    await expect(rows.first()).toHaveAttribute('data-session-id', 'archive-fixture-2948');
+
+    await rows.first().getByRole('link').click();
+    await expect(page).toHaveURL(/\/s\/archive-fixture-2948/);
+    await page.goBack();
+    await expect(pager).toContainText('51–100 of 3000 sessions');
+
+    const search = page.getByTestId('fleet-search');
+    await search.fill('Archived goal 1 end');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toHaveAttribute('data-session-id', 'archive-fixture-1');
+    await expect(pager).toHaveCount(0);
+    await search.clear();
+    await expect(pager).toContainText('1–50 of 3000 sessions');
+
+    await page.getByTestId('all-view').click();
+    await page.getByTestId('search-history').check();
+    await search.fill('Archived goal');
+    await expect(pager).toContainText('1–50 of 3000 sessions');
+    await expect(rows).toHaveCount(50);
+  });
+
   test('@workbench pointer, keyboard, undo, preference, and SSE share one layout', async ({
     page,
     weaver,

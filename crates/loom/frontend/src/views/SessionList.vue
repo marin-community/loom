@@ -38,7 +38,7 @@ import {
 } from '../api';
 import { unmatchedAutomationRuns, unmatchedRunProjection } from '../lib/automationSessions';
 import { childSessionsPhrase, effectiveAttention, sessionAncestry } from '../lib/sessionState';
-import { sessionPathSegments } from '../lib/sessionTitle';
+import { sessionTitleParents } from '../lib/sessionTitle';
 import { useLayoutCommands } from '../lib/layoutCommands';
 import { confirmAction } from '../lib/confirmation';
 import {
@@ -57,7 +57,18 @@ defineOptions({ name: 'SessionList' });
 
 const route = useRoute();
 const router = useRouter();
-const { sessions, runs, layout, resourceErrors, refresh, loadHistory, focusSession } = useFleet();
+const {
+  sessions,
+  activeSessions: liveSessions,
+  archivedSessions: historySessions,
+  historyLoading,
+  runs,
+  layout,
+  resourceErrors,
+  refresh,
+  loadHistory,
+  focusSession,
+} = useFleet();
 
 type WorkbenchView = 'space' | 'attention' | 'all' | 'history';
 type SessionSort = 'manual' | 'name' | 'activity' | 'created';
@@ -67,12 +78,6 @@ interface SessionTreeRow {
   parentTitle: string | null;
 }
 
-const liveSessions = computed(() =>
-  sessions.value.filter((session) => session.status !== 'archived'),
-);
-const historySessions = computed(() =>
-  sessions.value.filter((session) => session.status === 'archived'),
-);
 const view = computed<WorkbenchView>(() => {
   if (route.query.history === 'true') return 'history';
   if (route.query.view === 'attention') return 'attention';
@@ -253,10 +258,8 @@ const searchError = ref('');
 let searchTimer: number | undefined;
 let searchGeneration = 0;
 let searchAbort: AbortController | undefined;
-// Search membership is server-owned. Fleet/layout snapshots are replaced after
-// polling, SSE invalidations, and mutations; while a query is open each fresh
-// snapshot reruns the same guarded search so renamed, moved, created, and
-// deleted sessions enter or leave the result set correctly.
+// Search membership is server-owned. Refresh it when the corresponding fleet
+// snapshot changes, while letting a slow search finish across live poll ticks.
 function queueSearch(clearResults: boolean) {
   window.clearTimeout(searchTimer);
   searchAbort?.abort();
@@ -321,12 +324,17 @@ watch(
   () => queueSearch(true),
   { flush: 'sync' },
 );
-watch([sessions, layout], () => queueSearch(false));
+watch([liveSessions, layout], () => {
+  if (view.value !== 'history' && !searching.value) queueSearch(false);
+});
+watch(historySessions, () => {
+  if (view.value === 'history' || includeHistory.value) queueSearch(false);
+});
 onActivated(() => {
   recordSessionListReturn();
   void restoreFilterPreferences();
   if (view.value === 'history') void loadHistory();
-  queueSearch(true);
+  queueSearch(false);
 });
 
 function matchesFilters(session: SessionSummary): boolean {
@@ -365,11 +373,14 @@ function matchesCreatorScope(mine: boolean, ops: boolean, otherUser: boolean): b
 }
 
 const baseSessions = computed(() => {
-  if (searchResults.value) {
-    const current = new Map(sessions.value.map((session) => [session.id, session]));
-    return searchResults.value.map((result) => current.get(result.id) ?? result);
+  if (view.value === 'history') {
+    return searchText.value.trim()
+      ? (searchResults.value ?? [])
+      : creatorScopedHistorySessions.value;
   }
-  if (view.value === 'history') return creatorScopedHistorySessions.value;
+  if (searchResults.value) {
+    return searchResults.value.map((result) => sessionsById.value.get(result.id) ?? result);
+  }
   if (view.value === 'attention') return creatorScopedAttentionSessions.value;
   if (view.value === 'all') return creatorScopedLiveSessions.value;
   const spaceId = activeSpace.value?.id;
@@ -389,7 +400,7 @@ const sessionsById = computed(
 // both read it.
 const fleetAncestry = computed(() => sessionAncestry(sessions.value));
 function parentSessionOf(session: SessionSummary) {
-  return fleetAncestry.value.parentOf(session);
+  if (session.parent_session_id || session.parent_id) return fleetAncestry.value.parentOf(session);
 }
 function sessionName(session: SessionSummary) {
   return session.branch.title || session.branch.name;
@@ -409,31 +420,10 @@ function directSessionComparison(left: SessionSummary, right: SessionSummary) {
   }
   return 0;
 }
-function nameParentOf(session: SessionSummary, input: SessionSummary[]) {
-  const path = sessionPathSegments(sessionName(session));
-  if (path.length < 2) return undefined;
-  const candidates = input
-    .filter((candidate) => candidate.id !== session.id)
-    .map((candidate) => ({
-      session: candidate,
-      path: sessionPathSegments(sessionName(candidate)),
-    }))
-    .filter(
-      (candidate) =>
-        candidate.path.length < path.length &&
-        candidate.path.every(
-          (segment, index) =>
-            segment.localeCompare(path[index], undefined, { sensitivity: 'base' }) === 0,
-        ),
-    );
-  const longest = Math.max(0, ...candidates.map((candidate) => candidate.path.length));
-  const closest = candidates.filter((candidate) => candidate.path.length === longest);
-  return closest.length === 1 ? closest[0].session : undefined;
-}
 function sessionTree(input: SessionSummary[]): SessionTreeRow[] {
   const inputIndex = new Map(input.map((session, index) => [session.id, index]));
-  const inputIds = new Set(inputIndex.keys());
   const ancestry = sessionAncestry(input);
+  const titleParents = sessionTitleParents(input, sessionName);
   const children = new Map<string, SessionSummary[]>();
   const roots: SessionSummary[] = [];
 
@@ -444,9 +434,9 @@ function sessionTree(input: SessionSummary[]): SessionTreeRow[] {
     // parent at all.
     const parent =
       ancestry.parentOf(session) ??
-      (session.parent_session_id ? undefined : parentSessionOf(session)) ??
-      (!session.parent_session_id && !session.parent_id ? nameParentOf(session, input) : undefined);
-    if (!parent || parent.id === session.id || !inputIds.has(parent.id)) {
+      (!session.parent_session_id && session.parent_id ? parentSessionOf(session) : undefined) ??
+      (!session.parent_session_id && !session.parent_id ? titleParents.get(session) : undefined);
+    if (!parent || parent.id === session.id || !inputIndex.has(parent.id)) {
       roots.push(session);
       continue;
     }
@@ -492,10 +482,14 @@ function sessionTree(input: SessionSummary[]): SessionTreeRow[] {
       append(child, depth + 1, label);
     }
   }
-  for (const root of [...roots].sort(compare)) append(root, 0, null);
+  for (const root of roots.sort(compare)) append(root, 0, null);
   // Corrupt legacy ancestry can contain a cycle. Keep every row operable by
   // projecting any unvisited nodes as roots rather than dropping the cycle.
-  for (const session of [...input].sort(compare)) append(session, 0, null);
+  if (emitted.size < input.length) {
+    for (const session of input.filter(({ id }) => !emitted.has(id)).sort(compare)) {
+      append(session, 0, null);
+    }
+  }
   return rows;
 }
 const groupedSessions = computed(() =>
@@ -522,7 +516,7 @@ const smartSessions = computed(() =>
     );
   }),
 );
-const displayedGroups = computed(() => {
+const orderedGroups = computed(() => {
   if (view.value === 'space' && searchResults.value === null) {
     return groupedSessions.value.map(({ group, sessions }) => ({
       key: group.id,
@@ -541,6 +535,47 @@ const displayedGroups = computed(() => {
         },
       ]
     : [];
+});
+// Page the flattened tree so ancestry, filtering and sorting still use every
+// match. Only the current page mounts session rows and participates in cursor navigation.
+const SESSION_PAGE_SIZE = 50;
+const sessionPage = ref(1);
+const paginated = computed(
+  () => view.value === 'history' || (includeHistory.value && searchResults.value !== null),
+);
+const matchedSessionCount = computed(() =>
+  paginated.value ? (orderedGroups.value[0]?.rows.length ?? 0) : 0,
+);
+const sessionPageCount = computed(() =>
+  Math.max(1, Math.ceil(matchedSessionCount.value / SESSION_PAGE_SIZE)),
+);
+const sessionPageStart = computed(() => (sessionPage.value - 1) * SESSION_PAGE_SIZE);
+const displayedGroups = computed(() => {
+  if (!paginated.value) return orderedGroups.value;
+  return orderedGroups.value.map((display) => ({
+    ...display,
+    rows: display.rows.slice(sessionPageStart.value, sessionPageStart.value + SESSION_PAGE_SIZE),
+  }));
+});
+const pageContext = computed<string>((previous) => {
+  // The cached workbench keeps its page when a session detail is opened.
+  if (route.path !== '/') return previous ?? '';
+  return JSON.stringify([
+    view.value,
+    view.value === 'space' ? activeSpace.value?.id : undefined,
+    searchText.value,
+    includeHistory.value,
+    statusFilter.value,
+    attentionFilter.value,
+    creatorFilter.value,
+    sessionSort.value,
+  ]);
+});
+watch(pageContext, () => (sessionPage.value = 1));
+watch([sessionPageCount, searching], ([count, pending]) => {
+  if (route.path === '/' && paginated.value && !pending) {
+    sessionPage.value = Math.min(sessionPage.value, count);
+  }
 });
 const cursorSessionIds = computed(() =>
   displayedGroups.value.flatMap((display) =>
@@ -690,15 +725,7 @@ function setSelected(id: string, shouldSelect: boolean) {
 function clearSelection() {
   selected.value = new Set();
 }
-const renderedVisibleIds = computed(() => {
-  const ids = new Set(visibleById.value.keys());
-  if (view.value !== 'space' || searchResults.value !== null) return ids;
-  for (const { group } of allGroups.value) {
-    if (!group.collapsed) continue;
-    for (const id of group.session_ids) ids.delete(id);
-  }
-  return ids;
-});
+const renderedVisibleIds = computed(() => new Set(cursorSessionIds.value));
 const visibleSelectedCount = computed(
   () => [...selected.value].filter((id) => renderedVisibleIds.value.has(id)).length,
 );
@@ -1725,6 +1752,38 @@ function scrollSpaces(direction: number) {
           </p>
         </section>
 
+        <nav
+          v-if="sessionPageCount > 1"
+          class="mb-2 flex items-center justify-between gap-2 text-xs text-muted"
+          aria-label="Session pages"
+        >
+          <span>
+            {{ sessionPageStart + 1 }}–{{
+              Math.min(sessionPageStart + SESSION_PAGE_SIZE, matchedSessionCount)
+            }}
+            of {{ matchedSessionCount }} sessions
+          </span>
+          <span class="flex items-center gap-2">
+            <button
+              type="button"
+              class="btn-secondary px-2 py-1"
+              :disabled="sessionPage === 1"
+              @click="sessionPage--"
+            >
+              Previous
+            </button>
+            <span class="font-mono">Page {{ sessionPage }} / {{ sessionPageCount }}</span>
+            <button
+              type="button"
+              class="btn-secondary px-2 py-1"
+              :disabled="sessionPage >= sessionPageCount"
+              @click="sessionPage++"
+            >
+              Next
+            </button>
+          </span>
+        </nav>
+
         <section
           v-for="display in displayedGroups"
           :key="display.key"
@@ -1839,14 +1898,19 @@ function scrollSpaces(direction: number) {
 
         <div
           v-if="
+            !searching &&
             (view !== 'space' || searchResults !== null) &&
             !smartSessions.length &&
+            !(view === 'history' && resourceErrors.history) &&
             !(view === 'history' && visibleHistoricalRuns.length) &&
             !(showInterventions && operationalRuns.length)
           "
           class="rounded border border-dashed border-line p-6 text-center"
         >
-          <p class="text-sm text-muted">
+          <p v-if="view === 'history' && historyLoading" class="text-sm text-muted" role="status">
+            Loading archived sessions…
+          </p>
+          <p v-else class="text-sm text-muted">
             {{
               view === 'history'
                 ? historySessions.length
