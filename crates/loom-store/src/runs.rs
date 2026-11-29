@@ -166,6 +166,10 @@ pub async fn route_channel(db: &Db, run_id: &str) -> Result<ChannelAction> {
     .fetch_optional(&mut *tx)
     .await?;
 
+    // The session row can exist before the launch owner finishes provisioning.
+    let owner_is_provisioning = owner.as_ref().is_some_and(|owner| {
+        owner.run_status == "creating" && owner.run_updated_at > stale_before()
+    });
     let action = match owner {
         None => {
             sqlx::query(
@@ -185,6 +189,26 @@ pub async fn route_channel(db: &Db, run_id: &str) -> Result<ChannelAction> {
             .execute(&mut *tx)
             .await?;
             ChannelAction::Launch(run)
+        }
+        Some(owner) if owner_is_provisioning && owner.owner_run_id == run.id => {
+            ChannelAction::Busy(run)
+        }
+        Some(owner)
+            if owner_is_provisioning
+                || matches!(
+                    owner.session_status.as_deref(),
+                    Some("created" | "orphaned")
+                ) =>
+        {
+            sqlx::query(
+                "UPDATE automation_runs SET status = 'waiting', updated_at = ? WHERE id = ?",
+            )
+            .bind(now_iso())
+            .bind(&run.id)
+            .execute(&mut *tx)
+            .await?;
+            run.status = "waiting".to_string();
+            ChannelAction::Busy(run)
         }
         // Reuse the owned session while it is live — or dormant: a suspended
         // owner is woken by the delivery itself (`prompt_channel_run`), so it
@@ -224,32 +248,6 @@ pub async fn route_channel(db: &Db, run_id: &str) -> Result<ChannelAction> {
                 run.status = "delivering".to_string();
                 ChannelAction::Prompt(run)
             }
-        }
-        Some(owner)
-            if owner.owner_run_id == run.id
-                && owner.session_status.is_none()
-                && owner.run_status == "creating"
-                && owner.run_updated_at > stale_before() =>
-        {
-            ChannelAction::Busy(run)
-        }
-        Some(owner)
-            if matches!(
-                owner.session_status.as_deref(),
-                Some("created" | "orphaned")
-            ) || (owner.session_status.is_none()
-                && owner.run_status == "creating"
-                && owner.run_updated_at > stale_before()) =>
-        {
-            sqlx::query(
-                "UPDATE automation_runs SET status = 'waiting', updated_at = ? WHERE id = ?",
-            )
-            .bind(now_iso())
-            .bind(&run.id)
-            .execute(&mut *tx)
-            .await?;
-            run.status = "waiting".to_string();
-            ChannelAction::Busy(run)
         }
         Some(_) => {
             let session_id = weaver_core::branch::new_id();

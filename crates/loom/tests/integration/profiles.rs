@@ -972,6 +972,26 @@ async fn automation_channel_reuses_one_acp_session_without_replaying_deliveries(
             "goal": "second alert"
         }
     });
+    // The session row is visible before the launch owner publishes its run.
+    let first_run = first["id"].as_str().unwrap();
+    let session_id = first["session_id"].as_str().unwrap();
+    sqlx::query("UPDATE automation_runs SET status = 'creating' WHERE id = ?")
+        .bind(first_run)
+        .execute(&ts.state.db)
+        .await
+        .unwrap();
+    for request in [&first_request, &second_request] {
+        let error = ts
+            .client
+            .post("/api/runs/create", request.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("server returned 503"), "{error}");
+    }
+    assert!(loom::runs::launched(&ts.state.db, first_run, session_id)
+        .await
+        .unwrap());
+
     let second = ts
         .client
         .post("/api/runs/create", second_request.clone())
