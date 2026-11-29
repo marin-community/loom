@@ -10,7 +10,9 @@ use serde::Deserialize;
 use weaver_api::operations::permissions as permission_operations;
 use weaver_api::{GithubTokenView, RestrictedGithubToolView};
 
-use crate::github_app::{GithubApp, GithubThreadKind};
+use weaver_core::config::{self, GITHUB_PULL_REQUEST_TOKEN_PROFILES_KEY};
+
+use crate::github_app::{GithubApp, GithubThreadKind, RepositoryTokenPermissions};
 
 use super::operations::OperationContext;
 use super::{ApiResult, AppError};
@@ -71,9 +73,20 @@ pub(super) async fn github_token_operation(
         }
         None => repositories,
     };
+    let profiles = config::try_get(&st.db, GITHUB_PULL_REQUEST_TOKEN_PROFILES_KEY)
+        .await?
+        .unwrap_or_default();
+    let permissions = if profiles
+        .split(',')
+        .any(|profile| profile.trim() == session.profile)
+    {
+        RepositoryTokenPermissions::PullRequest
+    } else {
+        RepositoryTokenPermissions::Write
+    };
     let app = super::configured_github_app(&st).await?;
     let token = app
-        .token_for_repositories(&scope)
+        .token_for_repositories(&scope, permissions)
         .await
         .map_err(|error| AppError::new(StatusCode::BAD_GATEWAY, error.to_string()))?;
     Ok(GithubTokenView { token })
