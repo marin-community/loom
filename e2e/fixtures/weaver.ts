@@ -126,6 +126,8 @@ export interface WeaverFixture {
   repoPath: string;
   /** Create a session directly via the API using the `shell` agent. */
   seedSession(opts: SeedOpts): Promise<Session>;
+  /** Populate the worker's archive without starting runtimes or worktrees. */
+  seedArchivedSessions(count: number): void;
   /** Register a watch directly via the API. */
   seedWatch(opts: SeedWatchOpts): Promise<Watch>;
   /** Create an issue claimed by a seeded session's branch (so it shares the
@@ -534,6 +536,7 @@ export const test = base.extend<{ weaver: WeaverFixture }, WorkerFixtures>({
   // "exactly 2 cards" hold regardless of test order.
   weaver: async ({ server }, use) => {
     const { baseUrl, repoPath, childEnv } = server;
+    let archiveSeeded = false;
 
     const fixture: WeaverFixture = {
       baseUrl,
@@ -553,6 +556,29 @@ export const test = base.extend<{ weaver: WeaverFixture }, WorkerFixtures>({
             claim_issue: opts.claimIssue,
           }),
         })) as Session;
+      },
+
+      seedArchivedSessions(count) {
+        const sequence = `WITH RECURSIVE numbers(n) AS (
+          SELECT 0 UNION ALL SELECT n + 1 FROM numbers WHERE n + 1 < ${count}
+        )`;
+        runPrivateSql(childEnv.WEAVER_DB!, `
+          PRAGMA foreign_keys = ON;
+          BEGIN;
+          ${sequence}
+          INSERT INTO branches (id, repo_root, branch, title, goal)
+          SELECT 'archive-fixture-' || n, ${quoteSqlite(repoPath)}, 'archive-fixture-' || n,
+                 'Task ' || (n - n % 2) || CASE WHEN n % 2 = 1 THEN ' / Follow-up' ELSE '' END,
+                 'Archived goal ' || n || ' end'
+          FROM numbers;
+          ${sequence}
+          INSERT INTO sessions (id, branch_id, work_dir, term_session, status, created_at)
+          SELECT 'archive-fixture-' || n, 'archive-fixture-' || n, ${quoteSqlite(repoPath)}, '',
+                 'archived', strftime('%Y-%m-%dT%H:%M:%SZ', '2024-01-01', n || ' seconds')
+          FROM numbers;
+          COMMIT;
+        `);
+        archiveSeeded = true;
       },
 
       async seedWatch(opts) {
@@ -770,6 +796,12 @@ export const test = base.extend<{ weaver: WeaverFixture }, WorkerFixtures>({
     await use(fixture);
 
     // Reset for the next test in this worker.
+    if (archiveSeeded) {
+      runPrivateSql(childEnv.WEAVER_DB!, `
+        PRAGMA foreign_keys = ON;
+        DELETE FROM branches WHERE id GLOB 'archive-fixture-*';
+      `);
+    }
     await deleteAllSessions(baseUrl);
     deleteAllAutomationRuns(childEnv.WEAVER_DB!);
     deleteUserPreferences(childEnv.WEAVER_DB!);

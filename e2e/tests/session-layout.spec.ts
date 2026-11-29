@@ -662,6 +662,52 @@ test.describe('durable session workbench', () => {
     await expect(badge).toContainText(/\s1\s*$/);
   });
 
+  test('@workbench browses and searches a large archive in bounded pages', async ({
+    page,
+    weaver,
+  }) => {
+    const archiveSize = 1_200;
+    weaver.seedArchivedSessions(archiveSize);
+    await page.goto(`${weaver.baseUrl}/?history=true`);
+
+    const pager = page.getByRole('navigation', { name: 'Session pages' });
+    const previous = pager.getByRole('button', { name: 'Previous' });
+    const next = pager.getByRole('button', { name: 'Next' });
+    const rows = page.getByTestId('session-list').locator('[data-session-id]');
+    const oldSession = page.locator('[data-session-id="archive-fixture-1"]');
+    const firstLink = rows.first().getByRole('link');
+
+    await expect(next).toBeEnabled();
+    await expect(previous).toBeDisabled();
+    await expect(firstLink).toBeVisible();
+    // Mount only a small fraction of the archive, regardless of the page size.
+    expect(await rows.count()).toBeLessThan(archiveSize / 4);
+    await expect(oldSession).toBeHidden();
+    const firstPageLink = (await firstLink.getAttribute('href')) ?? '';
+
+    await next.click();
+    await expect(previous).toBeEnabled();
+    await expect(firstLink).not.toHaveAttribute('href', firstPageLink);
+    const secondPageLink = (await firstLink.getAttribute('href')) ?? '';
+    await firstLink.click();
+    await expect(page).toHaveURL(`${weaver.baseUrl}${secondPageLink}`);
+    await page.goBack();
+    await expect(firstLink).toHaveAttribute('href', secondPageLink);
+
+    const search = page.getByTestId('fleet-search');
+    await search.fill('Archived goal 1 end');
+    await expect(oldSession).toBeVisible();
+    await expect(pager).toBeHidden();
+    await search.clear();
+    await expect(previous).toBeDisabled();
+
+    await page.getByTestId('all-view').click();
+    await page.getByTestId('search-history').check();
+    await search.fill('Archived goal');
+    await expect(next).toBeEnabled();
+    expect(await rows.count()).toBeLessThan(archiveSize / 4);
+  });
+
   test('@workbench pointer, keyboard, undo, preference, and SSE share one layout', async ({
     page,
     weaver,
