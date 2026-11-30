@@ -13,7 +13,9 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use bollard::errors::Error as DockerError;
-use bollard::models::{ContainerCreateBody, HostConfig, HostConfigCgroupnsModeEnum};
+use bollard::models::{
+    ContainerCreateBody, HostConfig, HostConfigCgroupnsModeEnum, ThrottleDevice,
+};
 use bollard::query_parameters::{
     AttachContainerOptionsBuilder, CreateContainerOptionsBuilder, ListContainersOptionsBuilder,
     LogsOptionsBuilder, RemoveContainerOptionsBuilder,
@@ -33,6 +35,7 @@ const CONTAINER_WEAVER_HOME: &str = "/home/app/.weaver";
 const CONTAINER_SESSION_SLUG_LENGTH: usize = 48;
 const CONTAINER_SESSION_HASH_LENGTH: usize = 12;
 const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
+const NANO_CPUS_PER_MILLICORE: i64 = 1_000_000;
 
 static RUNNER: OnceCell<Arc<dyn Runner>> = OnceCell::const_new();
 
@@ -75,7 +78,7 @@ impl Runner for ProcessRunner {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct ContainerConfig {
     image: String,
     home_volume: String,
@@ -84,6 +87,9 @@ struct ContainerConfig {
     network: String,
     api_url: String,
     cgroup_parent: Option<String>,
+    nano_cpus: Option<i64>,
+    read_iops: Option<Vec<ThrottleDevice>>,
+    write_iops: Option<Vec<ThrottleDevice>>,
 }
 
 /// Runs primary supervisors in their own Docker containers. Auxiliary
@@ -208,12 +214,15 @@ impl ContainerRunner {
                 format!("{}:/opt/uv", self.config.uv_volume),
                 "/var/run/docker.sock:/var/run/docker.sock".to_string(),
             ]),
+            blkio_device_read_iops: self.config.read_iops.clone(),
+            blkio_device_write_iops: self.config.write_iops.clone(),
             cap_add: Some(vec!["SYS_ADMIN".to_string()]),
             cgroup_parent: self.config.cgroup_parent.clone(),
             cgroupns_mode: Some(HostConfigCgroupnsModeEnum::PRIVATE),
             group_add: Some(vec![self.config.docker_gid.clone()]),
             memory,
             memory_swap: memory,
+            nano_cpus: self.config.nano_cpus,
             network_mode: Some(self.config.network.clone()),
             security_opt: Some(vec![
                 "apparmor=unconfined".to_string(),
@@ -400,7 +409,46 @@ fn container_config(mut value: impl FnMut(&str) -> Option<String>) -> Result<Con
         network: required_value(&mut value, "LOOM_SESSION_NETWORK")?,
         api_url: required_value(&mut value, "LOOM_SESSION_API_URL")?,
         cgroup_parent: value("LOOM_SESSION_CGROUP_PARENT").filter(|parent| !parent.is_empty()),
+        nano_cpus: value("LOOM_SESSION_CPU_MILLICORES")
+            .filter(|limit| !limit.is_empty())
+            .map(|limit| {
+                positive_limit(&limit, "LOOM_SESSION_CPU_MILLICORES")?
+                    .checked_mul(NANO_CPUS_PER_MILLICORE)
+                    .context("LOOM_SESSION_CPU_MILLICORES is too large")
+            })
+            .transpose()?,
+        read_iops: device_iops(&mut value, "LOOM_SESSION_READ_IOPS")?,
+        write_iops: device_iops(&mut value, "LOOM_SESSION_WRITE_IOPS")?,
     })
+}
+
+fn device_iops(
+    value: &mut impl FnMut(&str) -> Option<String>,
+    name: &str,
+) -> Result<Option<Vec<ThrottleDevice>>> {
+    let Some(limit) = value(name).filter(|limit| !limit.is_empty()) else {
+        return Ok(None);
+    };
+    let (device, rate) = limit
+        .rsplit_once(':')
+        .with_context(|| format!("{name} must be a device path followed by :IOPS"))?;
+    if !Path::new(device).is_absolute() {
+        bail!("{name} requires an absolute device path on the Docker host");
+    }
+    Ok(Some(vec![ThrottleDevice {
+        path: Some(device.to_string()),
+        rate: Some(positive_limit(rate, name)?),
+    }]))
+}
+
+fn positive_limit(value: &str, name: &str) -> Result<i64> {
+    let limit = value
+        .parse::<i64>()
+        .with_context(|| format!("{name} requires a positive integer limit"))?;
+    if limit <= 0 {
+        bail!("{name} requires a positive integer limit");
+    }
+    Ok(limit)
 }
 
 fn docker_gid(value: &mut impl FnMut(&str) -> Option<String>) -> Result<String> {
@@ -627,6 +675,9 @@ mod tests {
         let host = body.host_config.as_ref().unwrap();
         assert_eq!(host.network_mode.as_deref(), Some("loom_default"));
         assert_eq!(host.cgroup_parent, None);
+        assert_eq!(host.nano_cpus, None);
+        assert_eq!(host.blkio_device_read_iops, None);
+        assert_eq!(host.blkio_device_write_iops, None);
         assert_eq!(host.memory, Some(8 * BYTES_PER_GIB as i64));
         assert_eq!(host.memory_swap, host.memory);
         assert_eq!(host.auto_remove, Some(true));
@@ -649,10 +700,13 @@ mod tests {
     }
 
     #[test]
-    fn docker_create_request_uses_configured_cgroup_parent() {
+    fn docker_create_request_uses_configured_resource_limits() {
         let mut runner = container_runner();
         runner.config = container_config(|name| match name {
             "LOOM_SESSION_CGROUP_PARENT" => Some("loom-sessions.slice".to_string()),
+            "LOOM_SESSION_CPU_MILLICORES" => Some("1500".to_string()),
+            "LOOM_SESSION_READ_IOPS" => Some("/dev/nvme0n1:400".to_string()),
+            "LOOM_SESSION_WRITE_IOPS" => Some("/dev/nvme0n1:250".to_string()),
             _ => container_environment(name),
         })
         .unwrap();
@@ -660,9 +714,17 @@ mod tests {
         let body = runner
             .create_body(&launch_options(cwd, &[]), 8, None)
             .unwrap();
+        let request = serde_json::to_value(body).unwrap();
+        let host = &request["HostConfig"];
+        assert_eq!(host["CgroupParent"], "loom-sessions.slice");
+        assert_eq!(host["NanoCpus"], 1_500_000_000_i64);
         assert_eq!(
-            serde_json::to_value(body).unwrap()["HostConfig"]["CgroupParent"],
-            "loom-sessions.slice"
+            host["BlkioDeviceReadIOps"],
+            serde_json::json!([{"Path": "/dev/nvme0n1", "Rate": 400}])
+        );
+        assert_eq!(
+            host["BlkioDeviceWriteIOps"],
+            serde_json::json!([{"Path": "/dev/nvme0n1", "Rate": 250}])
         );
     }
 
