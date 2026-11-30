@@ -711,7 +711,7 @@ async fn handoff_session_inner(
         None => crate::chat::max_turn_seq(&st.db, &session.id).await?,
     };
     let current_goal = branch_mod::current_goal(&st.db, &branch).await?;
-    let context = crate::chat::read_handoff_context(
+    let context = match crate::chat::read_handoff_context(
         &st.db,
         &session.id,
         through,
@@ -719,7 +719,19 @@ async fn handoff_session_inner(
         HANDOFF_SUMMARY_CHARS,
         HANDOFF_RECENT_MESSAGES,
         HANDOFF_RECENT_CHARS,
-    ).await?;
+    ).await {
+        Ok(context) => context,
+        Err(error) => {
+            if source_task_quiesced {
+                if let Err(attach_error) = crate::acp::attach(&st.acp_ctx(), &session.id).await {
+                    return Err(HandoffError::internal(format!(
+                        "could not read handoff context ({error}); could not restore the source driver ({attach_error})"
+                    )));
+                }
+            }
+            return Err(error.into());
+        }
+    };
     // Only after the source provider has accepted the handoff preflight do we
     // mint a replacement credential. The old credential remains valid until
     // the replacement policy commits; every failure below revokes only this

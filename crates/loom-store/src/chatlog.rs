@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::TryStreamExt;
@@ -121,7 +121,7 @@ const TRANSCRIPT_CACHE_CAPACITY: usize = 8;
 const TRANSCRIPT_CACHE_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 
 fn file_stamps(files: &[PathBuf]) -> Vec<FileStamp> {
-    let mut stamps = files
+    files
         .iter()
         .map(|path| {
             let metadata = path.metadata().ok();
@@ -131,43 +131,48 @@ fn file_stamps(files: &[PathBuf]) -> Vec<FileStamp> {
                 modified: metadata.and_then(|m| m.modified().ok()),
             }
         })
-        .collect::<Vec<_>>();
-    stamps.sort_by(|a, b| a.path.cmp(&b.path));
-    stamps
+        .collect()
 }
 
-/// Locate and parse a terminal transcript on the blocking pool, memoizing both
-/// positive and negative results briefly. Holding the process-local cache lock
-/// makes concurrent identical walks single-flight.
-fn cached_terminal_conversation(session: &Session) -> Option<Arc<Log>> {
-    let cache = TRANSCRIPT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache
+fn transcript_cache() -> MutexGuard<'static, HashMap<String, CachedTranscript>> {
+    TRANSCRIPT_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(hit) = cache.get_mut(&session.id) {
-        // Do not memoize "no transcript" for the full TTL: a newly launched
-        // agent creates its first file immediately after an empty probe.
-        if hit.log.is_some() && hit.checked_at.elapsed() < TRANSCRIPT_CACHE_TTL {
-            hit.last_used_at = Instant::now();
-            return hit.log.clone();
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Reuse small parsed transcripts. Retain only the ordered file stamps for a
+/// larger preview so its block indices can still be checked.
+fn cached_terminal_conversation(session: &Session) -> Option<Arc<Log>> {
+    if let Some(hit) = transcript_cache().get_mut(&session.id) {
+        hit.last_used_at = Instant::now();
+        if let Some(log) = &hit.log {
+            if hit.checked_at.elapsed() < TRANSCRIPT_CACHE_TTL {
+                return Some(log.clone());
+            }
         }
     }
 
     let files = locate(session);
     let stamps = file_stamps(&files);
-    if let Some(hit) = cache.get_mut(&session.id) {
+    if let Some(hit) = transcript_cache().get_mut(&session.id) {
         if hit.files == stamps {
-            hit.checked_at = Instant::now();
-            hit.last_used_at = Instant::now();
-            return hit.log.clone();
+            if let Some(log) = &hit.log {
+                hit.checked_at = Instant::now();
+                hit.last_used_at = Instant::now();
+                return Some(log.clone());
+            }
         }
     }
 
-    let log = transcript::parse_files(&files).map(Arc::new);
-    if stamps.iter().map(|file| file.len).sum::<u64>() > TRANSCRIPT_CACHE_SOURCE_BYTES {
-        cache.remove(&session.id);
-        return log;
-    }
+    let Some(log) = transcript::parse_files(&files) else {
+        transcript_cache().remove(&session.id);
+        return None;
+    };
+    let log = Arc::new(log);
+    let cacheable =
+        stamps.iter().map(|file| file.len).sum::<u64>() <= TRANSCRIPT_CACHE_SOURCE_BYTES;
+    let mut cache = transcript_cache();
     if !cache.contains_key(&session.id) && cache.len() >= TRANSCRIPT_CACHE_CAPACITY {
         if let Some(oldest) = cache
             .iter()
@@ -183,10 +188,77 @@ fn cached_terminal_conversation(session: &Session) -> Option<Arc<Log>> {
             checked_at: Instant::now(),
             last_used_at: Instant::now(),
             files: stamps,
-            log: log.clone(),
+            log: cacheable.then(|| log.clone()),
         },
     );
-    log
+    Some(log)
+}
+
+#[derive(Debug)]
+pub struct TranscriptChanged;
+
+impl std::fmt::Display for TranscriptChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The terminal transcript changed. Refresh the conversation before looking up a block.",
+        )
+    }
+}
+
+impl std::error::Error for TranscriptChanged {}
+
+fn terminal_block(
+    session: &Session,
+    message: usize,
+    block: usize,
+) -> anyhow::Result<Option<Option<Block>>> {
+    let preview = transcript_cache().get_mut(&session.id).map(|entry| {
+        entry.last_used_at = Instant::now();
+        entry.clone()
+    });
+    if let Some(log) = preview.as_ref().and_then(|entry| entry.log.as_ref()) {
+        return Ok(Some(
+            log.messages
+                .get(message)
+                .and_then(|msg| msg.blocks.get(block))
+                .cloned(),
+        ));
+    }
+    let files = locate(session);
+    if preview
+        .as_ref()
+        .is_some_and(|entry| file_stamps(&files) != entry.files)
+    {
+        return Err(TranscriptChanged.into());
+    }
+    let Some((_, messages)) = transcript::messages_from_files(&files).ok().flatten() else {
+        return if preview.is_some() {
+            Err(TranscriptChanged.into())
+        } else {
+            Ok(None)
+        };
+    };
+    let mut found = None;
+    for (index, msg) in messages.enumerate() {
+        let Ok(msg) = msg else {
+            return if preview.is_some() {
+                Err(TranscriptChanged.into())
+            } else {
+                Ok(None)
+            };
+        };
+        if index == message {
+            found = msg.blocks.into_iter().nth(block);
+            break;
+        }
+    }
+    if preview
+        .as_ref()
+        .is_some_and(|entry| file_stamps(&files) != entry.files)
+    {
+        return Err(TranscriptChanged.into());
+    }
+    Ok(Some(found))
 }
 
 /// Path to the saved `<log_dir>/<branch>/chat.json`, whether or not it exists.
@@ -388,15 +460,9 @@ pub async fn conversation_block(
     if session.protocol != "acp" {
         let terminal = session.clone();
         let native = tokio::task::spawn_blocking(move || {
-            let files = locate(&terminal);
-            let (_, mut messages) = transcript::messages_from_files(&files)?;
-            Some(
-                messages
-                    .nth(message as usize)
-                    .and_then(|message| message.blocks.into_iter().nth(block as usize)),
-            )
+            terminal_block(&terminal, message as usize, block as usize)
         })
-        .await?;
+        .await??;
         if let Some(block) = native {
             return Ok(block);
         }

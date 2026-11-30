@@ -18,7 +18,7 @@ pub mod codex;
 pub mod normalized;
 
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -54,23 +54,27 @@ fn detect_lines(lines: impl Iterator<Item = impl AsRef<str>>) -> Option<Source> 
         .filter(|line| !line.as_ref().trim().is_empty())
         .take(40)
     {
-        let Some(v) = decode_line(line) else {
-            continue;
-        };
-        let t = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        if v.get("payload").is_some()
-            && matches!(
-                t,
-                "session_meta" | "response_item" | "event_msg" | "turn_context"
-            )
-        {
-            return Some(Source::Codex);
-        }
-        if matches!(t, "user" | "assistant") && v.get("message").is_some() {
-            return Some(Source::Claude);
+        if let Some(source) = decode_line(line).as_ref().and_then(record_source) {
+            return Some(source);
         }
     }
     None
+}
+
+fn record_source(record: &Value) -> Option<Source> {
+    let kind = record.get("type")?.as_str()?;
+    if record.get("payload").is_some()
+        && matches!(
+            kind,
+            "session_meta" | "response_item" | "event_msg" | "turn_context"
+        )
+    {
+        Some(Source::Codex)
+    } else if matches!(kind, "user" | "assistant") && record.get("message").is_some() {
+        Some(Source::Claude)
+    } else {
+        None
+    }
 }
 
 fn decode_line(line: impl AsRef<str>) -> Option<Value> {
@@ -87,36 +91,75 @@ pub fn parse(jsonl: &str) -> Option<Log> {
 }
 
 /// Read a set of transcript files in order, holding only one raw line at a time.
-/// Unreadable files are skipped. Returns `None` when nothing parses.
+/// Return `None` on I/O failure so callers can try a saved capture.
 pub fn parse_files(paths: &[PathBuf]) -> Option<Log> {
-    let source = detect_lines(file_lines(paths))?;
-    let records = file_lines(paths).filter_map(decode_line);
-    match source {
-        Source::Claude => Some(claude::from_records(records)),
-        Source::Codex => Some(codex::from_records(records)),
-    }
+    let source = detect_file_source(paths).ok()??;
+    let mut read_failed = false;
+    let records =
+        file_records(paths).map_while(|record| record.map_err(|_| read_failed = true).ok());
+    let log = match source {
+        Source::Claude => claude::from_records(records),
+        Source::Codex => codex::from_records(records),
+    };
+    (!read_failed).then_some(log)
 }
 
 /// Iterate normalized messages without retaining already visited records.
 pub fn messages_from_files(
     paths: &[PathBuf],
-) -> Option<(Source, impl Iterator<Item = Message> + '_)> {
-    let source = detect_lines(file_lines(paths))?;
-    let messages =
-        file_lines(paths)
-            .filter_map(decode_line)
-            .filter_map(move |record| match source {
-                Source::Claude => claude::convert_record(&record),
-                Source::Codex => codex::convert_record(&record),
-            });
-    Some((source, messages))
+) -> io::Result<Option<(Source, impl Iterator<Item = io::Result<Message>> + '_)>> {
+    let Some(source) = detect_file_source(paths)? else {
+        return Ok(None);
+    };
+    let messages = file_records(paths).filter_map(move |record| match record {
+        Ok(record) => match source {
+            Source::Claude => claude::convert_record(&record),
+            Source::Codex => codex::convert_record(&record),
+        }
+        .map(Ok),
+        Err(error) => Some(Err(error)),
+    });
+    Ok(Some((source, messages)))
 }
 
-fn file_lines(paths: &[PathBuf]) -> impl Iterator<Item = String> + '_ {
-    paths
-        .iter()
-        .filter_map(|path| File::open(path).ok())
-        .flat_map(|file| BufReader::new(file).lines().map_while(Result::ok))
+fn detect_file_source(paths: &[PathBuf]) -> io::Result<Option<Source>> {
+    for line in file_lines(paths)
+        .filter(|line| {
+            line.as_ref()
+                .map_or(true, |bytes| !bytes.iter().all(u8::is_ascii_whitespace))
+        })
+        .take(40)
+    {
+        let bytes = line?;
+        if let Some(source) = serde_json::from_slice(&bytes)
+            .ok()
+            .as_ref()
+            .and_then(record_source)
+        {
+            return Ok(Some(source));
+        }
+    }
+    Ok(None)
+}
+
+fn file_records(paths: &[PathBuf]) -> impl Iterator<Item = io::Result<Value>> + '_ {
+    file_lines(paths).filter_map(|line| match line {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok().map(Ok),
+        Err(error) => Some(Err(error)),
+    })
+}
+
+fn file_lines(paths: &[PathBuf]) -> impl Iterator<Item = io::Result<Vec<u8>>> + '_ {
+    paths.iter().flat_map(|path| {
+        let (reader, error) = match File::open(path) {
+            Ok(file) => (Some(BufReader::new(file)), None),
+            Err(error) => (None, Some(error)),
+        };
+        error
+            .into_iter()
+            .map(Err)
+            .chain(reader.into_iter().flat_map(|reader| reader.split(b'\n')))
+    })
 }
 
 /// Read and render a worktree's transcript to markdown — locating it across both
@@ -293,6 +336,23 @@ mod tests {
         let log = parse(&codex).unwrap();
         assert_eq!(log.source, "codex");
         assert_eq!(log.messages.len(), 1);
+    }
+
+    #[test]
+    fn file_reader_continues_after_an_invalid_utf8_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let record = json!({"type": "user", "message": {"role": "user", "content": "hi"}});
+        let mut transcript = format!("{record}\n").into_bytes();
+        transcript.extend_from_slice(&[0xff, b'\n']);
+        transcript.extend_from_slice(record.to_string().as_bytes());
+        std::fs::write(&path, transcript).unwrap();
+
+        let paths = [path];
+        assert_eq!(parse_files(&paths).unwrap().messages.len(), 2);
+        let (_, messages) = messages_from_files(&paths).unwrap().unwrap();
+        assert_eq!(messages.collect::<io::Result<Vec<_>>>().unwrap().len(), 2);
+        assert!(parse_files(&[paths[0].clone(), dir.path().join("missing.jsonl")]).is_none());
     }
 
     #[test]

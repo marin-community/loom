@@ -2402,7 +2402,14 @@ async fn op_conversation_block(
     let st = &context.state;
     let (session, branch) = require_session(&st.db, &input.session).await?;
     crate::chatlog::conversation_block(&st.db, &session, &branch, input.message, input.block)
-        .await?
+        .await
+        .map_err(|error| {
+            if error.is::<crate::chatlog::TranscriptChanged>() {
+                AppError::conflict(error.to_string())
+            } else {
+                error.into()
+            }
+        })?
         .ok_or_else(|| AppError::not_found("conversation block"))
 }
 

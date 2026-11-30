@@ -81,9 +81,9 @@ pub async fn page(
     tokio::task::spawn_blocking(move || {
         let files = crate::chatlog::locate(&session);
         let native = |visit: &mut dyn FnMut(usize, &Message)| {
-            let (source, messages) = transcript::messages_from_files(&files)?;
+            let (source, messages) = transcript::messages_from_files(&files).ok()??;
             for (index, message) in messages.enumerate() {
-                visit(index, &message);
+                visit(index, &message.ok()?);
             }
             Some(source.as_str().to_owned())
         };
