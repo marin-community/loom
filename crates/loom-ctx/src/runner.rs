@@ -83,6 +83,7 @@ struct ContainerConfig {
     docker_gid: String,
     network: String,
     api_url: String,
+    cgroup_parent: Option<String>,
 }
 
 /// Runs primary supervisors in their own Docker containers. Auxiliary
@@ -208,6 +209,7 @@ impl ContainerRunner {
                 "/var/run/docker.sock:/var/run/docker.sock".to_string(),
             ]),
             cap_add: Some(vec!["SYS_ADMIN".to_string()]),
+            cgroup_parent: self.config.cgroup_parent.clone(),
             cgroupns_mode: Some(HostConfigCgroupnsModeEnum::PRIVATE),
             group_add: Some(vec![self.config.docker_gid.clone()]),
             memory,
@@ -397,6 +399,7 @@ fn container_config(mut value: impl FnMut(&str) -> Option<String>) -> Result<Con
         docker_gid: docker_gid(&mut value)?,
         network: required_value(&mut value, "LOOM_SESSION_NETWORK")?,
         api_url: required_value(&mut value, "LOOM_SESSION_API_URL")?,
+        cgroup_parent: value("LOOM_SESSION_CGROUP_PARENT").filter(|parent| !parent.is_empty()),
     })
 }
 
@@ -527,21 +530,25 @@ fn container_name(session: &str) -> String {
 mod tests {
     use super::*;
 
-    fn container_config_fixture() -> ContainerConfig {
-        ContainerConfig {
-            image: "registry.example/loom@sha256:abc".to_string(),
-            home_volume: "loom_home".to_string(),
-            uv_volume: "loom_uv".to_string(),
-            docker_gid: "999".to_string(),
-            network: "loom_default".to_string(),
-            api_url: "http://loom:7878".to_string(),
-        }
+    fn container_environment(name: &str) -> Option<String> {
+        Some(
+            match name {
+                "LOOM_SESSION_IMAGE" => "registry.example/loom@sha256:abc",
+                "LOOM_SESSION_HOME_VOLUME" => "loom_home",
+                "LOOM_SESSION_UV_VOLUME" => "loom_uv",
+                "LOOM_SESSION_DOCKER_GID" => "999",
+                "LOOM_SESSION_NETWORK" => "loom_default",
+                "LOOM_SESSION_API_URL" => "http://loom:7878",
+                _ => return None,
+            }
+            .to_string(),
+        )
     }
 
     fn container_runner() -> ContainerRunner {
         ContainerRunner {
             docker: Docker::connect_with_socket_defaults().unwrap(),
-            config: container_config_fixture(),
+            config: container_config(container_environment).unwrap(),
         }
     }
 
@@ -581,16 +588,11 @@ mod tests {
         assert!(error.to_string().contains("LOOM_SESSION_IMAGE"));
 
         let error = container_config(|name| {
-            let value = match name {
-                "LOOM_SESSION_IMAGE" => "loom:latest",
-                "LOOM_SESSION_HOME_VOLUME" => "loom_home",
-                "LOOM_SESSION_UV_VOLUME" => "loom_uv",
-                "LOOM_SESSION_DOCKER_GID" => "docker",
-                "LOOM_SESSION_NETWORK" => "loom_default",
-                "LOOM_SESSION_API_URL" => "http://loom:7878",
-                _ => return None,
-            };
-            Some(value.to_string())
+            if name == "LOOM_SESSION_DOCKER_GID" {
+                Some("docker".to_string())
+            } else {
+                container_environment(name)
+            }
         })
         .unwrap_err();
         assert!(error.to_string().contains("must be numeric"));
@@ -624,6 +626,7 @@ mod tests {
         assert_eq!(body.stdin_once, Some(false));
         let host = body.host_config.as_ref().unwrap();
         assert_eq!(host.network_mode.as_deref(), Some("loom_default"));
+        assert_eq!(host.cgroup_parent, None);
         assert_eq!(host.memory, Some(8 * BYTES_PER_GIB as i64));
         assert_eq!(host.memory_swap, host.memory);
         assert_eq!(host.auto_remove, Some(true));
@@ -643,6 +646,24 @@ mod tests {
         assert!(!rendered.contains("super-secret"));
         assert!(!rendered.contains("API_TOKEN"));
         assert!(!rendered.contains("agent --secret"));
+    }
+
+    #[test]
+    fn docker_create_request_uses_configured_cgroup_parent() {
+        let mut runner = container_runner();
+        runner.config = container_config(|name| match name {
+            "LOOM_SESSION_CGROUP_PARENT" => Some("loom-sessions.slice".to_string()),
+            _ => container_environment(name),
+        })
+        .unwrap();
+        let cwd = Path::new("/home/app/.weaver/repos/example/.worktrees/abc");
+        let body = runner
+            .create_body(&launch_options(cwd, &[]), 8, None)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(body).unwrap()["HostConfig"]["CgroupParent"],
+            "loom-sessions.slice"
+        );
     }
 
     #[test]

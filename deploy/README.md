@@ -226,6 +226,14 @@ Codex and Claude use for command sandboxing. Remove the first two and loom
 still runs with sessions unlimited; remove the seccomp exception and their
 command sandboxes cannot start.
 
+Set `LOOM_SESSION_CGROUP_PARENT` in the Loom server's environment to place new
+Docker session containers under a shared host cgroup. With Docker's systemd
+cgroup driver, use a slice name such as `loom-sessions.slice` and configure its
+CPU, memory, and disk I/O limits on the Docker host. The slice limits apply to
+all its sessions together. The per-session memory limit still applies inside
+the slice. Set the parent before launching sessions. Existing containers keep
+their original parent until recreated.
+
 The `app` user may also run `apt-get`, `apt` and `dpkg` under `sudo`, so an agent
 can install a system package it turns out to need (see
 [Agent runtime](#agent-runtime--client-packages)) instead of improvising around
