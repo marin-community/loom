@@ -49,7 +49,7 @@ impl From<anyhow::Error> for PageError {
     }
 }
 
-/// Read only enough normalized records to fill a page and detect a next page.
+/// Retain only one page of normalized records plus one to detect a next page.
 pub async fn page(
     db: &Db,
     session: &Session,

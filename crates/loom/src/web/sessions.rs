@@ -2007,7 +2007,7 @@ async fn op_conversation(
     let st = &context.state;
     let (session, branch) = require_session(&st.db, &input.session).await?;
     crate::chatlog::conversation_preview(&st.db, &session, &branch)
-        .await
+        .await?
         .ok_or_else(|| AppError::not_found("conversation"))
 }
 

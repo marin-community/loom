@@ -1025,7 +1025,7 @@ impl AcpHandle {
     /// Record the durable journal cutoff and quiesce the idle task for handoff.
     /// Ordered with prompts on the same channel; the reply arrives only after
     /// the task has removed its registry slot and will accept no more work, so
-    /// the returned journal cannot race a later completed turn.
+    /// the cutoff cannot race a later completed turn.
     pub async fn prepare_handoff(&self) -> Result<Option<(i64, i64)>> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx

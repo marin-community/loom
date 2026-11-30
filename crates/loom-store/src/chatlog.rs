@@ -273,17 +273,24 @@ fn elide_message_payloads(message: &mut Message, session_id: &str, m: usize) {
 
 /// The whole-conversation response with tool payloads elided as soon as the
 /// records are read or copied.
-pub async fn conversation_preview(db: &Db, session: &Session, branch: &Branch) -> Option<Log> {
+pub async fn conversation_preview(
+    db: &Db,
+    session: &Session,
+    branch: &Branch,
+) -> anyhow::Result<Option<Log>> {
     let log = if session.protocol == "acp" {
         if let Some(log) = journal_to_log(db, session).await {
-            return Some(log);
+            return Ok(Some(log));
         }
-        captured_log(db, branch).await?
+        captured_log(db, branch).await
     } else {
-        terminal_conversation(db, session, branch).await?
+        terminal_conversation(db, session, branch).await
+    };
+    let Some(log) = log else {
+        return Ok(None);
     };
     let session_id = session.id.clone();
-    tokio::task::spawn_blocking(move || match Arc::try_unwrap(log) {
+    let preview = tokio::task::spawn_blocking(move || match Arc::try_unwrap(log) {
         Ok(mut log) => {
             elide_tool_payloads(&mut log, &session_id);
             log
@@ -305,8 +312,8 @@ pub async fn conversation_preview(db: &Db, session: &Session, branch: &Branch) -
                 .collect(),
         },
     })
-    .await
-    .ok()
+    .await?;
+    Ok(Some(preview))
 }
 
 /// Prefer the provider's transcript and use the captured Iris log as fallback.
