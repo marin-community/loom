@@ -1,4 +1,4 @@
-//! Codex raw rollout transcript → [`iris`](super::iris) format.
+//! Normalize Codex transcripts into [`Log`](super::normalized::Log).
 //!
 //! Codex writes a `rollout-*.jsonl` per session, one JSON object per line, each
 //! `{ timestamp, type, payload }`. Two streams are interleaved: `response_item`
@@ -15,11 +15,11 @@
 
 use serde_json::Value;
 
-use super::iris::{Block, Log, Message, Role};
+use super::normalized::{Block, Log, Message, Role};
 
-/// Convert a Codex rollout transcript (concatenated JSONL is fine) into an iris
+/// Convert a Codex rollout transcript (concatenated JSONL is fine) into a normalized
 /// [`Log`]. Malformed lines and non-conversational records are skipped.
-pub fn to_iris(jsonl: &str) -> Log {
+pub fn normalize(jsonl: &str) -> Log {
     from_records(jsonl.lines().filter_map(super::decode_line))
 }
 
@@ -315,7 +315,7 @@ mod tests {
         ]
         .join("\n");
 
-        let log = to_iris(&jsonl);
+        let log = normalize(&jsonl);
         assert_eq!(log.source, "codex");
         assert_eq!(log.session_id.as_deref(), Some("sess-1"));
         assert_eq!(log.model.as_deref(), Some("gpt-5.5"));

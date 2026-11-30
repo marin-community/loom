@@ -2003,7 +2003,7 @@ async fn op_chat(context: OperationContext, input: ops::chat::Input) -> ApiResul
 async fn op_conversation(
     context: OperationContext,
     input: ops::conversation::Input,
-) -> ApiResult<weaver_core::transcript::iris::Log> {
+) -> ApiResult<weaver_core::transcript::normalized::Log> {
     let st = &context.state;
     let (session, branch) = require_session(&st.db, &input.session).await?;
     crate::chatlog::conversation_preview(&st.db, &session, &branch)
@@ -2398,7 +2398,7 @@ async fn op_config_set(
 async fn op_conversation_block(
     context: OperationContext,
     input: ops::conversation::block::Input,
-) -> ApiResult<weaver_core::transcript::iris::Block> {
+) -> ApiResult<weaver_core::transcript::normalized::Block> {
     let st = &context.state;
     let (session, branch) = require_session(&st.db, &input.session).await?;
     crate::chatlog::conversation_block(&st.db, &session, &branch, input.message, input.block)

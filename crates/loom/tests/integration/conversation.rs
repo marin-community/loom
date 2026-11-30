@@ -1,4 +1,4 @@
-//! `sessions.conversation` — the normalized iris log behind the dashboard's
+//! `sessions.conversation` — the normalized log behind the dashboard's
 //! Conversation tab.
 
 use serde_json::json;
@@ -6,8 +6,8 @@ use serial_test::serial;
 
 use crate::fixtures::{plant_claude_transcript, HomeGuard, TestServer};
 
-/// With a transcript present, the endpoint returns the parsed iris log: source,
-/// model, and the user/assistant turns the viewer renders.
+/// The endpoint returns the normalized transcript with the source, model,
+/// and turns the viewer renders.
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conversation_endpoint_returns_the_iris_log() {
@@ -253,6 +253,16 @@ async fn acp_history_search_is_literal_filtered_and_honest_about_tool_input() {
         &id,
         0,
         1,
+        loom::chat::kind::TURN_END,
+        &json!({ "stop_reason": "end_turn" }),
+    )
+    .await
+    .unwrap();
+    loom::chat::insert(
+        &ts.state.db,
+        &id,
+        1,
+        0,
         loom::chat::kind::TOOL_CALL,
         &json!({
             "tool_call_id": "call-1",
@@ -285,6 +295,15 @@ async fn acp_history_search_is_literal_filtered_and_honest_about_tool_input() {
         tool.get("tool_input").is_none(),
         "ACP did not supply invocation arguments"
     );
+    let block = client
+        .post(
+            "/api/sessions/conversation/block",
+            json!({ "session": id, "message": 1, "block": 1 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(block["kind"], "tool_result");
+    assert_eq!(block["output"], "all green");
 
     assert!(
         client

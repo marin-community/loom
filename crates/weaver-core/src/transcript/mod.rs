@@ -1,13 +1,8 @@
 //! Reading a coding agent's conversation transcript and rendering it for review.
 //!
-//! Two parts, deliberately separated:
-//!
-//! 1. **raw → iris** — per-agent converters ([`claude::to_iris`],
-//!    [`codex::to_iris`]) flatten an agent's own transcript shape into the one
-//!    normalized [`iris`] format. [`parse`] sniffs which agent produced a log and
-//!    dispatches.
-//! 2. **iris → markdown** — [`iris::render_markdown`] turns that normalized log
-//!    into a readable, markdown-like conversation, agent-agnostic.
+//! [`parse`] identifies the provider and selects [`claude::normalize`] or
+//! [`codex::normalize`]. Both produce a [`normalized::Log`] that
+//! [`normalized::render_markdown`] can render for review.
 //!
 //! Plus the filesystem glue to *find* a worktree's transcript: Claude Code keys
 //! its `~/.claude/projects/<munged-cwd>/` dir off the working directory, so a
@@ -20,7 +15,7 @@
 
 pub mod claude;
 pub mod codex;
-pub mod iris;
+pub mod normalized;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -28,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-pub use iris::{Block, Log, Message, Role};
+pub use normalized::{Block, Log, Message, Role};
 
 /// Which agent produced a raw transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,12 +77,12 @@ fn decode_line(line: impl AsRef<str>) -> Option<Value> {
     serde_json::from_str(line.as_ref()).ok()
 }
 
-/// Parse a raw transcript into the iris format, auto-detecting the agent. Returns
+/// Parse a raw transcript into the normalized transcript format, auto-detecting the agent. Returns
 /// `None` when the format isn't recognised.
 pub fn parse(jsonl: &str) -> Option<Log> {
     match detect(jsonl)? {
-        Source::Claude => Some(claude::to_iris(jsonl)),
-        Source::Codex => Some(codex::to_iris(jsonl)),
+        Source::Claude => Some(claude::normalize(jsonl)),
+        Source::Codex => Some(codex::normalize(jsonl)),
     }
 }
 

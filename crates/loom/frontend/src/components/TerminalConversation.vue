@@ -23,7 +23,7 @@ import TransitionProgressStrip from './TransitionProgressStrip.vue';
 
 // The Conversation tab for a *terminal-backend* session (`protocol='terminal'`):
 // the agent's chat with the model, rendered for review and — while the agent is
-// live — driven. Reads the normalized iris log from
+// live — driven. Reads the normalized log from
 // `GET /sessions/{id}/conversation` (live transcript when present, else the
 // capture archived on teardown) and renders it as a *skimmable* log — prose
 // stays in full view, while the agent's machinery (tool calls + outputs,

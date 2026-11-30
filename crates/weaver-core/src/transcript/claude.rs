@@ -1,4 +1,4 @@
-//! Claude Code raw transcript → [`iris`](super::iris) format.
+//! Normalize Claude Code transcripts into [`Log`](super::normalized::Log).
 //!
 //! Claude Code writes one JSON object per line. The conversation lives in
 //! `user` / `assistant` records, each with a `message.content` that is either a
@@ -10,11 +10,11 @@
 
 use serde_json::Value;
 
-use super::iris::{Block, Log, Message, Role};
+use super::normalized::{Block, Log, Message, Role};
 
-/// Convert a Claude Code transcript (concatenated JSONL is fine) into an iris
+/// Convert a Claude Code transcript (concatenated JSONL is fine) into a normalized
 /// [`Log`]. Malformed lines and non-message records are skipped.
-pub fn to_iris(jsonl: &str) -> Log {
+pub fn normalize(jsonl: &str) -> Log {
     from_records(jsonl.lines().filter_map(super::decode_line))
 }
 
@@ -182,7 +182,7 @@ mod tests {
         ]
         .join("\n");
 
-        let log = to_iris(&jsonl);
+        let log = normalize(&jsonl);
         assert_eq!(log.source, "claude");
         assert_eq!(log.session_id.as_deref(), Some("s1"));
         assert_eq!(log.model.as_deref(), Some("claude-opus-4-8"));
@@ -205,7 +205,7 @@ mod tests {
             "type": "user", "isMeta": true,
             "message": {"role": "user", "content": "injected primer"}
         }));
-        let log = to_iris(&jsonl);
+        let log = normalize(&jsonl);
         assert_eq!(log.messages.len(), 1);
         assert!(matches!(log.messages[0].role, Role::Context));
     }

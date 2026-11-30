@@ -136,10 +136,10 @@ export interface WeaverFixture {
   /** Create an *unclaimed* backlog issue via `POST /api/issues/backlog/create`
    *  — the kind the Issues pane offers a Launch button for. */
   seedBacklogIssue(repoRoot: string, title: string, body?: string): Promise<Issue>;
-  /** Plant a normalized iris conversation log for a session so the Conversation
+  /** Plant a normalized conversation log for a session so the Conversation
    *  tab has something to render. Points `session.log_dir` at a temp folder and
    *  writes the log where the endpoint's capture fallback reads it
-   *  (`<log_dir>/<branch-slug>/chat.json`). `log` is an iris `Log` shape. */
+   *  (`<log_dir>/<branch-slug>/chat.json`). `log` is a normalized `Log` shape. */
   seedConversation(session: Session, log: unknown): Promise<void>;
   /** Seed protected input in the worker-private database for queue UI coverage. */
   seedSessionUpdate(

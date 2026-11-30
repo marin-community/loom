@@ -38,9 +38,8 @@ it when present.
   stable `(turn, seq)` positions behind opaque cursors. SQL applies the role
   and kind filters. Listing pages in SQL, and search scans candidates one at
   a time to match the normalized text.
-- Terminal sessions normalize the provider's native JSONL transcript through
-  Iris on read, or read the archived Iris `chat.json` after teardown. History
-  scans the file incrementally and retains only the requested page.
+- Terminal history scans the provider's native JSONL or the archived
+  `chat.json` incrementally and retains only the requested page.
 
 Terminal records are intentionally not imported into a second live SQLite
 store. The native transcript remains mutable while an agent runs. Importing

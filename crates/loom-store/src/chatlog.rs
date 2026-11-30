@@ -3,13 +3,13 @@
 //! Archiving tears down a session's worktree, but its agent's conversation
 //! transcript lives outside the worktree (`~/.claude/projects/…`,
 //! `~/.codex/sessions/…`) and survives. At archive time [`capture`] locates that
-//! transcript, normalizes it to the [iris format](weaver_core::transcript::iris),
+//! transcript, converts it to the [normalized format](weaver_core::transcript::normalized),
 //! and writes two files under `<log_dir>/<branch>/`:
 //!
-//! * `chat.json` — the normalized iris log (machine-readable, re-renderable).
+//! * `chat.json` — the normalized log (machine-readable, re-renderable).
 //! * `chat.md` — a readable markdown render for review.
 //!
-//! [`conversation_preview`] loads the iris log for the dashboard's Conversation
+//! [`conversation_preview`] loads the normalized transcript for the dashboard's Conversation
 //! view, working for both a live session (parse the transcript fresh) and an
 //! archived one (the live transcript usually still exists; the captured
 //! `chat.json` is the durable fallback if it's been cleaned up).
@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::TryStreamExt;
@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use weaver_core::branch::Branch;
 use weaver_core::transcript;
-use weaver_core::transcript::iris::{self, Block, Log, Message, Role};
+use weaver_core::transcript::normalized::{self, Block, Log, Message, Role};
 
 use crate::chat::{kind, ChatBlockRow, ChatBlockView};
 use crate::db::Db;
@@ -189,9 +189,7 @@ fn cached_terminal_conversation(session: &Session) -> Option<Arc<Log>> {
     log
 }
 
-/// The captured iris-JSON path for a session's branch (`<log_dir>/<branch>/
-/// chat.json`), whether or not it exists yet. `None` only when the log dir can't
-/// be resolved.
+/// Path to the saved `<log_dir>/<branch>/chat.json`, whether or not it exists.
 pub async fn captured_json_path(db: &Db, branch: &Branch) -> Option<PathBuf> {
     Some(
         log_dir(db)
@@ -316,7 +314,7 @@ pub async fn conversation_preview(
     Ok(Some(preview))
 }
 
-/// Prefer the provider's transcript and use the captured Iris log as fallback.
+/// Prefer the provider's transcript and use the captured normalized transcript as fallback.
 pub async fn terminal_conversation(
     db: &Db,
     session: &Session,
@@ -353,7 +351,20 @@ async fn captured_log(db: &Db, branch: &Branch) -> Option<Arc<Log>> {
 }
 
 // Only rows that produce a message count toward the public message index.
-const IRIS_KINDS: &str = r#"["user_message","agent_message","thought","tool_call","plan","permission_request","mode_change","usage","handoff"]"#;
+static CONVERSATION_MESSAGE_KINDS: LazyLock<String> = LazyLock::new(|| {
+    json!([
+        kind::USER_MESSAGE,
+        kind::AGENT_MESSAGE,
+        kind::THOUGHT,
+        kind::TOOL_CALL,
+        kind::PLAN,
+        kind::PERMISSION_REQUEST,
+        kind::MODE_CHANGE,
+        kind::USAGE,
+        kind::HANDOFF,
+    ])
+    .to_string()
+});
 
 pub async fn conversation_block(
     db: &Db,
@@ -363,18 +374,15 @@ pub async fn conversation_block(
     block: u32,
 ) -> anyhow::Result<Option<Block>> {
     if session.protocol == "acp" && crate::chat::max_turn_seq(db, &session.id).await?.is_some() {
-        let row = sqlx::query_as::<_, ChatBlockRow>(
-            "SELECT turn, seq, kind, payload, created_at FROM chat_blocks
-             WHERE session_id = ? AND kind IN (SELECT value FROM json_each(?))
-             ORDER BY turn, seq LIMIT 1 OFFSET ?",
-        )
-        .bind(&session.id)
-        .bind(IRIS_KINDS)
-        .bind(i64::from(message))
-        .fetch_optional(db)
-        .await?;
+        let query = format!("{CONVERSATION_MESSAGE_ROWS} LIMIT 1 OFFSET ?");
+        let row = sqlx::query_as::<_, ChatBlockRow>(&query)
+            .bind(&session.id)
+            .bind(CONVERSATION_MESSAGE_KINDS.as_str())
+            .bind(i64::from(message))
+            .fetch_optional(db)
+            .await?;
         return Ok(row
-            .and_then(|row| journal_message(&row.into()))
+            .map(journal_message)
             .and_then(|message| message.blocks.into_iter().nth(block as usize)));
     }
     if session.protocol != "acp" {
@@ -399,7 +407,7 @@ pub async fn conversation_block(
     Ok(tokio::task::spawn_blocking(move || {
         let file = std::fs::File::open(path).ok()?;
         let mut found = None;
-        iris::read_messages(std::io::BufReader::new(file), &mut |index, msg| {
+        normalized::read_messages(std::io::BufReader::new(file), &mut |index, msg| {
             if index == message as usize {
                 found = msg.blocks.get(block as usize).cloned();
             }
@@ -410,7 +418,7 @@ pub async fn conversation_block(
     .await?)
 }
 
-/// Map an ACP session's chat journal ([`crate::chat`]) to an iris [`Log`].
+/// Map an ACP session's chat journal ([`crate::chat`]) to a normalized [`Log`].
 /// Blocks map as: `user_message` → User/Text, `agent_message` → Assistant/Text,
 /// `thought` → Assistant/Thinking, `tool_call` → Assistant ToolUse+ToolResult.
 /// ACP-only kinds (`plan`, `permission_request`, `mode_change`, `usage`,
@@ -419,24 +427,26 @@ pub async fn conversation_block(
 async fn journal_to_log(db: &Db, session: &Session) -> Option<Log> {
     crate::chat::max_turn_seq(db, &session.id).await.ok()??;
     let mut log = journal_log(session);
-    let mut rows = sqlx::query_as::<_, ChatBlockRow>(IRIS_ROWS)
+    let mut rows = sqlx::query_as::<_, ChatBlockRow>(CONVERSATION_MESSAGE_ROWS)
         .bind(&session.id)
-        .bind(IRIS_KINDS)
+        .bind(CONVERSATION_MESSAGE_KINDS.as_str())
         .fetch(db);
     while let Some(row) = rows.try_next().await.ok()? {
-        if let Some(mut message) = journal_message(&row.into()) {
-            elide_message_payloads(&mut message, &session.id, log.messages.len());
-            log.messages.push(message);
-        }
+        let mut message = journal_message(row);
+        elide_message_payloads(&mut message, &session.id, log.messages.len());
+        log.messages.push(message);
     }
     Some(log)
 }
 
-const IRIS_ROWS: &str = "SELECT turn, seq, kind, payload, created_at FROM chat_blocks
+const CONVERSATION_MESSAGE_ROWS: &str =
+    "SELECT turn, seq, kind, payload, created_at FROM chat_blocks
     WHERE session_id = ? AND kind IN (SELECT value FROM json_each(?)) ORDER BY turn, seq";
 
-fn journal_message(b: &ChatBlockView) -> Option<Message> {
-    let ts = Some(b.created_at.clone());
+// Each row selected by CONVERSATION_MESSAGE_ROWS produces exactly one message.
+fn journal_message(row: ChatBlockRow) -> Message {
+    let b: ChatBlockView = row.into();
+    let ts = Some(b.created_at);
     let p = &b.payload;
     let text = |key: &str| {
         p.get(key)
@@ -444,7 +454,7 @@ fn journal_message(b: &ChatBlockView) -> Option<Message> {
             .unwrap_or_default()
             .to_string()
     };
-    Some(match b.kind.as_str() {
+    match b.kind.as_str() {
         kind::USER_MESSAGE => Message::new(Role::User, ts, vec![Block::text(text("text"))]),
         kind::AGENT_MESSAGE => Message::new(Role::Assistant, ts, vec![Block::text(text("text"))]),
         kind::THOUGHT => Message::new(Role::Assistant, ts, vec![Block::thinking(text("text"))]),
@@ -484,16 +494,12 @@ fn journal_message(b: &ChatBlockView) -> Option<Message> {
                 ],
             )
         }
-        kind::PLAN | kind::PERMISSION_REQUEST | kind::MODE_CHANGE | kind::USAGE | kind::HANDOFF => {
-            Message::new(
-                Role::Context,
-                ts,
-                vec![Block::text(context_note(&b.kind, p))],
-            )
-        }
-        // turn_end: a boundary marker.
-        _ => return None,
-    })
+        _ => Message::new(
+            Role::Context,
+            ts,
+            vec![Block::text(context_note(&b.kind, p))],
+        ),
+    }
 }
 
 fn journal_log(session: &Session) -> Log {
@@ -532,8 +538,7 @@ pub(crate) fn tool_content_text(content: Option<&Value>) -> String {
     parts.join("\n")
 }
 
-/// A one-line context note for an ACP-only block kind, flattened into the iris
-/// export as injected context.
+/// A one-line note for an ACP-only block kind in the normalized export.
 pub(crate) fn context_note(kind: &str, p: &Value) -> String {
     match kind {
         kind::PLAN => {
@@ -593,8 +598,7 @@ pub async fn capture(
     session: &Session,
     branch: &Branch,
 ) -> (Option<PathBuf>, Vec<String>) {
-    // An ACP session's transcript is loom's own chat journal; map it to iris
-    // and write the same `chat.json`/`chat.md` pair.
+    // ACP archives stream the chat journal into the same capture files.
     if session.protocol == "acp" {
         return capture_acp(db, session, branch).await;
     }
@@ -707,7 +711,7 @@ async fn write_journal(
          FROM messages",
     )
     .bind(&session.id)
-    .bind(IRIS_KINDS)
+    .bind(CONVERSATION_MESSAGE_KINDS.as_str())
     .fetch_one(&mut *snapshot)
     .await?;
 
@@ -720,12 +724,12 @@ async fn write_journal(
     let header = journal_log(session).to_json();
     let prefix = header
         .strip_suffix("[]\n}")
-        .ok_or_else(|| anyhow::anyhow!("invalid empty Iris journal header"))?;
+        .ok_or_else(|| anyhow::anyhow!("invalid empty conversation export header"))?;
     json_file.write_all(prefix.as_bytes()).await?;
     json_file.write_all(b"[").await?;
     markdown
         .write_all(
-            iris::markdown_header(
+            normalized::markdown_header(
                 "acp",
                 None,
                 count as usize,
@@ -737,25 +741,24 @@ async fn write_journal(
     let mut previous = None;
     let mut rendered = String::new();
     {
-        let mut rows = sqlx::query_as::<_, ChatBlockRow>(IRIS_ROWS)
+        let mut rows = sqlx::query_as::<_, ChatBlockRow>(CONVERSATION_MESSAGE_ROWS)
             .bind(&session.id)
-            .bind(IRIS_KINDS)
+            .bind(CONVERSATION_MESSAGE_KINDS.as_str())
             .fetch(&mut *snapshot);
         while let Some(row) = rows.try_next().await? {
-            if let Some(message) = journal_message(&row.into()) {
-                if previous.is_some() {
-                    json_file.write_all(b",").await?;
-                }
-                let message_json = serde_json::to_string_pretty(&message)?;
-                for line in message_json.lines() {
-                    json_file.write_all(b"\n    ").await?;
-                    json_file.write_all(line.as_bytes()).await?;
-                }
-                iris::render_message(&mut rendered, &message, previous);
-                markdown.write_all(rendered.as_bytes()).await?;
-                rendered.clear();
-                previous = Some(message.role);
+            let message = journal_message(row);
+            if previous.is_some() {
+                json_file.write_all(b",").await?;
             }
+            let message_json = serde_json::to_string_pretty(&message)?;
+            for line in message_json.lines() {
+                json_file.write_all(b"\n    ").await?;
+                json_file.write_all(line.as_bytes()).await?;
+            }
+            normalized::render_message(&mut rendered, &message, previous);
+            markdown.write_all(rendered.as_bytes()).await?;
+            rendered.clear();
+            previous = Some(message.role);
         }
     }
     snapshot.commit().await?;
@@ -787,7 +790,7 @@ async fn publish_capture(staging: &Path, dest: &Path) -> std::io::Result<PathBuf
     Ok(md)
 }
 
-/// Write the iris JSON and rendered markdown into `dest`, returning the markdown
+/// Write the normalized transcript JSON and rendered markdown into `dest`, returning the markdown
 /// path.
 fn write_log(dest: &Path, log: &Log) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dest)?;
@@ -800,7 +803,7 @@ fn write_log(dest: &Path, log: &Log) -> std::io::Result<PathBuf> {
     let mut previous = None;
     let mut rendered = String::new();
     for message in &log.messages {
-        iris::render_message(&mut rendered, message, previous);
+        normalized::render_message(&mut rendered, message, previous);
         markdown.write_all(rendered.as_bytes())?;
         rendered.clear();
         previous = Some(message.role);

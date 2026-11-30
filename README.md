@@ -370,7 +370,7 @@ renders the same local log without contacting the server.
 
 Agents can page or literally search that same normalized history through
 session-scoped REST. ACP reads its durable journal; terminal agents normalize
-their native transcript on read and use the archived Iris capture as fallback.
+their native transcript on read and use the archived transcript capture as fallback.
 The aggregate MCP server exposes `loom.session_history` and
 `loom.session_search` as thin structured clients for those routes. See
 [Session history and search](docs/session-history.md) for the record, cursor,

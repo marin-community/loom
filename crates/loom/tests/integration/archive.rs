@@ -16,7 +16,7 @@ use weaver_api::operations::branches;
 
 /// Archiving captures the agent's conversation log: it locates the Claude Code
 /// transcript for the worktree (under `~/.claude/projects/<munged-cwd>/`),
-/// normalizes it, and writes a rendered `chat.md` and an iris `chat.json` under
+/// normalizes it, and writes a rendered `chat.md` and a normalized `chat.json` under
 /// the configured session log dir — all before the worktree is torn down.
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -64,7 +64,7 @@ async fn archive_captures_the_conversation_log() {
     let branch = res["branch"].as_str().unwrap();
     let slug = branch.replace('/', "-");
 
-    // Both the rendered markdown and the normalized iris JSON are written.
+    // Both the rendered markdown and the normalized JSON are written.
     let md = std::fs::read_to_string(logs.path().join(&slug).join("chat.md"))
         .expect("chat.md should be captured on archive");
     assert!(md.contains("# Conversation log"), "rendered markdown: {md}");
@@ -79,9 +79,9 @@ async fn archive_captures_the_conversation_log() {
 
     let raw_json = std::fs::read_to_string(logs.path().join(&slug).join("chat.json"))
         .expect("chat.json should be captured on archive");
-    let iris: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
-    assert_eq!(iris["source"], "claude");
-    assert_eq!(iris["messages"].as_array().unwrap().len(), 2);
+    let transcript: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(transcript["source"], "claude");
+    assert_eq!(transcript["messages"].as_array().unwrap().len(), 2);
 }
 
 #[serial]

@@ -1,15 +1,13 @@
-//! The **iris log format**: one normalized, agent-agnostic representation of a
-//! coding-agent conversation, plus its markdown renderer.
+//! A provider-neutral conversation transcript and its Markdown renderer.
 //!
 //! Every agent (Claude Code, Codex, …) records its conversation in its own raw
 //! format. The per-agent converters ([`super::claude`], [`super::codex`]) flatten
 //! those into this single [`Log`] — a list of [`Message`]s, each a role and an
 //! ordered list of [`Block`]s. Everything downstream (the markdown renderer
-//! here, anything that wants to read a captured log) speaks only iris, so it
-//! never has to know which agent produced it.
+//! here, anything that wants to read a captured log) can use the same format.
 //!
-//! [`Log`] is `serde`-serializable, so a captured conversation persists as iris
-//! JSON and re-renders later without re-parsing the agent's raw transcript.
+//! [`Log`] serializes to JSON so a saved conversation can be rendered again
+//! without reading the agent's raw transcript.
 
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -29,7 +27,7 @@ pub struct Log {
     pub messages: Vec<Message>,
 }
 
-/// Visit the messages of a captured Iris log and return its source.
+/// Visit the messages of a captured normalized transcript and return its source.
 pub fn read_messages(
     reader: impl std::io::Read,
     visit: &mut dyn FnMut(usize, &Message),
@@ -46,7 +44,7 @@ impl<'de> Visitor<'de> for LogMessages<'_> {
     type Value = String;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("an Iris log")
+        formatter.write_str("a normalized log")
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<String, M::Error> {
@@ -79,7 +77,7 @@ impl<'de> Visitor<'de> for MessageSequence<'_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a sequence of Iris messages")
+        formatter.write_str("a sequence of normalized transcript messages")
     }
 
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
@@ -159,7 +157,7 @@ impl Block {
 }
 
 impl Log {
-    /// Serialize to pretty iris JSON — the persisted capture format.
+    /// Serialize to pretty normalized transcript JSON — the persisted capture format.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
     }
@@ -188,7 +186,7 @@ impl Log {
 /// `cat`, a test run) shouldn't drown the conversation.
 const MAX_RESULT_CHARS: usize = 3000;
 
-/// Render an iris [`Log`] as a markdown-like conversation: a metadata banner,
+/// Render a normalized [`Log`] as a markdown-like conversation: a metadata banner,
 /// then each turn under a role heading — user prompts, assistant replies,
 /// collapsible thinking, and each tool call with its (truncated) result.
 /// Consecutive assistant messages share one heading so an agent that emits each
@@ -449,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn iris_log_round_trips_through_json() {
+    fn transcript_log_round_trips_through_json() {
         let log = log_with(vec![Message::new(
             Role::User,
             None,

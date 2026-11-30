@@ -2,7 +2,7 @@
 //!
 //! ACP's canonical source is the durable `chat_blocks` journal. Terminal
 //! providers keep native JSONL outside Loom. History scans it incrementally,
-//! with the archived Iris capture as a fallback. This module flattens either source
+//! with the archived transcript capture as a fallback. This module flattens either source
 //! into one record vocabulary without manufacturing data a provider did not
 //! supply.
 
@@ -13,7 +13,7 @@ use serde_json::Value;
 use sqlx::{QueryBuilder, Sqlite};
 use weaver_api::{HistoryLocationView, HistoryPageView, HistoryRecordView};
 use weaver_core::branch::Branch;
-use weaver_core::transcript::{self, iris, Block, Message, Role};
+use weaver_core::transcript::{self, normalized, Block, Message, Role};
 
 use crate::chat::{kind, ChatBlockRow};
 use crate::session::Session;
@@ -89,7 +89,7 @@ pub async fn page(
         };
         let archived = |visit: &mut dyn FnMut(usize, &Message)| {
             let file = std::fs::File::open(captured.as_ref()?).ok()?;
-            iris::read_messages(std::io::BufReader::new(file), visit).ok()
+            normalized::read_messages(std::io::BufReader::new(file), visit).ok()
         };
         terminal_page(native, &options, limit, query.as_deref())
             .or_else(|| terminal_page(archived, &options, limit, query.as_deref()))
@@ -107,7 +107,7 @@ fn terminal_page(
 ) -> Option<HistoryPageView> {
     let mut scan_matching = |record: &mut dyn FnMut(HistoryRecordView)| {
         scan(&mut |index, message| {
-            for candidate in iris_message_records(index, message) {
+            for candidate in transcript_message_records(index, message) {
                 if matches_terminal(&candidate, options, query) {
                     record(candidate);
                 }
@@ -304,7 +304,7 @@ fn acp_record(block: &crate::chat::ChatBlockView) -> HistoryRecordView {
     record
 }
 
-fn iris_message_records(
+fn transcript_message_records(
     index: usize,
     message: &Message,
 ) -> impl Iterator<Item = HistoryRecordView> + '_ {
@@ -313,7 +313,7 @@ fn iris_message_records(
         .iter()
         .enumerate()
         .map(move |(block_index, block)| {
-            iris_record(
+            transcript_record(
                 index,
                 block_index,
                 message.role,
@@ -323,13 +323,14 @@ fn iris_message_records(
         })
 }
 
-fn iris_record(
+fn transcript_record(
     message_index: usize,
     block_index: usize,
     message_role: Role,
     timestamp: Option<&str>,
     block: &Block,
 ) -> HistoryRecordView {
+    // Keep the historical prefix stable for stored status-update fingerprints.
     let cursor = format!("iris:{message_index}:{block_index}");
     let timestamp = timestamp.map(str::to_owned);
     let role = role_name(message_role).to_string();
@@ -433,7 +434,7 @@ fn searchable_text(record: &HistoryRecordView) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-    use weaver_core::transcript::iris::{Message, Role};
+    use weaver_core::transcript::normalized::{Message, Role};
 
     /// An ACP session with `blocks` agent messages, the `n`th reading `m<n>`.
     async fn seed_acp_session(db: &Db, blocks: usize) -> (Session, Branch) {
@@ -594,8 +595,8 @@ mod tests {
     }
 
     #[test]
-    fn iris_tool_input_is_optional_but_preserved_when_present() {
-        let log = iris::Log {
+    fn normalized_tool_input_is_optional_but_preserved_when_present() {
+        let log = normalized::Log {
             source: "codex".to_string(),
             messages: vec![Message::new(
                 Role::Assistant,
@@ -610,7 +611,7 @@ mod tests {
             )],
             ..Default::default()
         };
-        let records: Vec<_> = iris_message_records(0, &log.messages[0]).collect();
+        let records: Vec<_> = transcript_message_records(0, &log.messages[0]).collect();
         assert_eq!(records[0].kind, "tool_call");
         assert_eq!(records[0].tool_input, Some(json!({ "cmd": "cargo test" })));
         assert_eq!(records[1].kind, "tool_result");
