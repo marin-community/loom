@@ -165,8 +165,9 @@ errors; the SPA never delegates that work to browser prompts.
 
 When you return to a conversation after eight hours of inactivity by default,
 Loom can show a one- or two-sentence status update about where the work stands
-and what needs attention next. Loom reuses it while its conversation and
-artifact sources match. Status and title assistance run with a cleared
+and what needs attention next. It uses the latest user request and assistant
+reply, up to three recent tool outcomes, and recent artifacts. Loom reuses the
+update while that evidence matches. Status and title assistance run with a cleared
 environment, no tools, and no MCP. Restricted session content is excluded
 unless the operator explicitly enables it, and source fingerprints prevent
 stale generated text from overwriting newer state.

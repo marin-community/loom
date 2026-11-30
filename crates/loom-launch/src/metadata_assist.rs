@@ -10,13 +10,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use tokio::sync::Semaphore;
-use weaver_api::{HistoryPageView, ResumptionCueView, ResumptionEvidenceView, TitleGenerationView};
+use weaver_api::{
+    HistoryRecordView, ResumptionCueView, ResumptionEvidenceView, TitleGenerationView,
+};
 use weaver_core::artifact::{self, Artifact};
 use weaver_core::branch::{self, Branch, TitleProvenance, TitleUpdate, MAX_GENERATED_TITLE_CHARS};
 use weaver_core::events::EventBus;
 
 use crate::agent::AgentManager;
-use crate::history::{self, PageOptions};
+use crate::history;
 use crate::profile::Profile;
 use crate::session::Session;
 use crate::{config, events, profile, repo_env, session, user_token, Db};
@@ -29,9 +31,9 @@ pub const CUE_INACTIVITY_KEY: &str = "metadata.resumption_inactivity_secs";
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(45);
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(10);
 const TITLE_GOAL_CHARS: usize = 4_000;
-const CUE_SOURCE_CHARS: usize = 12_000;
 const CUE_OUTPUT_CHARS: usize = 240;
-const HISTORY_RECORDS: usize = 24;
+const CUE_DIALOGUE_CHARS: usize = 4_000;
+const CUE_OUTCOME_CHARS: usize = 800;
 const CUE_ARTIFACTS: usize = 24;
 const ARTIFACT_LABEL_CHARS: usize = 120;
 
@@ -92,7 +94,8 @@ struct CueIdentity {
 }
 
 struct CueInputs {
-    page: HistoryPageView,
+    cursor: String,
+    transcript: String,
     artifacts: Vec<Artifact>,
 }
 
@@ -571,27 +574,18 @@ fn recent_artifacts(mut artifacts: Vec<Artifact>) -> Vec<Artifact> {
 }
 
 async fn cue_inputs(db: &Db, session: &Session, branch: &Branch) -> Result<Option<CueInputs>> {
-    let page = history::page(
-        db,
-        session,
-        branch,
-        PageOptions {
-            limit: Some(HISTORY_RECORDS),
-            ..Default::default()
-        },
-    )
-    .await
-    .map_err(|error| match error {
-        history::PageError::BadRequest(message) => anyhow::anyhow!(message),
-        history::PageError::Internal(error) => error,
-    })?;
-    if page.records.is_empty() {
+    let records = history::cue_records(db, session, branch).await?;
+    let Some(last) = records.last() else {
         return Ok(None);
-    }
+    };
     let artifacts = recent_artifacts(
         artifact::list_for_session(db, &branch.repo_root, &branch.id, false).await?,
     );
-    Ok(Some(CueInputs { page, artifacts }))
+    Ok(Some(CueInputs {
+        cursor: last.cursor.clone(),
+        transcript: recent_transcript(&records),
+        artifacts,
+    }))
 }
 
 fn cue_identity_from(
@@ -599,11 +593,6 @@ fn cue_identity_from(
     inputs: &CueInputs,
     source: &MetadataSource,
 ) -> Result<CueIdentity> {
-    let last = inputs
-        .page
-        .records
-        .last()
-        .expect("cue inputs require at least one history record");
     let artifact_versions = inputs
         .artifacts
         .iter()
@@ -612,20 +601,16 @@ fn cue_identity_from(
     let cursor = CueCursor {
         // Recaps generated with the old prompt are too long for the status line.
         source: serialized_fingerprint(&("status-line", source))?,
-        history: last.cursor.clone(),
-        fingerprint: serialized_fingerprint(&(
-            &inputs.page.source,
-            &inputs.page.records,
-            &artifact_versions,
-        ))?,
+        history: inputs.cursor.clone(),
+        fingerprint: serialized_fingerprint(&(&inputs.transcript, &artifact_versions))?,
         artifacts: artifact_versions,
     };
     let cursor = serde_json::to_string(&cursor)?;
     let evidence = std::iter::once(ResumptionEvidenceView {
         kind: "conversation".to_string(),
-        label: format!("Conversation through {}", last.cursor),
+        label: format!("Conversation through {}", inputs.cursor),
         href: format!("/s/{}?tab=conversation", session.id),
-        cursor: last.cursor.clone(),
+        cursor: inputs.cursor.clone(),
     })
     .chain(inputs.artifacts.iter().map(|artifact| {
         let name = percent_encoding::utf8_percent_encode(
@@ -668,28 +653,33 @@ fn take_tail_chars(value: &str, limit: usize) -> String {
     format!("…{tail}")
 }
 
-fn recent_transcript(page: &HistoryPageView) -> String {
+fn recent_transcript(records: &[HistoryRecordView]) -> String {
     let mut transcript = String::new();
-    for record in &page.records {
-        let label = record
-            .role
-            .as_deref()
-            .or(record.tool_name.as_deref())
-            .or(record.event_name.as_deref())
-            .unwrap_or(&record.kind);
-        let tool_input = record
-            .tool_input
-            .as_ref()
-            .and_then(|value| serde_json::to_string(value).ok())
-            .unwrap_or_default();
-        let content = record
-            .content
-            .as_deref()
-            .or(record.tool_status.as_deref())
-            .unwrap_or(&tool_input);
-        transcript.push_str(&format!("[{}] {}: {}\n", record.cursor, label, content));
+    for record in records {
+        let content = record.content.as_deref().unwrap_or("").trim();
+        if record.kind == "message" {
+            let role = record.role.as_deref().unwrap_or("message");
+            transcript.push_str(&format!(
+                "[{}] {role}: {}\n",
+                record.cursor,
+                take_chars(content, CUE_DIALOGUE_CHARS)
+            ));
+        } else {
+            let tool = record.tool_name.as_deref().unwrap_or("tool");
+            let status = if record.is_error == Some(true) {
+                "failed"
+            } else {
+                "completed"
+            };
+            transcript.push_str(&format!(
+                "[{}] {} ({status}): {}\n",
+                record.cursor,
+                take_chars(tool, ARTIFACT_LABEL_CHARS),
+                take_tail_chars(content, CUE_OUTCOME_CHARS)
+            ));
+        }
     }
-    take_tail_chars(&transcript, CUE_SOURCE_CHARS)
+    transcript
 }
 
 async fn prepare_cue(db: &Db, snapshot: &MetadataRead) -> Result<Option<PreparedCue>> {
@@ -720,7 +710,7 @@ async fn prepare_cue(db: &Db, snapshot: &MetadataRead) -> Result<Option<Prepared
              Omit headings, lists, and background. Maximum {CUE_OUTPUT_CHARS} characters.\n\nGoal:\n{}\n\n\
              Recent source-linked conversation:\n{}\nArtifacts:\n{}",
             take_chars(&snapshot.branch.goal, TITLE_GOAL_CHARS),
-            recent_transcript(&inputs.page),
+            inputs.transcript,
             artifact_lines,
         ),
         &secrets,

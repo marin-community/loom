@@ -46,19 +46,33 @@ impl Source {
 /// records are `{type: user|assistant, message}`. Returns `None` when neither
 /// shape is recognised in the first handful of lines.
 pub fn detect(jsonl: &str) -> Option<Source> {
-    detect_lines(jsonl.lines())
+    detect_lines(jsonl.lines().map(|line| Ok(line.as_bytes())))
+        .ok()
+        .flatten()
 }
 
-fn detect_lines(lines: impl Iterator<Item = impl AsRef<str>>) -> Option<Source> {
+fn detect_lines(
+    lines: impl Iterator<Item = io::Result<impl AsRef<[u8]>>>,
+) -> io::Result<Option<Source>> {
     for line in lines
-        .filter(|line| !line.as_ref().trim().is_empty())
+        .filter(|line| {
+            !line
+                .as_ref()
+                .ok()
+                .and_then(|bytes| std::str::from_utf8(bytes.as_ref()).ok())
+                .is_some_and(|line| line.trim().is_empty())
+        })
         .take(40)
     {
-        if let Some(source) = decode_line(line).as_ref().and_then(record_source) {
-            return Some(source);
+        if let Some(source) = serde_json::from_slice(line?.as_ref())
+            .ok()
+            .as_ref()
+            .and_then(record_source)
+        {
+            return Ok(Some(source));
         }
     }
-    None
+    Ok(None)
 }
 
 fn record_source(record: &Value) -> Option<Source> {
@@ -93,7 +107,7 @@ pub fn parse(jsonl: &str) -> Option<Log> {
 /// Read a set of transcript files in order, holding only one raw line at a time.
 /// Return `None` on I/O failure so callers can try a saved capture.
 pub fn parse_files(paths: &[PathBuf]) -> Option<Log> {
-    let source = detect_file_source(paths).ok()??;
+    let source = detect_lines(file_lines(paths)).ok()??;
     let mut read_failed = false;
     let records =
         file_records(paths).map_while(|record| record.map_err(|_| read_failed = true).ok());
@@ -108,7 +122,7 @@ pub fn parse_files(paths: &[PathBuf]) -> Option<Log> {
 pub fn messages_from_files(
     paths: &[PathBuf],
 ) -> io::Result<Option<(Source, impl Iterator<Item = io::Result<Message>> + '_)>> {
-    let Some(source) = detect_file_source(paths)? else {
+    let Some(source) = detect_lines(file_lines(paths))? else {
         return Ok(None);
     };
     let messages = file_records(paths).filter_map(move |record| match record {
@@ -120,26 +134,6 @@ pub fn messages_from_files(
         Err(error) => Some(Err(error)),
     });
     Ok(Some((source, messages)))
-}
-
-fn detect_file_source(paths: &[PathBuf]) -> io::Result<Option<Source>> {
-    for line in file_lines(paths)
-        .filter(|line| {
-            line.as_ref()
-                .map_or(true, |bytes| !bytes.iter().all(u8::is_ascii_whitespace))
-        })
-        .take(40)
-    {
-        let bytes = line?;
-        if let Some(source) = serde_json::from_slice(&bytes)
-            .ok()
-            .as_ref()
-            .and_then(record_source)
-        {
-            return Ok(Some(source));
-        }
-    }
-    Ok(None)
 }
 
 fn file_records(paths: &[PathBuf]) -> impl Iterator<Item = io::Result<Value>> + '_ {

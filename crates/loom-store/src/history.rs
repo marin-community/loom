@@ -7,6 +7,7 @@
 //! supply.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
 use futures_util::TryStreamExt;
 use serde_json::Value;
@@ -76,37 +77,62 @@ pub async fn page(
         return acp_page(db, &session.id, &options, limit, query.as_deref()).await;
     }
 
+    let offset = options.offset;
+    Ok(read_terminal(db, session, branch, move |source| {
+        terminal_page(source, &options, limit, query.as_deref())
+    })
+    .await?
+    .unwrap_or_else(|| finish_page(&session.agent_kind, Vec::new(), limit, offset)))
+}
+
+enum TerminalTranscript {
+    Native(Vec<PathBuf>),
+    Captured(PathBuf),
+}
+
+impl TerminalTranscript {
+    fn scan(&self, mut visit: impl FnMut(usize, &Message)) -> Option<String> {
+        match self {
+            Self::Native(files) => {
+                let (source, messages) = transcript::messages_from_files(files).ok()??;
+                for (index, message) in messages.enumerate() {
+                    visit(index, &message.ok()?);
+                }
+                Some(source.as_str().to_owned())
+            }
+            Self::Captured(path) => {
+                let file = std::fs::File::open(path).ok()?;
+                normalized::read_messages(std::io::BufReader::new(file), &mut visit).ok()
+            }
+        }
+    }
+}
+
+async fn read_terminal<T: Send + 'static>(
+    db: &Db,
+    session: &Session,
+    branch: &Branch,
+    read: impl Fn(&TerminalTranscript) -> Option<T> + Send + 'static,
+) -> anyhow::Result<Option<T>> {
     let session = session.clone();
     let captured = crate::chatlog::captured_json_path(db, branch).await;
-    tokio::task::spawn_blocking(move || {
-        let files = crate::chatlog::locate(&session);
-        let native = |visit: &mut dyn FnMut(usize, &Message)| {
-            let (source, messages) = transcript::messages_from_files(&files).ok()??;
-            for (index, message) in messages.enumerate() {
-                visit(index, &message.ok()?);
-            }
-            Some(source.as_str().to_owned())
-        };
-        let archived = |visit: &mut dyn FnMut(usize, &Message)| {
-            let file = std::fs::File::open(captured.as_ref()?).ok()?;
-            normalized::read_messages(std::io::BufReader::new(file), visit).ok()
-        };
-        terminal_page(native, &options, limit, query.as_deref())
-            .or_else(|| terminal_page(archived, &options, limit, query.as_deref()))
-            .unwrap_or_else(|| finish_page(&session.agent_kind, Vec::new(), limit, options.offset))
+    Ok(tokio::task::spawn_blocking(move || {
+        read(&TerminalTranscript::Native(crate::chatlog::locate(
+            &session,
+        )))
+        .or_else(|| read(&TerminalTranscript::Captured(captured?)))
     })
-    .await
-    .map_err(|error| PageError::Internal(error.into()))
+    .await?)
 }
 
 fn terminal_page(
-    mut scan: impl FnMut(&mut dyn FnMut(usize, &Message)) -> Option<String>,
+    transcript: &TerminalTranscript,
     options: &PageOptions,
     limit: usize,
     query: Option<&str>,
 ) -> Option<HistoryPageView> {
-    let mut scan_matching = |record: &mut dyn FnMut(HistoryRecordView)| {
-        scan(&mut |index, message| {
+    let scan_matching = |record: &mut dyn FnMut(HistoryRecordView)| {
+        transcript.scan(|index, message| {
             for candidate in transcript_message_records(index, message) {
                 if matches_terminal(&candidate, options, query) {
                     record(candidate);
@@ -144,6 +170,92 @@ fn terminal_page(
         (source, records)
     };
     Some(finish_page(&source, records, limit, options.offset))
+}
+
+const CUE_OUTCOMES: usize = 3;
+
+/// Give authored dialogue its own slots and take outcomes from the current turn.
+pub async fn cue_records(
+    db: &Db,
+    session: &Session,
+    branch: &Branch,
+) -> anyhow::Result<Vec<HistoryRecordView>> {
+    if session.protocol != "acp" {
+        return Ok(read_terminal(db, session, branch, terminal_cue_records)
+            .await?
+            .unwrap_or_default());
+    }
+    let rows = sqlx::query_as::<_, ChatBlockRow>(
+        "WITH current_turn AS (
+             SELECT turn FROM chat_blocks WHERE session_id = ?1 AND kind IN (?2, ?3, ?4)
+             ORDER BY turn DESC, seq DESC LIMIT 1
+         ), user_message AS (
+             SELECT * FROM chat_blocks WHERE session_id = ?1 AND kind = ?2
+               AND CASE WHEN json_valid(payload) THEN trim(json_extract(payload, '$.text'), char(9, 10, 13, 32)) END <> ''
+             ORDER BY turn DESC, seq DESC LIMIT 1
+         ), agent_message AS (
+             SELECT * FROM chat_blocks WHERE session_id = ?1 AND kind = ?3
+               AND CASE WHEN json_valid(payload) THEN trim(json_extract(payload, '$.text'), char(9, 10, 13, 32)) END <> ''
+             ORDER BY turn DESC, seq DESC LIMIT 1
+         ), outcomes AS (
+             SELECT * FROM chat_blocks WHERE session_id = ?1 AND kind = ?4
+               AND turn = (SELECT * FROM current_turn)
+               AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.status') END IN ('completed', 'failed')
+             ORDER BY seq DESC LIMIT ?5
+         )
+         SELECT * FROM user_message UNION ALL SELECT * FROM agent_message UNION ALL SELECT * FROM outcomes
+         ORDER BY turn, seq",
+    )
+    .bind(&session.id)
+    .bind(kind::USER_MESSAGE)
+    .bind(kind::AGENT_MESSAGE)
+    .bind(kind::TOOL_CALL)
+    .bind(CUE_OUTCOMES as i64)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| acp_record(&row.into()))
+        .collect())
+}
+
+fn terminal_cue_records(source: &TerminalTranscript) -> Option<Vec<HistoryRecordView>> {
+    let (mut user, mut assistant) = (None, None);
+    let mut outcomes = VecDeque::new();
+    source.scan(|index, message| {
+        for (block, content) in message.blocks.iter().enumerate() {
+            let position = (index, block);
+            let record = || {
+                transcript_record(
+                    index,
+                    block,
+                    message.role,
+                    message.timestamp.as_deref(),
+                    content,
+                )
+            };
+            match content {
+                Block::Text { text } if !text.trim().is_empty() => match message.role {
+                    Role::User => {
+                        user = Some((position, record()));
+                        outcomes.clear();
+                    }
+                    Role::Assistant => assistant = Some((position, record())),
+                    Role::Context => {}
+                },
+                Block::ToolResult { .. } => {
+                    if outcomes.len() == CUE_OUTCOMES {
+                        outcomes.pop_front();
+                    }
+                    outcomes.push_back((position, record()));
+                }
+                _ => {}
+            }
+        }
+    })?;
+    let mut records: Vec<_> = user.into_iter().chain(assistant).chain(outcomes).collect();
+    records.sort_by_key(|(position, _)| *position);
+    Some(records.into_iter().map(|(_, record)| record).collect())
 }
 
 fn matches_terminal(
@@ -478,6 +590,57 @@ mod tests {
         }
         let session = crate::session::get(db, "histsess").await.unwrap().unwrap();
         (session, branch)
+    }
+
+    #[tokio::test]
+    async fn cue_keeps_dialogue_through_a_tool_burst_and_ignores_telemetry() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let (session, branch) = seed_acp_session(&db, 1).await;
+        let insert = async |turn, seq, kind: &str, payload: Value| {
+            crate::chat::insert(&db, &session.id, turn, seq, kind, &payload)
+                .await
+                .unwrap();
+        };
+        insert(
+            0,
+            1,
+            kind::TOOL_CALL,
+            json!({"title":"old", "status":"failed"}),
+        )
+        .await;
+        insert(1, 0, kind::USER_MESSAGE, json!({"text":"Run the tests"})).await;
+        insert(1, 1, kind::AGENT_MESSAGE, json!({"text":" \n "})).await;
+        for seq in 2..32 {
+            insert(
+                1,
+                seq,
+                kind::TOOL_CALL,
+                json!({"title":format!("check {seq}"), "status":"completed"}),
+            )
+            .await;
+        }
+        let records = cue_records(&db, &session, &branch).await.unwrap();
+        let cursors: Vec<_> = records
+            .iter()
+            .map(|record| record.cursor.as_str())
+            .collect();
+        assert_eq!(
+            cursors,
+            ["acp:0:0", "acp:1:0", "acp:1:29", "acp:1:30", "acp:1:31"]
+        );
+
+        insert(2, 0, kind::USAGE, json!({"used":9,"size":10})).await;
+        assert_eq!(cue_records(&db, &session, &branch).await.unwrap(), records);
+        insert(
+            2,
+            1,
+            kind::TOOL_CALL,
+            json!({"title":"regression", "status":"failed"}),
+        )
+        .await;
+        let updated = cue_records(&db, &session, &branch).await.unwrap();
+        assert_eq!(updated.len(), 3);
+        assert_eq!(updated.last().unwrap().is_error, Some(true));
     }
 
     #[tokio::test]
