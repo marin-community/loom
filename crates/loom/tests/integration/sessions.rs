@@ -647,6 +647,16 @@ async fn list_keeps_active_fleet_disjoint_from_archived_history_and_searches() {
     let beta_row = all.iter().find(|s| s["id"] == beta_id.as_str()).unwrap();
     assert_eq!(beta_row["status"], "archived");
 
+    for route in ["/api/sessions/list", "/api/sessions/summary/list"] {
+        let history = client
+            .post(route, json!({ "archived_only": true }))
+            .await
+            .unwrap();
+        let history = history.as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["id"], beta_id.as_str());
+    }
+
     // The SPA's polling contract carries only row-level fields. Large launch
     // and goal context stays behind the per-session detail route.
     let summaries = client

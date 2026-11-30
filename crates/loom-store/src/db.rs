@@ -216,6 +216,11 @@ const LOOM_MIGRATIONS: &[(i64, &str, &str)] = &[
         "github-rule-deliveries",
         include_str!("../migrations/0042_github_rule_deliveries.sql"),
     ),
+    (
+        43,
+        "unarchived-sessions",
+        include_str!("../migrations/0043_unarchived_sessions.sql"),
+    ),
 ];
 
 const LOOM_STREAM: Stream = Stream::new("loom_schema_migrations", LOOM_MIGRATIONS);
