@@ -10,7 +10,7 @@ use crate::fixtures::{plant_claude_transcript, HomeGuard, TestServer};
 /// and turns the viewer renders.
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn conversation_endpoint_returns_the_iris_log() {
+async fn conversation_endpoint_returns_the_normalized_transcript() {
     let ts = TestServer::start().await;
     let client = &ts.client;
 
