@@ -36,6 +36,7 @@ const CONTAINER_SESSION_SLUG_LENGTH: usize = 48;
 const CONTAINER_SESSION_HASH_LENGTH: usize = 12;
 const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 const NANO_CPUS_PER_MILLICORE: i64 = 1_000_000;
+const CPU_MILLICORES_ENV: &str = "LOOM_SESSION_CPU_MILLICORES";
 
 static RUNNER: OnceCell<Arc<dyn Runner>> = OnceCell::const_new();
 
@@ -409,12 +410,12 @@ fn container_config(mut value: impl FnMut(&str) -> Option<String>) -> Result<Con
         network: required_value(&mut value, "LOOM_SESSION_NETWORK")?,
         api_url: required_value(&mut value, "LOOM_SESSION_API_URL")?,
         cgroup_parent: value("LOOM_SESSION_CGROUP_PARENT").filter(|parent| !parent.is_empty()),
-        nano_cpus: value("LOOM_SESSION_CPU_MILLICORES")
+        nano_cpus: value(CPU_MILLICORES_ENV)
             .filter(|limit| !limit.is_empty())
             .map(|limit| {
-                positive_limit(&limit, "LOOM_SESSION_CPU_MILLICORES")?
+                positive_limit(&limit, CPU_MILLICORES_ENV)?
                     .checked_mul(NANO_CPUS_PER_MILLICORE)
-                    .context("LOOM_SESSION_CPU_MILLICORES is too large")
+                    .with_context(|| format!("{CPU_MILLICORES_ENV} is too large"))
             })
             .transpose()?,
         read_iops: device_iops(&mut value, "LOOM_SESSION_READ_IOPS")?,
