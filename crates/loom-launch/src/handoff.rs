@@ -706,18 +706,20 @@ async fn handoff_session_inner(
     if let Some(turn) = session_mod::acp_inflight_turn(&persisted) {
         crate::chat::close_abandoned_turn(&st.db, &session.id, turn).await?;
     }
-    let blocks = match snapshot {
-        Some(blocks) => blocks,
-        None => crate::chat::list(&st.db, &session.id).await?,
+    let through = match snapshot {
+        Some(through) => through,
+        None => crate::chat::max_turn_seq(&st.db, &session.id).await?,
     };
     let current_goal = branch_mod::current_goal(&st.db, &branch).await?;
-    let context = crate::chat::handoff_context(
+    let context = crate::chat::read_handoff_context(
+        &st.db,
+        &session.id,
+        through,
         &current_goal,
-        &blocks,
         HANDOFF_SUMMARY_CHARS,
         HANDOFF_RECENT_MESSAGES,
         HANDOFF_RECENT_CHARS,
-    );
+    ).await?;
     // Only after the source provider has accepted the handoff preflight do we
     // mint a replacement credential. The old credential remains valid until
     // the replacement policy commits; every failure below revokes only this

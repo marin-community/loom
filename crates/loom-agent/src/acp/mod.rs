@@ -1022,11 +1022,11 @@ impl AcpHandle {
             .map_err(|_| anyhow!("acp task dropped the reply"))?
     }
 
-    /// Atomically snapshot and quiesce an idle task for provider replacement.
+    /// Record the durable journal cutoff and quiesce the idle task for handoff.
     /// Ordered with prompts on the same channel; the reply arrives only after
     /// the task has removed its registry slot and will accept no more work, so
     /// the returned journal cannot race a later completed turn.
-    pub async fn prepare_handoff(&self) -> Result<Vec<ChatBlockView>> {
+    pub async fn prepare_handoff(&self) -> Result<Option<(i64, i64)>> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::PrepareHandoff { reply: tx })
@@ -1577,7 +1577,7 @@ enum Command {
         reply: oneshot::Sender<Result<AcpMetadata>>,
     },
     PrepareHandoff {
-        reply: oneshot::Sender<Result<Vec<ChatBlockView>>>,
+        reply: oneshot::Sender<Result<Option<(i64, i64)>>>,
     },
 }
 
@@ -2635,7 +2635,7 @@ impl Task {
                             Ok(pending) if self.turn_live || !pending.is_empty() => {
                                 let _ = reply.send(Err(anyhow!("cannot hand off while a turn or queued prompt is active")));
                             }
-                            Ok(_) => match chat::list(&self.db, &self.session_id).await {
+                            Ok(_) => match chat::max_turn_seq(&self.db, &self.session_id).await {
                                 Ok(snapshot) => {
                                     handoff_reply = Some((reply, snapshot));
                                     break TaskStopReason::Handoff;

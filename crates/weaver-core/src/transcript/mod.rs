@@ -22,7 +22,11 @@ pub mod claude;
 pub mod codex;
 pub mod iris;
 
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+
+use serde_json::Value;
 
 pub use iris::{Block, Log, Message, Role};
 
@@ -33,18 +37,29 @@ pub enum Source {
     Codex,
 }
 
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+}
+
 /// Sniff which agent produced a raw JSONL transcript. Codex records are tagged
 /// `{type: session_meta|response_item|event_msg|turn_context, payload}`; Claude
 /// records are `{type: user|assistant, message}`. Returns `None` when neither
 /// shape is recognised in the first handful of lines.
 pub fn detect(jsonl: &str) -> Option<Source> {
-    for line in jsonl
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
+    detect_lines(jsonl.lines())
+}
+
+fn detect_lines(lines: impl Iterator<Item = impl AsRef<str>>) -> Option<Source> {
+    for line in lines
+        .filter(|line| !line.as_ref().trim().is_empty())
         .take(40)
     {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Some(v) = decode_line(line) else {
             continue;
         };
         let t = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -63,6 +78,10 @@ pub fn detect(jsonl: &str) -> Option<Source> {
     None
 }
 
+fn decode_line(line: impl AsRef<str>) -> Option<Value> {
+    serde_json::from_str(line.as_ref()).ok()
+}
+
 /// Parse a raw transcript into the iris format, auto-detecting the agent. Returns
 /// `None` when the format isn't recognised.
 pub fn parse(jsonl: &str) -> Option<Log> {
@@ -72,22 +91,37 @@ pub fn parse(jsonl: &str) -> Option<Log> {
     }
 }
 
-/// Read a set of transcript files (in order), concatenate, and parse to iris.
+/// Read a set of transcript files in order, holding only one raw line at a time.
 /// Unreadable files are skipped. Returns `None` when nothing parses.
 pub fn parse_files(paths: &[PathBuf]) -> Option<Log> {
-    let mut jsonl = String::new();
-    for p in paths {
-        if let Ok(s) = std::fs::read_to_string(p) {
-            jsonl.push_str(&s);
-            if !s.ends_with('\n') {
-                jsonl.push('\n');
-            }
-        }
+    let source = detect_lines(file_lines(paths))?;
+    let records = file_lines(paths).filter_map(decode_line);
+    match source {
+        Source::Claude => Some(claude::from_records(records)),
+        Source::Codex => Some(codex::from_records(records)),
     }
-    if jsonl.trim().is_empty() {
-        return None;
-    }
-    parse(&jsonl)
+}
+
+/// Iterate normalized messages without retaining already visited records.
+pub fn messages_from_files(
+    paths: &[PathBuf],
+) -> Option<(Source, impl Iterator<Item = Message> + '_)> {
+    let source = detect_lines(file_lines(paths))?;
+    let messages =
+        file_lines(paths)
+            .filter_map(decode_line)
+            .filter_map(move |record| match source {
+                Source::Claude => claude::convert_record(&record),
+                Source::Codex => codex::convert_record(&record),
+            });
+    Some((source, messages))
+}
+
+fn file_lines(paths: &[PathBuf]) -> impl Iterator<Item = String> + '_ {
+    paths
+        .iter()
+        .filter_map(|path| File::open(path).ok())
+        .flat_map(|file| BufReader::new(file).lines().map_while(Result::ok))
 }
 
 /// Read and render a worktree's transcript to markdown — locating it across both

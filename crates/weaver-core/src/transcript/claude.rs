@@ -15,47 +15,36 @@ use super::iris::{Block, Log, Message, Role};
 /// Convert a Claude Code transcript (concatenated JSONL is fine) into an iris
 /// [`Log`]. Malformed lines and non-message records are skipped.
 pub fn to_iris(jsonl: &str) -> Log {
-    let records: Vec<Value> = jsonl
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .collect();
-
-    let session_id = records
-        .iter()
-        .find_map(|r| r.get("sessionId").and_then(Value::as_str))
-        .map(str::to_string);
-    let model = records
-        .iter()
-        .find_map(|r| {
-            r.get("message")
-                .and_then(|m| m.get("model"))
-                .and_then(Value::as_str)
-        })
-        .map(str::to_string);
-    let cwd = records
-        .iter()
-        .find_map(|r| r.get("cwd").and_then(Value::as_str))
-        .map(str::to_string);
-
-    let mut messages = Vec::new();
-    for rec in &records {
-        if let Some(msg) = convert_record(rec) {
-            messages.push(msg);
-        }
-    }
-
-    Log {
-        source: "claude".to_string(),
-        session_id,
-        model,
-        cwd,
-        messages,
-    }
+    from_records(jsonl.lines().filter_map(super::decode_line))
 }
 
-fn convert_record(rec: &Value) -> Option<Message> {
+pub(super) fn from_records(records: impl Iterator<Item = Value>) -> Log {
+    let mut log = Log {
+        source: "claude".to_string(),
+        ..Log::default()
+    };
+    for record in records {
+        log.session_id = log
+            .session_id
+            .or_else(|| record.get("sessionId")?.as_str().map(str::to_owned));
+        log.model = log.model.or_else(|| {
+            record
+                .get("message")?
+                .get("model")?
+                .as_str()
+                .map(str::to_owned)
+        });
+        log.cwd = log
+            .cwd
+            .or_else(|| record.get("cwd")?.as_str().map(str::to_owned));
+        if let Some(msg) = convert_record(&record) {
+            log.messages.push(msg);
+        }
+    }
+    log
+}
+
+pub(super) fn convert_record(rec: &Value) -> Option<Message> {
     let kind = rec.get("type").and_then(Value::as_str)?;
     if kind != "user" && kind != "assistant" {
         return None;

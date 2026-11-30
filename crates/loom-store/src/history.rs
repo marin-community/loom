@@ -1,18 +1,21 @@
 //! Provider-neutral, paged session history and literal search.
 //!
 //! ACP's canonical source is the durable `chat_blocks` journal. Terminal
-//! providers keep native JSONL outside Loom, so their existing Iris normalizer
-//! is read on demand (with `chatlog`'s file-fingerprint cache) and the archived
-//! Iris capture remains the durable fallback. This module flattens either source
+//! providers keep native JSONL outside Loom. History scans it incrementally,
+//! with the archived Iris capture as a fallback. This module flattens either source
 //! into one record vocabulary without manufacturing data a provider did not
 //! supply.
 
+use std::collections::VecDeque;
+
+use futures_util::TryStreamExt;
 use serde_json::Value;
+use sqlx::{QueryBuilder, Sqlite};
 use weaver_api::{HistoryLocationView, HistoryPageView, HistoryRecordView};
 use weaver_core::branch::Branch;
-use weaver_core::transcript::iris::{Block, Log, Role};
+use weaver_core::transcript::{self, iris, Block, Message, Role};
 
-use crate::chat::kind;
+use crate::chat::{kind, ChatBlockRow};
 use crate::session::Session;
 use crate::Db;
 
@@ -46,9 +49,11 @@ impl From<anyhow::Error> for PageError {
     }
 }
 
-fn page_records(
-    source: &str,
-    records: &[HistoryRecordView],
+/// Read only enough normalized records to fill a page and detect a next page.
+pub async fn page(
+    db: &Db,
+    session: &Session,
+    branch: &Branch,
     options: PageOptions,
 ) -> Result<HistoryPageView, PageError> {
     let limit = options.limit.unwrap_or(DEFAULT_LIMIT);
@@ -57,83 +62,178 @@ fn page_records(
             "limit must be between 1 and {MAX_LIMIT}"
         )));
     }
-    let query = options
+    if options
         .query
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_lowercase);
-    if let Some(query) = &options.query {
-        if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES {
-            return Err(PageError::bad_request(format!(
-                "q must contain 1 to {MAX_QUERY_BYTES} bytes"
-            )));
-        }
+        .as_ref()
+        .is_some_and(|query| query.trim().is_empty() || query.len() > MAX_QUERY_BYTES)
+    {
+        return Err(PageError::bad_request(format!(
+            "q must contain 1 to {MAX_QUERY_BYTES} bytes"
+        )));
     }
-    let mut matching = records
-        .iter()
-        .rev()
-        .filter(|record| {
-            (options.kinds.is_empty()
-                || options
-                    .kinds
-                    .iter()
-                    .any(|kind| kind.as_str() == record.kind))
-                && options
-                    .role
-                    .is_none_or(|role| record.role.as_deref() == Some(role.as_str()))
-                && query
-                    .as_ref()
-                    .is_none_or(|needle| searchable_text(record).to_lowercase().contains(needle))
+    let query = options.query.as_deref().map(|q| q.trim().to_lowercase());
+    if session.protocol == "acp" {
+        return acp_page(db, &session.id, &options, limit, query.as_deref()).await;
+    }
+
+    let session = session.clone();
+    let captured = crate::chatlog::captured_json_path(db, branch).await;
+    tokio::task::spawn_blocking(move || {
+        let files = crate::chatlog::locate(&session);
+        let native = |visit: &mut dyn FnMut(usize, &Message)| {
+            let (source, messages) = transcript::messages_from_files(&files)?;
+            for (index, message) in messages.enumerate() {
+                visit(index, &message);
+            }
+            Some(source.as_str().to_owned())
+        };
+        let archived = |visit: &mut dyn FnMut(usize, &Message)| {
+            let file = std::fs::File::open(captured.as_ref()?).ok()?;
+            iris::read_messages(std::io::BufReader::new(file), visit).ok()
+        };
+        terminal_page(native, &options, limit, query.as_deref())
+            .or_else(|| terminal_page(archived, &options, limit, query.as_deref()))
+            .unwrap_or_else(|| finish_page(&session.agent_kind, Vec::new(), limit, options.offset))
+    })
+    .await
+    .map_err(|error| PageError::Internal(error.into()))
+}
+
+fn terminal_page(
+    mut scan: impl FnMut(&mut dyn FnMut(usize, &Message)) -> Option<String>,
+    options: &PageOptions,
+    limit: usize,
+    query: Option<&str>,
+) -> Option<HistoryPageView> {
+    let mut scan_matching = |record: &mut dyn FnMut(HistoryRecordView)| {
+        scan(&mut |index, message| {
+            for candidate in iris_message_records(index, message) {
+                if matches_terminal(&candidate, options, query) {
+                    record(candidate);
+                }
+            }
         })
-        .skip(options.offset);
-    let mut records: Vec<_> = matching.by_ref().take(limit).cloned().collect();
-    let next_offset = matching
-        .next()
-        .map(|_| options.offset.saturating_add(records.len()));
+    };
+    let (source, records) = if options.offset == 0 {
+        let mut tail = VecDeque::with_capacity(limit + 1);
+        let source = scan_matching(&mut |record| {
+            if tail.len() > limit {
+                tail.pop_front();
+            }
+            tail.push_back(record);
+        })?;
+        (source, tail.into_iter().rev().collect())
+    } else {
+        // Files are oldest-first. Count matches to locate a deep page,
+        // then read that window without retaining all of the newer matches.
+        let mut count: usize = 0;
+        let source = scan_matching(&mut |_| count += 1)?;
+        let end = count.saturating_sub(options.offset);
+        let start = end.saturating_sub(limit + 1);
+        let mut records = Vec::new();
+        if end > start {
+            let mut index = 0;
+            scan_matching(&mut |record| {
+                if (start..end).contains(&index) {
+                    records.push(record);
+                }
+                index += 1;
+            })?;
+        }
+        records.reverse();
+        (source, records)
+    };
+    Some(finish_page(&source, records, limit, options.offset))
+}
+
+fn matches_terminal(
+    record: &HistoryRecordView,
+    options: &PageOptions,
+    query: Option<&str>,
+) -> bool {
+    (options.kinds.is_empty()
+        || options
+            .kinds
+            .iter()
+            .any(|kind| kind.as_str() == record.kind))
+        && options
+            .role
+            .is_none_or(|role| record.role.as_deref() == Some(role.as_str()))
+        && matches_query(record, query)
+}
+
+fn finish_page(
+    source: &str,
+    mut records: Vec<HistoryRecordView>,
+    limit: usize,
+    offset: usize,
+) -> HistoryPageView {
+    let next_offset = (records.len() > limit).then(|| offset.saturating_add(limit));
+    records.truncate(limit);
     records.reverse();
-    Ok(HistoryPageView {
+    HistoryPageView {
         source: source.to_string(),
         records,
         next_offset,
-    })
+    }
 }
 
-/// Normalize the session's durable source, then apply the shared history query.
-pub async fn page(
+async fn acp_page(
     db: &Db,
-    session: &Session,
-    branch: &Branch,
-    options: PageOptions,
+    session_id: &str,
+    options: &PageOptions,
+    limit: usize,
+    needle: Option<&str>,
 ) -> Result<HistoryPageView, PageError> {
-    let (source, records) = if session.protocol == "acp" {
-        (
-            "acp".to_string(),
-            crate::chat::list(db, &session.id)
-                .await?
-                .iter()
-                .map(acp_record)
-                .collect(),
+    let mut sql = QueryBuilder::<Sqlite>::new(
+        "SELECT turn, seq, kind, payload, created_at FROM chat_blocks WHERE session_id = ",
+    );
+    sql.push_bind(session_id);
+    // The normalized ACP roles and kinds depend only on the journal kind.
+    if let Some(role) = options.role {
+        sql.push(
+            " AND CASE kind WHEN 'user_message' THEN 'user' \
+                  WHEN 'agent_message' THEN 'assistant' WHEN 'thought' THEN 'assistant' END = ",
         )
-    } else {
-        load_terminal(db, session, branch).await?
-    };
-    page_records(&source, &records, options)
+        .push_bind(role.as_str());
+    }
+    if !options.kinds.is_empty() {
+        sql.push(" AND CASE kind WHEN 'user_message' THEN 'message' WHEN 'agent_message' THEN 'message' \
+                  WHEN 'thought' THEN 'reasoning' WHEN 'tool_call' THEN 'tool_call' ELSE 'event' END \
+                  IN (SELECT value FROM json_each(")
+            .push_bind(serde_json::to_string(&options.kinds).map_err(anyhow::Error::from)?)
+            .push("))");
+    }
+    sql.push(" ORDER BY turn DESC, seq DESC");
+    if needle.is_none() {
+        sql.push(" LIMIT ")
+            .push_bind((limit + 1) as i64)
+            .push(" OFFSET ")
+            .push_bind(i64::try_from(options.offset).unwrap_or(i64::MAX));
+    }
+    // Search the normalized text with Rust's Unicode casing. Retain only the
+    // page, including when the search skips many matches or finds none.
+    let mut rows = sql.build_query_as::<ChatBlockRow>().fetch(db);
+    let mut skip = if needle.is_some() { options.offset } else { 0 };
+    let mut records = Vec::new();
+    while let Some(row) = rows.try_next().await.map_err(anyhow::Error::from)? {
+        let record = acp_record(&row.into());
+        if matches_query(&record, needle) {
+            if skip > 0 {
+                skip -= 1;
+            } else {
+                records.push(record);
+                if records.len() > limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(finish_page("acp", records, limit, options.offset))
 }
 
-async fn load_terminal(
-    db: &Db,
-    session: &Session,
-    branch: &Branch,
-) -> Result<(String, Vec<HistoryRecordView>), anyhow::Error> {
-    Ok(
-        match crate::chatlog::conversation(db, session, branch).await {
-            Some(log) => {
-                let source = log.source.clone();
-                (source, iris_records(&log))
-            }
-            None => (session.agent_kind.clone(), Vec::new()),
-        },
-    )
+fn matches_query(record: &HistoryRecordView, needle: Option<&str>) -> bool {
+    needle.is_none_or(|needle| searchable_text(record).to_lowercase().contains(needle))
 }
 
 fn acp_record(block: &crate::chat::ChatBlockView) -> HistoryRecordView {
@@ -204,54 +304,73 @@ fn acp_record(block: &crate::chat::ChatBlockView) -> HistoryRecordView {
     record
 }
 
-fn iris_records(log: &Log) -> Vec<HistoryRecordView> {
-    let mut records = Vec::new();
-    for (message_index, message) in log.messages.iter().enumerate() {
-        for (block_index, block) in message.blocks.iter().enumerate() {
-            let cursor = format!("iris:{message_index}:{block_index}");
-            let timestamp = message.timestamp.clone();
-            let role = role_name(message.role).to_string();
-            let mut record = match block {
-                Block::Text { text } => {
-                    let kind = if message.role == Role::Context {
-                        "context"
-                    } else {
-                        "message"
-                    };
-                    let mut record = blank(cursor, kind, timestamp);
-                    record.role = Some(role);
-                    record.content = nonempty(text);
-                    record
-                }
-                Block::Thinking { text } => {
-                    let mut record = blank(cursor, "reasoning", timestamp);
-                    record.role = Some(role);
-                    record.content = nonempty(text);
-                    record
-                }
-                Block::ToolUse { name, input } => {
-                    let mut record = blank(cursor, "tool_call", timestamp);
-                    record.role = Some(role);
-                    record.tool_name = nonempty(name);
-                    record.tool_input = (!input.is_null()).then(|| input.clone());
-                    record
-                }
-                Block::ToolResult { output, is_error } => {
-                    let mut record = blank(cursor, "tool_result", timestamp);
-                    record.role = Some(role);
-                    record.content = nonempty(output);
-                    record.is_error = Some(*is_error);
-                    record
-                }
-                Block::Image => blank(cursor, "image", timestamp),
+fn iris_message_records(
+    index: usize,
+    message: &Message,
+) -> impl Iterator<Item = HistoryRecordView> + '_ {
+    message
+        .blocks
+        .iter()
+        .enumerate()
+        .map(move |(block_index, block)| {
+            iris_record(
+                index,
+                block_index,
+                message.role,
+                message.timestamp.as_deref(),
+                block,
+            )
+        })
+}
+
+fn iris_record(
+    message_index: usize,
+    block_index: usize,
+    message_role: Role,
+    timestamp: Option<&str>,
+    block: &Block,
+) -> HistoryRecordView {
+    let cursor = format!("iris:{message_index}:{block_index}");
+    let timestamp = timestamp.map(str::to_owned);
+    let role = role_name(message_role).to_string();
+    let mut record = match block {
+        Block::Text { text } => {
+            let kind = if message_role == Role::Context {
+                "context"
+            } else {
+                "message"
             };
-            if record.kind == "context" {
-                record.event_name = Some("context".to_string());
-            }
-            records.push(record);
+            let mut record = blank(cursor, kind, timestamp);
+            record.role = Some(role);
+            record.content = nonempty(text);
+            record
         }
+        Block::Thinking { text } => {
+            let mut record = blank(cursor, "reasoning", timestamp);
+            record.role = Some(role);
+            record.content = nonempty(text);
+            record
+        }
+        Block::ToolUse { name, input } => {
+            let mut record = blank(cursor, "tool_call", timestamp);
+            record.role = Some(role);
+            record.tool_name = nonempty(name);
+            record.tool_input = (!input.is_null()).then(|| input.clone());
+            record
+        }
+        Block::ToolResult { output, is_error } => {
+            let mut record = blank(cursor, "tool_result", timestamp);
+            record.role = Some(role);
+            record.content = nonempty(output);
+            record.is_error = Some(*is_error);
+            record
+        }
+        Block::Image => blank(cursor, "image", timestamp),
+    };
+    if record.kind == "context" {
+        record.event_name = Some("context".to_string());
     }
-    records
+    record
 }
 
 fn blank(cursor: String, kind: &str, timestamp: Option<String>) -> HistoryRecordView {
@@ -476,7 +595,7 @@ mod tests {
 
     #[test]
     fn iris_tool_input_is_optional_but_preserved_when_present() {
-        let log = Log {
+        let log = iris::Log {
             source: "codex".to_string(),
             messages: vec![Message::new(
                 Role::Assistant,
@@ -491,7 +610,7 @@ mod tests {
             )],
             ..Default::default()
         };
-        let records = iris_records(&log);
+        let records: Vec<_> = iris_message_records(0, &log.messages[0]).collect();
         assert_eq!(records[0].kind, "tool_call");
         assert_eq!(records[0].tool_input, Some(json!({ "cmd": "cargo test" })));
         assert_eq!(records[1].kind, "tool_result");

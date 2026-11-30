@@ -1076,7 +1076,7 @@ async fn live_subscription_replays_uncommitted_prose() {
             {"turn": 0, "kind": "thought", "text": "checking"},
         ])
     );
-    let journal = loom::chat::list(&ts.state.db, "acp-live-snapshot")
+    let (journal, _) = loom::chat::list_page(&ts.state.db, "acp-live-snapshot", None, 20)
         .await
         .unwrap();
     assert!(!journal.iter().any(|block| block.kind == "agent_message"));

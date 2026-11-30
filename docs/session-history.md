@@ -35,15 +35,16 @@ it when present.
 ## Sources and durability
 
 - ACP sessions read the durable SQLite `chat_blocks` journal, preserving its
-  stable `(turn, seq)` positions behind opaque cursors.
+  stable `(turn, seq)` positions behind opaque cursors. SQL applies the role
+  and kind filters. Listing pages in SQL, and search scans candidates one at
+  a time to match the normalized text.
 - Terminal sessions normalize the provider's native JSONL transcript through
-  Iris on read. The existing file-fingerprint cache avoids repeated parsing,
-  and the archived Iris `chat.json` is the durable fallback after teardown.
+  Iris on read, or read the archived Iris `chat.json` after teardown. History
+  scans the file incrementally and retains only the requested page.
 
 Terminal records are intentionally not imported into a second live SQLite
-store. The native transcript remains mutable while an agent runs, and Loom
-already has a single-flight, fingerprint-invalidated read path plus archive
-capture. Importing would require a second cursor, synchronization, partial-write
+store. The native transcript remains mutable while an agent runs. Importing
+would require a second cursor, synchronization, partial-write
 recovery, and provenance policy while duplicating the same content. Read-time
 normalization is the smaller coherent model; a future import should replace it
 only if cross-session indexing needs durable materialization.

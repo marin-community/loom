@@ -14,6 +14,7 @@
 //! kinds documented on [`crate::acp`]). This module only stores and reads it.
 
 use anyhow::Result;
+use futures_util::TryStreamExt;
 use serde_json::{json, Value};
 use sqlx::Row;
 
@@ -52,37 +53,136 @@ pub struct HandoffContext {
 /// bounded verbatim tail the replacement receives. A successful prior handoff
 /// digest is the base; only records after its boundary are replayed to avoid
 /// recursively feeding the full session through every replacement.
-pub fn handoff_context(
+pub async fn read_handoff_context(
+    db: &Db,
+    session: &str,
+    through: Option<(i64, i64)>,
     goal: &str,
-    blocks: &[ChatBlockView],
     summary_chars: usize,
     recent_messages: usize,
     recent_chars: usize,
-) -> HandoffContext {
-    let mut start = 0;
-    let mut prior_summary = None;
-    for (index, block) in blocks.iter().enumerate().rev() {
-        if block.kind != kind::HANDOFF
-            || block.payload.get("summary_status").and_then(Value::as_str) != Some("generated")
+) -> Result<HandoffContext> {
+    let mut excerpt = HandoffExcerpt::default();
+    if let Some((turn, seq)) = through {
+        let mut after = None;
         {
-            continue;
+            let mut rows = sqlx::query_as::<_, ChatBlockRow>(
+                "SELECT turn, seq, kind, payload, created_at FROM chat_blocks
+                 WHERE session_id = ? AND kind = 'handoff' AND (turn, seq) <= (?, ?)
+                 ORDER BY turn DESC, seq DESC",
+            )
+            .bind(session)
+            .bind(turn)
+            .bind(seq)
+            .fetch(db);
+            while let Some(row) = rows.try_next().await? {
+                let block = row.into();
+                if let Some(summary) = handoff_summary(&block) {
+                    excerpt.prior_summary = Some(summary);
+                    after = Some((block.turn, block.seq));
+                    break;
+                }
+            }
         }
-        let Some(summary) = block
-            .payload
-            .get("summary")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        else {
-            continue;
-        };
-        start = index + 1;
-        prior_summary = Some(prefix_chars(summary, 16 * 1024));
-        break;
+        {
+            let mut rows = sqlx::query_as::<_, ChatBlockRow>(
+                "SELECT turn, seq, kind, payload, created_at FROM chat_blocks
+                 WHERE session_id = ? AND (turn, seq) <= (?, ?)
+                   AND (? IS NULL OR (turn, seq) > (?, ?))
+                   AND kind IN ('user_message', 'agent_message', 'plan', 'tool_call', 'handoff')
+                 ORDER BY turn DESC, seq DESC",
+            )
+            .bind(session)
+            .bind(turn)
+            .bind(seq)
+            .bind(after.map(|(turn, _)| turn))
+            .bind(after.map(|(turn, _)| turn))
+            .bind(after.map(|(_, seq)| seq))
+            .fetch(db);
+            let mut chars = 0;
+            while let Some(row) = rows.try_next().await? {
+                if let Some(record) = summary_record(&row.into()) {
+                    chars += record.chars().count();
+                    excerpt.summary_records.push(record);
+                    // Keep one record over the budget so the renderer can report omissions.
+                    if chars > summary_chars {
+                        break;
+                    }
+                }
+            }
+            excerpt.summary_records.reverse();
+        }
+        let mut rows = sqlx::query_as::<_, ChatBlockRow>(
+            "SELECT turn, seq, kind, payload, created_at FROM chat_blocks
+             WHERE session_id = ? AND (turn, seq) <= (?, ?)
+               AND kind IN ('user_message', 'agent_message')
+             ORDER BY turn DESC, seq DESC",
+        )
+        .bind(session)
+        .bind(turn)
+        .bind(seq)
+        .fetch(db);
+        let mut chars = 0;
+        while excerpt.dialogue.len() < recent_messages {
+            let Some(row) = rows.try_next().await? else {
+                break;
+            };
+            if let Some(dialogue) = dialogue_record(&row.into()) {
+                chars += dialogue.chars().count();
+                excerpt.dialogue.push(dialogue);
+                if chars > recent_chars {
+                    break;
+                }
+            }
+        }
+        excerpt.dialogue.reverse();
     }
+    Ok(render_handoff(
+        goal,
+        excerpt,
+        through,
+        summary_chars,
+        recent_chars,
+    ))
+}
 
-    let summary_records: Vec<String> = blocks[start..].iter().filter_map(summary_record).collect();
-    let prior = prior_summary
+#[derive(Default)]
+struct HandoffExcerpt {
+    prior_summary: Option<String>,
+    summary_records: Vec<String>,
+    dialogue: Vec<String>,
+}
+
+fn handoff_summary(block: &ChatBlockView) -> Option<String> {
+    let payload = &block.payload;
+    if block.kind != kind::HANDOFF
+        || payload.get("summary_status").and_then(Value::as_str) != Some("generated")
+    {
+        return None;
+    }
+    let summary = payload.get("summary")?.as_str()?.trim();
+    (!summary.is_empty()).then(|| prefix_chars(summary, 16 * 1024))
+}
+
+fn dialogue_record(block: &ChatBlockView) -> Option<String> {
+    let speaker = match block.kind.as_str() {
+        kind::USER_MESSAGE => "User",
+        kind::AGENT_MESSAGE => "Agent",
+        _ => return None,
+    };
+    let text = block.payload.get("text")?.as_str()?.trim();
+    (!text.is_empty()).then(|| format!("{speaker}:\n{text}\n"))
+}
+
+fn render_handoff(
+    goal: &str,
+    excerpt: HandoffExcerpt,
+    through: Option<(i64, i64)>,
+    summary_chars: usize,
+    recent_chars: usize,
+) -> HandoffContext {
+    let prior = excerpt
+        .prior_summary
         .as_deref()
         .map(|summary| {
             format!("<previous_handoff_summary>\n{summary}\n</previous_handoff_summary>\n\n")
@@ -108,12 +208,12 @@ pub fn handoff_context(
     let request_suffix = "</session_records>";
     let wrapper_chars = request_prefix.chars().count() + request_suffix.chars().count();
     let records_budget = summary_chars.saturating_sub(wrapper_chars);
-    let (mut records, omitted) = bounded_records_tail(&summary_records, records_budget);
+    let (mut records, omitted) = bounded_records_tail(&excerpt.summary_records, records_budget);
     let omission_marker = "[Earlier records omitted to fit the summarizer context.]\n\n";
     let omission = if omitted {
         let omission: String = omission_marker.chars().take(records_budget).collect();
         let record_budget = records_budget.saturating_sub(omission.chars().count());
-        records = bounded_records_tail(&summary_records, record_budget).0;
+        records = bounded_records_tail(&excerpt.summary_records, record_budget).0;
         omission
     } else {
         String::new()
@@ -122,21 +222,8 @@ pub fn handoff_context(
     // Tiny test/configuration budgets may not even fit the fixed instructions.
     // Keep the public bound exact in that degenerate case as well.
     let summary_request = summary_request.chars().take(summary_chars).collect();
-    let dialogue: Vec<String> = blocks
-        .iter()
-        .filter_map(|block| {
-            let speaker = match block.kind.as_str() {
-                kind::USER_MESSAGE => "User",
-                kind::AGENT_MESSAGE => "Agent",
-                _ => return None,
-            };
-            let text = block.payload.get("text").and_then(Value::as_str)?.trim();
-            (!text.is_empty()).then(|| format!("{speaker}:\n{text}\n"))
-        })
-        .collect();
-    let first = dialogue.len().saturating_sub(recent_messages);
     let (mut recent_dialogue, recent_omitted) =
-        bounded_records_tail(&dialogue[first..], recent_chars);
+        bounded_records_tail(&excerpt.dialogue, recent_chars);
     if recent_omitted {
         let marker: String =
             "[Some recent message content was omitted; inspect the canonical journal.]\n\n"
@@ -146,14 +233,14 @@ pub fn handoff_context(
         let room = recent_chars.saturating_sub(marker.chars().count());
         recent_dialogue = format!(
             "{marker}{}",
-            bounded_records_tail(&dialogue[first..], room).0
+            bounded_records_tail(&excerpt.dialogue, room).0
         );
     }
 
     HandoffContext {
         summary_request,
         recent_dialogue,
-        through: blocks.last().map(|block| (block.turn, block.seq)),
+        through,
     }
 }
 
@@ -409,23 +496,6 @@ pub async fn insert_canonical(
     Ok((inserted, block))
 }
 
-/// Every block for a session, in `(turn, seq)` order.
-///
-/// This reads a whole journal into memory, which for a long-running session is
-/// tens of megabytes. It is for the one-shot whole-conversation consumers —
-/// archive capture and handoff. Anything serving a request wants
-/// [`list_page`], whose cost is set by the page rather than by the session's age.
-pub async fn list(db: &Db, session_id: &str) -> Result<Vec<ChatBlockView>> {
-    let rows = sqlx::query_as::<_, ChatBlockRow>(
-        "SELECT turn, seq, kind, payload, created_at FROM chat_blocks
-         WHERE session_id = ? ORDER BY turn ASC, seq ASC",
-    )
-    .bind(session_id)
-    .fetch_all(db)
-    .await?;
-    Ok(rows.into_iter().map(ChatBlockView::from).collect())
-}
-
 /// One newest-first page of a session journal, returned in display order.
 ///
 /// `before` is the oldest `(turn, seq)` already held by the client. Fetching
@@ -477,7 +547,7 @@ pub async fn list_page(
 }
 
 #[derive(sqlx::FromRow)]
-struct ChatBlockRow {
+pub(crate) struct ChatBlockRow {
     turn: i64,
     seq: i64,
     kind: String,
@@ -918,7 +988,7 @@ mod tests {
         )
         .await
         .unwrap());
-        let blocks = list(&db, &s).await.unwrap();
+        let (blocks, _) = list_page(&db, &s, None, 20).await.unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].kind, kind::USER_MESSAGE);
     }
@@ -1170,9 +1240,10 @@ mod tests {
         close_abandoned_turn(&db, &s, 2).await.unwrap();
         assert!(has_turn_end(&db, &s, 2).await.unwrap());
         assert_eq!(
-            list(&db, &s)
+            list_page(&db, &s, None, 20)
                 .await
                 .unwrap()
+                .0
                 .iter()
                 .filter(|block| block.kind == kind::TURN_END)
                 .count(),
@@ -1180,8 +1251,57 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handoff_context_separates_summary_records_from_the_recent_tail() {
+    async fn handoff_context(
+        goal: &str,
+        blocks: &[ChatBlockView],
+        summary_chars: usize,
+        recent_messages: usize,
+        recent_chars: usize,
+    ) -> HandoffContext {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let session = seed_session(&db).await;
+        for block in blocks {
+            insert(
+                &db,
+                &session,
+                block.turn,
+                block.seq,
+                &block.kind,
+                &block.payload,
+            )
+            .await
+            .unwrap();
+        }
+        let through = max_turn_seq(&db, &session).await.unwrap();
+        // A later write must not affect the quiesced driver's cutoff.
+        insert(
+            &db,
+            &session,
+            i64::MAX,
+            0,
+            kind::AGENT_MESSAGE,
+            &json!({"text":"after cutoff"}),
+        )
+        .await
+        .unwrap();
+        let context = read_handoff_context(
+            &db,
+            &session,
+            through,
+            goal,
+            summary_chars,
+            recent_messages,
+            recent_chars,
+        )
+        .await
+        .unwrap();
+        assert!(!context.summary_request.contains("after cutoff"));
+        assert!(!context.recent_dialogue.contains("after cutoff"));
+        context
+    }
+
+    #[tokio::test]
+    async fn handoff_context_separates_summary_records_from_the_recent_tail() {
         let block = |seq: i64, kind: &str, payload: Value| ChatBlockView {
             turn: 0,
             seq,
@@ -1204,7 +1324,7 @@ mod tests {
             ),
             block(3, kind::AGENT_MESSAGE, json!({"text":"recent answer"})),
         ];
-        let context = handoff_context("finish it", &blocks, 10_000, 1, 10_000);
+        let context = handoff_context("finish it", &blocks, 10_000, 1, 10_000).await;
         assert!(context.summary_request.contains("old user context"));
         assert!(context.summary_request.contains("cargo test -p loom"));
         assert!(context.summary_request.contains("tests passed"));
@@ -1225,8 +1345,8 @@ mod tests {
         assert!(prompt.contains("next_offset"));
     }
 
-    #[test]
-    fn handoff_context_builds_on_the_latest_generated_digest() {
+    #[tokio::test]
+    async fn handoff_context_builds_on_the_latest_generated_digest() {
         let block = |turn: i64, seq: i64, kind: &str, payload: Value| ChatBlockView {
             turn,
             seq,
@@ -1248,7 +1368,7 @@ mod tests {
             block(1, 1, kind::AGENT_MESSAGE, json!({"text":"new result"})),
         ];
 
-        let context = handoff_context("goal", &blocks, 10_000, 8, 10_000);
+        let context = handoff_context("goal", &blocks, 10_000, 8, 10_000).await;
         assert!(context
             .summary_request
             .contains("Earlier work is complete."));
@@ -1256,8 +1376,8 @@ mod tests {
         assert!(!context.summary_request.contains("very old detail"));
     }
 
-    #[test]
-    fn handoff_context_bounds_the_complete_summary_request() {
+    #[tokio::test]
+    async fn handoff_context_bounds_the_complete_summary_request() {
         let block = |turn: i64, seq: i64, kind: &str, payload: Value| ChatBlockView {
             turn,
             seq,
@@ -1283,7 +1403,7 @@ mod tests {
             ),
         ];
 
-        let context = handoff_context(&"g".repeat(20_000), &blocks, 40_000, 8, 10_000);
+        let context = handoff_context(&"g".repeat(20_000), &blocks, 40_000, 8, 10_000).await;
         assert!(context.summary_request.chars().count() <= 40_000);
         assert!(context
             .summary_request

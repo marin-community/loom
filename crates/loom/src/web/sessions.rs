@@ -2006,16 +2006,9 @@ async fn op_conversation(
 ) -> ApiResult<weaver_core::transcript::iris::Log> {
     let st = &context.state;
     let (session, branch) = require_session(&st.db, &input.session).await?;
-    let mut log = crate::chatlog::conversation(&st.db, &session, &branch)
+    crate::chatlog::conversation_preview(&st.db, &session, &branch)
         .await
-        .ok_or_else(|| AppError::not_found("conversation"))?;
-    let session_id = session.id.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::chatlog::elide_tool_payloads(&mut log, &session_id);
-        log
-    })
-    .await
-    .map_err(|error| AppError::internal("conversation processing failed", error))
+        .ok_or_else(|| AppError::not_found("conversation"))
 }
 
 async fn op_files(
@@ -2408,13 +2401,8 @@ async fn op_conversation_block(
 ) -> ApiResult<weaver_core::transcript::iris::Block> {
     let st = &context.state;
     let (session, branch) = require_session(&st.db, &input.session).await?;
-    let log = crate::chatlog::conversation(&st.db, &session, &branch)
-        .await
-        .ok_or_else(|| AppError::not_found("conversation"))?;
-    log.messages
-        .get(input.message as usize)
-        .and_then(|m| m.blocks.get(input.block as usize))
-        .cloned()
+    crate::chatlog::conversation_block(&st.db, &session, &branch, input.message, input.block)
+        .await?
         .ok_or_else(|| AppError::not_found("conversation block"))
 }
 

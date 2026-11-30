@@ -11,13 +11,14 @@ weaver-api = { path = "../weaver-api" }
 anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "derive"] }
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 
 [dev-dependencies]
 serial_test = "3"
-tempfile = "3"
