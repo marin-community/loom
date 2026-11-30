@@ -39,11 +39,14 @@ struct Delivery {
     number: i64,
     action: String,
     label: Option<String>,
+    #[serde(default)]
+    draft: bool,
 }
 
 impl Delivery {
     fn matches(&self, rule: &Rule) -> bool {
         rule.repository_id == self.repository_id
+            && (!self.draft || rule.include_drafts)
             && rule.events.iter().any(|event| {
                 event.actions.contains(&self.action)
                     && event
@@ -98,10 +101,7 @@ struct LabelFields {
 
 impl PullRequestDelivery {
     fn into_delivery(self) -> Option<Delivery> {
-        if self.number <= 0
-            || self.pull_request.draft
-            || self.pull_request.head.repo?.id != self.repository.id
-        {
+        if self.number <= 0 || self.pull_request.head.repo?.id != self.repository.id {
             return None;
         }
         Some(Delivery {
@@ -110,6 +110,7 @@ impl PullRequestDelivery {
             number: self.number,
             action: self.action,
             label: self.label.map(|label| label.name),
+            draft: self.pull_request.draft,
         })
     }
 }
@@ -225,7 +226,6 @@ fn launchable(pull: &PullRequestSnapshot, delivery: &Delivery) -> bool {
             && repo.full_name.eq_ignore_ascii_case(&delivery.repository)
     };
     pull.state == "open"
-        && !pull.draft
         && pull.base.repo.as_ref().is_some_and(same_repo)
         && pull.head.repo.as_ref().is_some_and(same_repo)
         && pull.head.sha.len() == 40
@@ -252,11 +252,12 @@ async fn dispatch(state: &AppState, payload: &str) -> Result<()> {
     let rules: Vec<_> = rules
         .into_iter()
         .filter(|rule| {
-            (!is_bot
-                || rule
-                    .allowed_bots
-                    .iter()
-                    .any(|login| login.eq_ignore_ascii_case(&pull.user.login)))
+            (!pull.draft || rule.include_drafts)
+                && (!is_bot
+                    || rule
+                        .allowed_bots
+                        .iter()
+                        .any(|login| login.eq_ignore_ascii_case(&pull.user.login)))
                 && !pull
                     .labels
                     .iter()

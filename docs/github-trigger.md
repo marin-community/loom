@@ -33,6 +33,7 @@ JSON string containing an array of rules. For example:
       {"actions": ["opened", "ready_for_review", "reopened"]},
       {"actions": ["unlabeled"], "label": "reviewed"}
     ],
+    "include_drafts": true,
     "excluded_labels": ["reviewed"],
     "allowed_bots": ["example-reviewer[bot]"],
     "run": {
@@ -46,10 +47,12 @@ JSON string containing an array of rules. For example:
 ```
 
 The target names an automation profile. Loom checks the
-PR's current state and head using its GitHub App. The PR must be open, belong
-to the repository, and be ready for review. Its author needs write access
-or must be a bot named by the rule. Event selectors match the delivery's
-action and optional event label. Excluded labels apply to the current PR.
+PR's current state and head using its GitHub App. The PR must be open and
+belong to the repository. Set `include_drafts` to `true` on a rule to allow
+drafts. With the default of `false`, both the event and the current PR must
+indicate that the PR is ready for review. The author needs write access or must
+be a bot named by the rule. Event selectors match the delivery's action and
+optional event label. Excluded labels apply to the current PR.
 
 Launch templates can use `{number}` and `{head}`. Loom uses the resolved commit
 as the session base. An optional channel routes subsequent runs to the same
