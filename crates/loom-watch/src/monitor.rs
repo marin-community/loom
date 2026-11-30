@@ -41,7 +41,7 @@ async fn run_inner(state: AppState) {
     // The session ids the monitor has already announced `stale` for, so a
     // session that stays quiet is announced once (edge-detected), not every
     // tick. A session leaves the set the moment its activity advances; it is
-    // pruned with `screen_hash` when the session disappears.
+    // pruned with `screen_hash` when the session leaves the liveness walk.
     let mut stale_seen: HashSet<String> = HashSet::new();
     // Watermark: process every event written after this id, then advance.
     let mut last_event = events::max_id(&state.db).await.unwrap_or(0);
@@ -89,8 +89,8 @@ async fn run_inner(state: AppState) {
             Err(e) => tracing::warn!("monitor: reading new events failed: {e}"),
         }
 
-        // 2. Walk every session, check terminal liveness, do stillness detection.
-        let sessions = match session_mod::list_liveness(&state.db).await {
+        // 2. Check runtime liveness and stillness for active sessions.
+        let sessions = match session_mod::list_active_liveness(&state.db).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!("monitor: listing sessions failed: {e}");
@@ -117,9 +117,6 @@ async fn run_inner(state: AppState) {
 
         for session in &sessions {
             alive.insert(session.id.clone());
-            if session_mod::is_terminal(&session.status) {
-                continue;
-            }
             // Deliberate dormancy is neither stale nor orphaned: its missing
             // runtime is the point, and watch staleness must not nag a
             // session the operator parked on purpose.

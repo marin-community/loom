@@ -19,7 +19,7 @@ use tokio_stream::{Stream, StreamExt};
 use crate::auth::Principal;
 use crate::db::Db;
 use crate::events::Event;
-use crate::session::{self as session_mod, Session};
+use crate::session::{self as session_mod, Session, SessionArchiveFilter};
 use crate::{agent, backend, db, events, git, github, repo};
 use weaver_api::operations::sessions as ops;
 use weaver_api::{
@@ -220,14 +220,23 @@ fn summary_search_haystack(view: &SessionSummaryView, branch: &Branch) -> String
 }
 
 struct SessionCollectionFilter<'a> {
-    archived: bool,
-    archived_only: bool,
+    archive: SessionArchiveFilter,
     automation: bool,
     search: Option<&'a str>,
     status: Option<SessionSearchStatus>,
     attention: Option<SessionSearchAttention>,
     creator: Option<SessionCreatorFilter>,
     viewer: &'a str,
+}
+
+fn archive_filter(include_archived: bool, archived_only: bool) -> SessionArchiveFilter {
+    if archived_only {
+        SessionArchiveFilter::Only
+    } else if include_archived {
+        SessionArchiveFilter::Include
+    } else {
+        SessionArchiveFilter::Exclude
+    }
 }
 
 fn search_needle(filter: &SessionCollectionFilter<'_>) -> Option<String> {
@@ -257,8 +266,6 @@ fn session_in_collection(
         SessionCreatorFilter::OtherUsers => other_user && !ops,
     });
     (managed || !warm.contains(&session.id))
-        && (filter.archived || session.status != "archived")
-        && (!filter.archived_only || session.status == "archived")
         && (filter.automation || filter.creator.is_some() || session.class != "automation")
         && creator_matches
 }
@@ -282,10 +289,8 @@ async fn collect_sessions(
     // The fleet listing shows work, not infrastructure: engine-managed (warm)
     // sessions are excluded here, so neither the dashboard nor a watch
     // round's survey (scripts read this route) ever sees a watcher's own
-    // session — the no-recursion guarantee. `list_visible` drops `managed_by`
-    // rows; the `warm_session_id` check below is belt-and-braces for a warm
-    // session not yet stamped. Internal liveness/adopt paths use
-    // `session::list` instead.
+    // session — the no-recursion guarantee. The SQL query drops managed rows,
+    // and the warm-session IDs cover sessions that have yet to be stamped.
     let warm: std::collections::HashSet<String> = watch_store::list(&st.db)
         .await?
         .into_iter()
@@ -293,11 +298,7 @@ async fn collect_sessions(
         .collect();
     // A blank `q` is no filter; otherwise match case-insensitively.
     let needle = search_needle(&filter);
-    let sessions = if managed {
-        session_mod::list(&st.db).await?
-    } else {
-        session_mod::list_visible(&st.db).await?
-    };
+    let sessions = session_mod::list_for_collection(&st.db, managed, filter.archive).await?;
     let mut views: Vec<SessionView> = Vec::with_capacity(sessions.len());
     for s in sessions {
         if !session_in_collection(&s, &warm, &filter, managed) {
@@ -334,7 +335,7 @@ async fn collect_session_summaries(
         .filter_map(|watch| watch.warm_session_id)
         .collect();
     let needle = search_needle(&filter);
-    let sessions = session_mod::list_visible(&st.db).await?;
+    let sessions = session_mod::list_for_collection(&st.db, false, filter.archive).await?;
     let mut views = Vec::with_capacity(sessions.len());
     for session in sessions {
         if !session_in_collection(&session, &warm, &filter, false) {
@@ -1326,8 +1327,7 @@ async fn op_list(
         &context.state,
         input.managed,
         SessionCollectionFilter {
-            archived: input.history || input.archived_only,
-            archived_only: input.archived_only,
+            archive: archive_filter(input.history, input.archived_only),
             automation: input.automation,
             search: Some(&input.q),
             status: input.status,
@@ -1349,8 +1349,7 @@ async fn op_summary_list(
     collect_session_summaries(
         &context.state,
         SessionCollectionFilter {
-            archived: input.archived || input.archived_only,
-            archived_only: input.archived_only,
+            archive: archive_filter(input.archived, input.archived_only),
             automation: input.automation,
             search: (!input.q.is_empty()).then_some(input.q.as_str()),
             status: input.status,

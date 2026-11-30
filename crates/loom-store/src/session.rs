@@ -1,6 +1,8 @@
 //! Orchestrator-owned session rows. One *active* session per branch — terminal
 //! sessions stay in history.
 
+use std::collections::HashSet;
+
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Row, SqliteConnection};
@@ -767,38 +769,74 @@ pub async fn latest_for_branch(db: &Db, branch_id: &str) -> Result<Option<Sessio
     Ok(row)
 }
 
-/// Every session, ordered newest-first — managed (warm) sessions included. The
-/// internal view: the monitor's liveness walk, the adopt reconcile, and any
-/// engine bookkeeping use this so a managed session is never dropped from
-/// orphan detection. The fleet/dashboard listing and the survey scope use
-/// [`list_visible`] instead.
+/// Every session, ordered newest-first, for retention and other bookkeeping
+/// that needs historical and managed (warm) sessions.
 pub async fn list(db: &Db) -> Result<Vec<Session>> {
     let query = select_sessions("ORDER BY created_at DESC");
     let rows = sqlx::query_as::<_, Session>(&query).fetch_all(db).await?;
     Ok(rows)
 }
 
-/// Liveness for the entire fleet, including managed and historical sessions,
-/// so the monitor can retain its per-session activity and stale-event state.
-pub async fn list_liveness(db: &Db) -> Result<Vec<SessionLiveness>> {
+/// Liveness for nonterminal sessions, including managed sessions.
+pub async fn list_active_liveness(db: &Db) -> Result<Vec<SessionLiveness>> {
     Ok(sqlx::query_as(
         "SELECT id, branch_id, term_session, status, lifecycle_transition,
-                last_activity_at, created_at, protocol FROM sessions",
+                last_activity_at, created_at, protocol FROM sessions
+         WHERE status NOT IN ('done', 'error', 'archived')",
     )
     .fetch_all(db)
     .await?)
 }
 
-/// The **fleet** sessions only — ordinary work, with engine-managed (warm) watch
-/// sessions excluded. Legacy `concierge` rows stay hidden too, so upgrading
-/// doesn't surface them as user work.
-pub async fn list_visible(db: &Db) -> Result<Vec<Session>> {
-    let query = select_sessions(
-        "WHERE managed_by IS NULL AND agent_kind != 'concierge'
-         ORDER BY created_at DESC",
-    );
-    let rows = sqlx::query_as::<_, Session>(&query).fetch_all(db).await?;
-    Ok(rows)
+/// Done and error sessions can still own inspectable supervisors.
+pub async fn runtime_owner_ids(db: &Db) -> Result<HashSet<String>> {
+    Ok(
+        sqlx::query_scalar::<_, String>("SELECT id FROM sessions WHERE status != 'archived'")
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect(),
+    )
+}
+
+const VISIBLE_SESSION: &str = "managed_by IS NULL AND agent_kind != 'concierge'";
+
+#[derive(Clone, Copy)]
+pub enum SessionArchiveFilter {
+    Exclude,
+    Include,
+    Only,
+}
+
+/// Fleet and inventory listings load only the requested archive states.
+pub async fn list_for_collection(
+    db: &Db,
+    include_managed: bool,
+    archive: SessionArchiveFilter,
+) -> Result<Vec<Session>> {
+    let visibility = if include_managed {
+        "TRUE"
+    } else {
+        VISIBLE_SESSION
+    };
+    let archive = match archive {
+        SessionArchiveFilter::Exclude => "status != 'archived'",
+        SessionArchiveFilter::Include => "TRUE",
+        SessionArchiveFilter::Only => "status = 'archived'",
+    };
+    let query = select_sessions(&format!(
+        "WHERE {visibility} AND {archive} ORDER BY created_at DESC"
+    ));
+    Ok(sqlx::query_as(&query).fetch_all(db).await?)
+}
+
+/// Nonterminal fleet sessions eligible for GitHub polling.
+pub async fn list_active_visible(db: &Db) -> Result<Vec<Session>> {
+    let query = select_sessions(&format!(
+        "WHERE {VISIBLE_SESSION} AND status NOT IN ('done', 'error', 'archived')
+         ORDER BY created_at DESC"
+    ));
+    Ok(sqlx::query_as(&query).fetch_all(db).await?)
 }
 
 /// Every engine-managed (warm) session — those owned by a watch. The
@@ -1769,7 +1807,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn liveness_keeps_managed_and_historical_sessions_and_runtime_state() {
+    async fn liveness_keeps_nonterminal_sessions_and_runtime_state() {
         let db = crate::db::connect_in_memory().await.unwrap();
         let statuses = [
             "created",
@@ -1800,9 +1838,10 @@ mod tests {
         .await
         .unwrap();
 
-        let liveness = list_liveness(&db).await.unwrap();
-        assert_eq!(liveness.len(), statuses.len());
-        for status in statuses {
+        let liveness = list_active_liveness(&db).await.unwrap();
+        let active = ["created", "running", "orphaned", "suspended"];
+        assert_eq!(liveness.len(), active.len());
+        for status in active {
             let row = liveness.iter().find(|row| row.id == status).unwrap();
             let session = get(&db, status).await.unwrap().unwrap();
             assert_eq!(row.branch_id, session.branch_id);
@@ -1819,11 +1858,17 @@ mod tests {
             running.last_activity_at.as_deref(),
             Some("2026-11-06T10:00:00Z")
         );
+
+        let owners = runtime_owner_ids(&db).await.unwrap();
+        assert_eq!(owners.len(), statuses.len() - 1);
+        assert!(!owners.contains("archived"));
+        assert!(owners.contains("done"));
+        assert!(owners.contains("error"));
     }
 
     /// `managed_by` round-trips and partitions the listings: `list` is the whole
-    /// set, `list_visible` is the fleet (managed excluded), `list_managed` is the
-    /// warm sessions (managed only).
+    /// set, the default collection excludes managed sessions, and
+    /// `list_managed` returns the warm sessions.
     #[tokio::test]
     async fn managed_by_partitions_the_listings() {
         let db = crate::db::connect_in_memory().await.unwrap();
@@ -1862,7 +1907,7 @@ mod tests {
         let all: Vec<String> = list(&db).await.unwrap().into_iter().map(|s| s.id).collect();
         assert!(all.contains(&"ordinary".to_string()) && all.contains(&"warm".to_string()));
 
-        let visible: Vec<String> = list_visible(&db)
+        let visible: Vec<String> = list_for_collection(&db, false, SessionArchiveFilter::Exclude)
             .await
             .unwrap()
             .into_iter()

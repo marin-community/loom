@@ -1356,13 +1356,11 @@ async fn poll_once(
     // One active session per branch (enforced by a unique index), so iterating
     // sessions visits each candidate branch once. Grouping by repository lets
     // one GraphQL request multiplex every branch lookup and every exact known-PR
-    // lookup. Engine-managed (warm) sessions are absent from `list_visible`.
+    // lookup. Engine-managed (warm) sessions are absent from this list.
     let mut repositories: BTreeMap<String, Vec<PollCandidate>> = BTreeMap::new();
     let now = chrono::Utc::now();
-    for session in session_mod::list_visible(&state.db).await? {
-        if session_mod::is_terminal(&session.status)
-            || !due_for_github_poll(&session, last_polled.get(&session.branch_id), now)
-        {
+    for session in session_mod::list_active_visible(&state.db).await? {
+        if !due_for_github_poll(&session, last_polled.get(&session.branch_id), now) {
             continue;
         }
         let Some(branch) = branch_mod::get(&state.db, &session.branch_id).await? else {

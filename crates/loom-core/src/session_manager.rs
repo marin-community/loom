@@ -10,7 +10,7 @@
 //! Only Loom's two deterministic namespaces are considered. The operator
 //! scratch shell and unrelated Tapestry users are never touched.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -100,11 +100,7 @@ pub async fn reconcile_supervisors(
         );
     }
 
-    let sessions: HashMap<String, String> = session::list_liveness(db)
-        .await?
-        .into_iter()
-        .map(|session| (session.id, session.status))
-        .collect();
+    let sessions = session::runtime_owner_ids(db).await?;
     let run_owners = runs::runtime_owner_ids(db).await?;
     let supervisors = backend::list_sessions().await?;
     let mut report = ReconcileReport {
@@ -119,15 +115,10 @@ pub async fn reconcile_supervisors(
         };
         let keep = match resource {
             OwnedResource::Agent(id) => {
-                !invalidated.contains(id)
-                    && (sessions.get(id).is_some_and(|status| status != "archived")
-                        || run_owners.contains(id))
+                !invalidated.contains(id) && (sessions.contains(id) || run_owners.contains(id))
             }
             OwnedResource::TransientRelay => acp.transient_sessions().contains(&name),
-            OwnedResource::DebugShell(id) => {
-                !invalidated.contains(id)
-                    && sessions.get(id).is_some_and(|status| status != "archived")
-            }
+            OwnedResource::DebugShell(id) => !invalidated.contains(id) && sessions.contains(id),
         };
         if keep {
             continue;
