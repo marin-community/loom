@@ -1,16 +1,15 @@
-//! The **iris log format**: one normalized, agent-agnostic representation of a
-//! coding-agent conversation, plus its markdown renderer.
+//! A provider-neutral conversation transcript and its Markdown renderer.
 //!
 //! Every agent (Claude Code, Codex, …) records its conversation in its own raw
 //! format. The per-agent converters ([`super::claude`], [`super::codex`]) flatten
 //! those into this single [`Log`] — a list of [`Message`]s, each a role and an
 //! ordered list of [`Block`]s. Everything downstream (the markdown renderer
-//! here, anything that wants to read a captured log) speaks only iris, so it
-//! never has to know which agent produced it.
+//! here, anything that wants to read a captured log) can use the same format.
 //!
-//! [`Log`] is `serde`-serializable, so a captured conversation persists as iris
-//! JSON and re-renders later without re-parsing the agent's raw transcript.
+//! [`Log`] serializes to JSON so a saved conversation can be rendered again
+//! without reading the agent's raw transcript.
 
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -26,6 +25,77 @@ pub struct Log {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     pub messages: Vec<Message>,
+}
+
+/// Visit the messages of a captured normalized transcript and return its source.
+pub fn read_messages(
+    reader: impl std::io::Read,
+    visit: &mut dyn FnMut(usize, &Message),
+) -> serde_json::Result<String> {
+    let mut parser = serde_json::Deserializer::from_reader(reader);
+    let source = serde::Deserializer::deserialize_map(&mut parser, LogMessages(visit))?;
+    parser.end()?;
+    Ok(source)
+}
+
+struct LogMessages<'a>(&'a mut dyn FnMut(usize, &Message));
+
+impl<'de> Visitor<'de> for LogMessages<'_> {
+    type Value = String;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a normalized log")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<String, M::Error> {
+        let mut source = None;
+        let mut messages_seen = false;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "source" if source.is_none() => source = Some(map.next_value()?),
+                "messages" if !messages_seen => {
+                    map.next_value_seed(MessageSequence(self.0))?;
+                    messages_seen = true;
+                }
+                "source" => return Err(de::Error::duplicate_field("source")),
+                "messages" => return Err(de::Error::duplicate_field("messages")),
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        if !messages_seen {
+            return Err(de::Error::missing_field("messages"));
+        }
+        source.ok_or_else(|| de::Error::missing_field("source"))
+    }
+}
+
+struct MessageSequence<'a>(&'a mut dyn FnMut(usize, &Message));
+
+impl<'de> Visitor<'de> for MessageSequence<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a sequence of normalized transcript messages")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+        let mut index = 0;
+        while let Some(message) = seq.next_element::<Message>()? {
+            (self.0)(index, &message);
+            index += 1;
+        }
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for MessageSequence<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, parser: D) -> Result<(), D::Error> {
+        parser.deserialize_seq(self)
+    }
 }
 
 /// Who a [`Message`] is from. `Context` is injected, non-conversational material
@@ -87,7 +157,7 @@ impl Block {
 }
 
 impl Log {
-    /// Serialize to pretty iris JSON — the persisted capture format.
+    /// Serialize to pretty normalized transcript JSON — the persisted capture format.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
     }
@@ -97,6 +167,18 @@ impl Log {
     pub fn render_markdown(&self) -> String {
         render_markdown(self)
     }
+
+    pub fn markdown_header(&self) -> String {
+        let mut times = self.messages.iter().filter_map(|m| m.timestamp.as_deref());
+        let first = times.next();
+        let last = times.next_back().or(first);
+        markdown_header(
+            &self.source,
+            self.model.as_deref(),
+            self.messages.len(),
+            first.zip(last),
+        )
+    }
 }
 
 /// A tool result longer than this many characters is truncated in the rendered
@@ -104,59 +186,59 @@ impl Log {
 /// `cat`, a test run) shouldn't drown the conversation.
 const MAX_RESULT_CHARS: usize = 3000;
 
-/// Render an iris [`Log`] as a markdown-like conversation: a metadata banner,
+/// Render a normalized [`Log`] as a markdown-like conversation: a metadata banner,
 /// then each turn under a role heading — user prompts, assistant replies,
 /// collapsible thinking, and each tool call with its (truncated) result.
 /// Consecutive assistant messages share one heading so an agent that emits each
 /// reply, reasoning, and tool call as a separate record still reads as one turn.
 pub fn render_markdown(log: &Log) -> String {
-    let mut out = String::new();
-    out.push_str("# Conversation log\n\n");
-    out.push_str(&banner(log));
-    out.push_str("\n---\n");
+    let mut out = log.markdown_header();
 
     let mut prev_role: Option<Role> = None;
     for msg in &log.messages {
-        let time = msg.timestamp.as_deref().map(short_time).unwrap_or_default();
-        match msg.role {
-            Role::Context => render_context(&mut out, msg),
-            Role::User => {
-                push_heading(&mut out, "🧑 User", &time);
-                render_blocks(&mut out, &msg.blocks);
-            }
-            Role::Assistant => {
-                // One heading per contiguous assistant run.
-                if prev_role != Some(Role::Assistant) {
-                    push_heading(&mut out, "🤖 Assistant", &time);
-                }
-                render_blocks(&mut out, &msg.blocks);
-            }
-        }
+        render_message(&mut out, msg, prev_role);
         prev_role = Some(msg.role);
     }
     out
 }
 
-/// The one-line metadata banner under the title: source agent, message count,
-/// model, and the time span covered.
-fn banner(log: &Log) -> String {
+/// Title and metadata for a complete or incrementally rendered conversation.
+pub fn markdown_header(
+    source: &str,
+    model: Option<&str>,
+    messages: usize,
+    times: Option<(&str, &str)>,
+) -> String {
     let mut parts = Vec::new();
-    if !log.source.is_empty() {
-        parts.push(log.source.clone());
+    if !source.is_empty() {
+        parts.push(source.to_string());
     }
-    parts.push(format!("{} messages", log.messages.len()));
-    if let Some(m) = &log.model {
-        parts.push(m.clone());
+    parts.push(format!("{messages} messages"));
+    if let Some(model) = model {
+        parts.push(model.to_string());
     }
-    let times: Vec<&str> = log
-        .messages
-        .iter()
-        .filter_map(|m| m.timestamp.as_deref())
-        .collect();
-    if let (Some(first), Some(last)) = (times.first(), times.last()) {
+    if let Some((first, last)) = times {
         parts.push(format!("{first} – {last}"));
     }
-    format!("_{}_\n", parts.join(" · "))
+    format!("# Conversation log\n\n_{}_\n\n---\n", parts.join(" · "))
+}
+
+/// Append one message, grouping consecutive assistant messages under one heading.
+pub fn render_message(out: &mut String, msg: &Message, prev_role: Option<Role>) {
+    let time = msg.timestamp.as_deref().map(short_time).unwrap_or_default();
+    match msg.role {
+        Role::Context => render_context(out, msg),
+        Role::User => {
+            push_heading(out, "🧑 User", &time);
+            render_blocks(out, &msg.blocks);
+        }
+        Role::Assistant => {
+            if prev_role != Some(Role::Assistant) {
+                push_heading(out, "🤖 Assistant", &time);
+            }
+            render_blocks(out, &msg.blocks);
+        }
+    }
 }
 
 fn push_heading(out: &mut String, label: &str, time: &str) {
@@ -365,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn iris_log_round_trips_through_json() {
+    fn transcript_log_round_trips_through_json() {
         let log = log_with(vec![Message::new(
             Role::User,
             None,
@@ -376,5 +458,17 @@ mod tests {
         assert_eq!(back.messages.len(), 1);
         assert_eq!(back.source, "claude");
         assert!(matches!(back.messages[0].role, Role::User));
+        let mut visited = Vec::new();
+        // Accept a header that follows the message array as well as the usual order.
+        let input = format!(
+            r#"{{"messages":{},"source":"claude"}}"#,
+            serde_json::to_string(&log.messages).unwrap()
+        );
+        let source = read_messages(input.as_bytes(), &mut |index, message| {
+            visited.push((index, message.role));
+        })
+        .unwrap();
+        assert_eq!(source, back.source);
+        assert_eq!(visited, vec![(0, Role::User)]);
     }
 }

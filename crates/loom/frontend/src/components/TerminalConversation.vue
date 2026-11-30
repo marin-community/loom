@@ -11,7 +11,7 @@ import {
   nextTick,
 } from 'vue';
 import { getSession, getSessionConversation, sendMessage } from '../api';
-import type { IrisLog, IrisBlock, Session } from '../types';
+import type { TranscriptLog, TranscriptBlock, Session } from '../types';
 import { canSend, conversationState, effectiveAttention, TONE_TEXT } from '../lib/sessionState';
 import { draftStorage, restoreDraft, saveDraft } from '../lib/composerDraft';
 import { useFollowFoot } from '../lib/followFoot';
@@ -23,7 +23,7 @@ import TransitionProgressStrip from './TransitionProgressStrip.vue';
 
 // The Conversation tab for a *terminal-backend* session (`protocol='terminal'`):
 // the agent's chat with the model, rendered for review and — while the agent is
-// live — driven. Reads the normalized iris log from
+// live — driven. Reads the normalized log from
 // `GET /sessions/{id}/conversation` (live transcript when present, else the
 // capture archived on teardown) and renders it as a *skimmable* log — prose
 // stays in full view, while the agent's machinery (tool calls + outputs,
@@ -73,7 +73,7 @@ const showAgentStatus = computed(
 );
 
 type LoadState = 'loading' | 'ready' | 'empty' | 'error';
-const log = ref<IrisLog | null>(null);
+const log = ref<TranscriptLog | null>(null);
 const state = ref<LoadState>('loading');
 const errorMsg = ref('');
 
@@ -251,7 +251,14 @@ interface ToolGroup {
 }
 type Row =
   | { type: 'context'; key: number; text: string }
-  | { type: 'user'; key: number; anchor: string; n: number; time?: string; blocks: IrisBlock[] }
+  | {
+      type: 'user';
+      key: number;
+      anchor: string;
+      n: number;
+      time?: string;
+      blocks: TranscriptBlock[];
+    }
   | { type: 'text'; key: number; text: string }
   | { type: 'thinking'; key: number; text: string }
   | { type: 'tools'; key: number; groups: ToolGroup[] }
@@ -290,7 +297,7 @@ function firstLine(s: string): string {
 }
 
 /** A user prompt's jump-list label: the first non-empty line, lightly de-marked. */
-function userTitle(blocks: IrisBlock[]): string {
+function userTitle(blocks: TranscriptBlock[]): string {
   const t = blocks.find((b) => b.kind === 'text') as { text: string } | undefined;
   const first = firstLine(t?.text ?? '') || '(no text)';
   return first.replace(/^[#>\-*`\s]+/, '').trim() || first;

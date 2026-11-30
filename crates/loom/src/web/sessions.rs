@@ -2003,19 +2003,12 @@ async fn op_chat(context: OperationContext, input: ops::chat::Input) -> ApiResul
 async fn op_conversation(
     context: OperationContext,
     input: ops::conversation::Input,
-) -> ApiResult<weaver_core::transcript::iris::Log> {
+) -> ApiResult<weaver_core::transcript::normalized::Log> {
     let st = &context.state;
     let (session, branch) = require_session(&st.db, &input.session).await?;
-    let mut log = crate::chatlog::conversation(&st.db, &session, &branch)
-        .await
-        .ok_or_else(|| AppError::not_found("conversation"))?;
-    let session_id = session.id.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::chatlog::elide_tool_payloads(&mut log, &session_id);
-        log
-    })
-    .await
-    .map_err(|error| AppError::internal("conversation processing failed", error))
+    crate::chatlog::conversation_preview(&st.db, &session, &branch)
+        .await?
+        .ok_or_else(|| AppError::not_found("conversation"))
 }
 
 async fn op_files(
@@ -2405,16 +2398,18 @@ async fn op_config_set(
 async fn op_conversation_block(
     context: OperationContext,
     input: ops::conversation::block::Input,
-) -> ApiResult<weaver_core::transcript::iris::Block> {
+) -> ApiResult<weaver_core::transcript::normalized::Block> {
     let st = &context.state;
     let (session, branch) = require_session(&st.db, &input.session).await?;
-    let log = crate::chatlog::conversation(&st.db, &session, &branch)
+    crate::chatlog::conversation_block(&st.db, &session, &branch, input.message, input.block)
         .await
-        .ok_or_else(|| AppError::not_found("conversation"))?;
-    log.messages
-        .get(input.message as usize)
-        .and_then(|m| m.blocks.get(input.block as usize))
-        .cloned()
+        .map_err(|error| {
+            if error.is::<crate::chatlog::TranscriptChanged>() {
+                AppError::conflict(error.to_string())
+            } else {
+                error.into()
+            }
+        })?
         .ok_or_else(|| AppError::not_found("conversation block"))
 }
 

@@ -201,10 +201,10 @@ pub mod conversation {
             pub session: String,
         }
 
-        pub type Output = weaver_core::transcript::iris::Block;
+        pub type Output = weaver_core::transcript::normalized::Block;
     }
 
-    /// The session's agent conversation as a normalized iris log — the live
+    /// The session's agent conversation as a normalized log — the live
     /// transcript when present, else the capture archived alongside it. Oversized
     /// tool payloads are elided to a preview naming `sessions.conversation.block`
     /// and the coordinates that fetch the rest.
@@ -215,7 +215,7 @@ pub mod conversation {
         pub session: String,
     }
 
-    pub type Output = weaver_core::transcript::iris::Log;
+    pub type Output = weaver_core::transcript::normalized::Log;
 }
 
 pub mod delete {

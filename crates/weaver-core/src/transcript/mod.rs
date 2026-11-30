@@ -1,13 +1,8 @@
 //! Reading a coding agent's conversation transcript and rendering it for review.
 //!
-//! Two parts, deliberately separated:
-//!
-//! 1. **raw → iris** — per-agent converters ([`claude::to_iris`],
-//!    [`codex::to_iris`]) flatten an agent's own transcript shape into the one
-//!    normalized [`iris`] format. [`parse`] sniffs which agent produced a log and
-//!    dispatches.
-//! 2. **iris → markdown** — [`iris::render_markdown`] turns that normalized log
-//!    into a readable, markdown-like conversation, agent-agnostic.
+//! [`parse`] identifies the provider and selects [`claude::normalize`] or
+//! [`codex::normalize`]. Both produce a [`normalized::Log`] that
+//! [`normalized::render_markdown`] can render for review.
 //!
 //! Plus the filesystem glue to *find* a worktree's transcript: Claude Code keys
 //! its `~/.claude/projects/<munged-cwd>/` dir off the working directory, so a
@@ -20,11 +15,15 @@
 
 pub mod claude;
 pub mod codex;
-pub mod iris;
+pub mod normalized;
 
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-pub use iris::{Block, Log, Message, Role};
+use serde_json::Value;
+
+pub use normalized::{Block, Log, Message, Role};
 
 /// Which agent produced a raw transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,61 +32,128 @@ pub enum Source {
     Codex,
 }
 
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+}
+
 /// Sniff which agent produced a raw JSONL transcript. Codex records are tagged
 /// `{type: session_meta|response_item|event_msg|turn_context, payload}`; Claude
 /// records are `{type: user|assistant, message}`. Returns `None` when neither
 /// shape is recognised in the first handful of lines.
 pub fn detect(jsonl: &str) -> Option<Source> {
-    for line in jsonl
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .take(40)
-    {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let t = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        if v.get("payload").is_some()
-            && matches!(
-                t,
-                "session_meta" | "response_item" | "event_msg" | "turn_context"
-            )
-        {
-            return Some(Source::Codex);
-        }
-        if matches!(t, "user" | "assistant") && v.get("message").is_some() {
-            return Some(Source::Claude);
-        }
-    }
-    None
+    detect_lines(jsonl.lines().map(|line| Ok(line.as_bytes())))
+        .ok()
+        .flatten()
 }
 
-/// Parse a raw transcript into the iris format, auto-detecting the agent. Returns
+fn detect_lines(
+    lines: impl Iterator<Item = io::Result<impl AsRef<[u8]>>>,
+) -> io::Result<Option<Source>> {
+    for line in lines
+        .filter(|line| {
+            !line
+                .as_ref()
+                .ok()
+                .and_then(|bytes| std::str::from_utf8(bytes.as_ref()).ok())
+                .is_some_and(|line| line.trim().is_empty())
+        })
+        .take(40)
+    {
+        if let Some(source) = serde_json::from_slice(line?.as_ref())
+            .ok()
+            .as_ref()
+            .and_then(record_source)
+        {
+            return Ok(Some(source));
+        }
+    }
+    Ok(None)
+}
+
+fn record_source(record: &Value) -> Option<Source> {
+    let kind = record.get("type")?.as_str()?;
+    if record.get("payload").is_some()
+        && matches!(
+            kind,
+            "session_meta" | "response_item" | "event_msg" | "turn_context"
+        )
+    {
+        Some(Source::Codex)
+    } else if matches!(kind, "user" | "assistant") && record.get("message").is_some() {
+        Some(Source::Claude)
+    } else {
+        None
+    }
+}
+
+fn decode_line(line: impl AsRef<str>) -> Option<Value> {
+    serde_json::from_str(line.as_ref()).ok()
+}
+
+/// Parse a raw transcript into the normalized transcript format, auto-detecting the agent. Returns
 /// `None` when the format isn't recognised.
 pub fn parse(jsonl: &str) -> Option<Log> {
     match detect(jsonl)? {
-        Source::Claude => Some(claude::to_iris(jsonl)),
-        Source::Codex => Some(codex::to_iris(jsonl)),
+        Source::Claude => Some(claude::normalize(jsonl)),
+        Source::Codex => Some(codex::normalize(jsonl)),
     }
 }
 
-/// Read a set of transcript files (in order), concatenate, and parse to iris.
-/// Unreadable files are skipped. Returns `None` when nothing parses.
+/// Read a set of transcript files in order, holding only one raw line at a time.
+/// Return `None` on I/O failure so callers can try a saved capture.
 pub fn parse_files(paths: &[PathBuf]) -> Option<Log> {
-    let mut jsonl = String::new();
-    for p in paths {
-        if let Ok(s) = std::fs::read_to_string(p) {
-            jsonl.push_str(&s);
-            if !s.ends_with('\n') {
-                jsonl.push('\n');
-            }
+    let source = detect_lines(file_lines(paths)).ok()??;
+    let mut read_failed = false;
+    let records =
+        file_records(paths).map_while(|record| record.map_err(|_| read_failed = true).ok());
+    let log = match source {
+        Source::Claude => claude::from_records(records),
+        Source::Codex => codex::from_records(records),
+    };
+    (!read_failed).then_some(log)
+}
+
+/// Iterate normalized messages without retaining already visited records.
+pub fn messages_from_files(
+    paths: &[PathBuf],
+) -> io::Result<Option<(Source, impl Iterator<Item = io::Result<Message>> + '_)>> {
+    let Some(source) = detect_lines(file_lines(paths))? else {
+        return Ok(None);
+    };
+    let messages = file_records(paths).filter_map(move |record| match record {
+        Ok(record) => match source {
+            Source::Claude => claude::convert_record(&record),
+            Source::Codex => codex::convert_record(&record),
         }
-    }
-    if jsonl.trim().is_empty() {
-        return None;
-    }
-    parse(&jsonl)
+        .map(Ok),
+        Err(error) => Some(Err(error)),
+    });
+    Ok(Some((source, messages)))
+}
+
+fn file_records(paths: &[PathBuf]) -> impl Iterator<Item = io::Result<Value>> + '_ {
+    file_lines(paths).filter_map(|line| match line {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok().map(Ok),
+        Err(error) => Some(Err(error)),
+    })
+}
+
+fn file_lines(paths: &[PathBuf]) -> impl Iterator<Item = io::Result<Vec<u8>>> + '_ {
+    paths.iter().flat_map(|path| {
+        let (reader, error) = match File::open(path) {
+            Ok(file) => (Some(BufReader::new(file)), None),
+            Err(error) => (None, Some(error)),
+        };
+        error
+            .into_iter()
+            .map(Err)
+            .chain(reader.into_iter().flat_map(|reader| reader.split(b'\n')))
+    })
 }
 
 /// Read and render a worktree's transcript to markdown — locating it across both
@@ -264,6 +330,23 @@ mod tests {
         let log = parse(&codex).unwrap();
         assert_eq!(log.source, "codex");
         assert_eq!(log.messages.len(), 1);
+    }
+
+    #[test]
+    fn file_reader_continues_after_an_invalid_utf8_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let record = json!({"type": "user", "message": {"role": "user", "content": "hi"}});
+        let mut transcript = format!("{record}\n").into_bytes();
+        transcript.extend_from_slice(&[0xff, b'\n']);
+        transcript.extend_from_slice(record.to_string().as_bytes());
+        std::fs::write(&path, transcript).unwrap();
+
+        let paths = [path];
+        assert_eq!(parse_files(&paths).unwrap().messages.len(), 2);
+        let (_, messages) = messages_from_files(&paths).unwrap().unwrap();
+        assert_eq!(messages.collect::<io::Result<Vec<_>>>().unwrap().len(), 2);
+        assert!(parse_files(&[paths[0].clone(), dir.path().join("missing.jsonl")]).is_none());
     }
 
     #[test]

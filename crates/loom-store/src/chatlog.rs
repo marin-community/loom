@@ -3,13 +3,13 @@
 //! Archiving tears down a session's worktree, but its agent's conversation
 //! transcript lives outside the worktree (`~/.claude/projects/…`,
 //! `~/.codex/sessions/…`) and survives. At archive time [`capture`] locates that
-//! transcript, normalizes it to the [iris format](weaver_core::transcript::iris),
+//! transcript, converts it to the [normalized format](weaver_core::transcript::normalized),
 //! and writes two files under `<log_dir>/<branch>/`:
 //!
-//! * `chat.json` — the normalized iris log (machine-readable, re-renderable).
+//! * `chat.json` — the normalized log (machine-readable, re-renderable).
 //! * `chat.md` — a readable markdown render for review.
 //!
-//! [`conversation`] loads the same iris log for the dashboard's Conversation
+//! [`conversation_preview`] loads the normalized transcript for the dashboard's Conversation
 //! view, working for both a live session (parse the transcript fresh) and an
 //! archived one (the live transcript usually still exists; the captured
 //! `chat.json` is the durable fallback if it's been cleaned up).
@@ -19,16 +19,19 @@
 //! and never blocks the archive.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use futures_util::TryStreamExt;
 use serde_json::{json, Value};
+use tokio::io::{AsyncWriteExt, BufWriter};
 use weaver_core::branch::Branch;
 use weaver_core::transcript;
-use weaver_core::transcript::iris::{Block, Log, Message, Role};
+use weaver_core::transcript::normalized::{self, Block, Log, Message, Role};
 
-use crate::chat::kind;
+use crate::chat::{kind, ChatBlockRow, ChatBlockView};
 use crate::db::Db;
 use crate::session::Session;
 
@@ -85,7 +88,7 @@ fn maybe_codex(agent_kind: &str) -> bool {
 /// cheap path lookup, so always try them; Codex needs a `~/.codex` directory
 /// walk, so only fall back to it for an agent that could be Codex ([`maybe_codex`]).
 /// Empty when none are found.
-fn locate(session: &Session) -> Vec<PathBuf> {
+pub(crate) fn locate(session: &Session) -> Vec<PathBuf> {
     let work_dir = PathBuf::from(&session.work_dir);
     let files = transcript::claude_transcripts_for(&work_dir);
     if !files.is_empty() {
@@ -109,15 +112,16 @@ struct CachedTranscript {
     checked_at: Instant,
     last_used_at: Instant,
     files: Vec<FileStamp>,
-    log: Option<transcript::Log>,
+    log: Option<Arc<Log>>,
 }
 
 static TRANSCRIPT_CACHE: OnceLock<Mutex<HashMap<String, CachedTranscript>>> = OnceLock::new();
 const TRANSCRIPT_CACHE_TTL: Duration = Duration::from_secs(2);
 const TRANSCRIPT_CACHE_CAPACITY: usize = 8;
+const TRANSCRIPT_CACHE_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 
 fn file_stamps(files: &[PathBuf]) -> Vec<FileStamp> {
-    let mut stamps = files
+    files
         .iter()
         .map(|path| {
             let metadata = path.metadata().ok();
@@ -127,39 +131,48 @@ fn file_stamps(files: &[PathBuf]) -> Vec<FileStamp> {
                 modified: metadata.and_then(|m| m.modified().ok()),
             }
         })
-        .collect::<Vec<_>>();
-    stamps.sort_by(|a, b| a.path.cmp(&b.path));
-    stamps
+        .collect()
 }
 
-/// Locate and parse a terminal transcript on the blocking pool, memoizing both
-/// positive and negative results briefly. Holding the process-local cache lock
-/// makes concurrent identical walks single-flight.
-fn cached_terminal_conversation(session: &Session) -> Option<transcript::Log> {
-    let cache = TRANSCRIPT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache
+fn transcript_cache() -> MutexGuard<'static, HashMap<String, CachedTranscript>> {
+    TRANSCRIPT_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(hit) = cache.get_mut(&session.id) {
-        // Do not memoize "no transcript" for the full TTL: a newly launched
-        // agent creates its first file immediately after an empty probe.
-        if hit.log.is_some() && hit.checked_at.elapsed() < TRANSCRIPT_CACHE_TTL {
-            hit.last_used_at = Instant::now();
-            return hit.log.clone();
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Reuse small parsed transcripts. Retain only the ordered file stamps for a
+/// larger preview so its block indices can still be checked.
+fn cached_terminal_conversation(session: &Session) -> Option<Arc<Log>> {
+    if let Some(hit) = transcript_cache().get_mut(&session.id) {
+        hit.last_used_at = Instant::now();
+        if let Some(log) = &hit.log {
+            if hit.checked_at.elapsed() < TRANSCRIPT_CACHE_TTL {
+                return Some(log.clone());
+            }
         }
     }
 
     let files = locate(session);
     let stamps = file_stamps(&files);
-    if let Some(hit) = cache.get_mut(&session.id) {
+    if let Some(hit) = transcript_cache().get_mut(&session.id) {
         if hit.files == stamps {
-            hit.checked_at = Instant::now();
-            hit.last_used_at = Instant::now();
-            return hit.log.clone();
+            if let Some(log) = &hit.log {
+                hit.checked_at = Instant::now();
+                hit.last_used_at = Instant::now();
+                return Some(log.clone());
+            }
         }
     }
 
-    let log = transcript::parse_files(&files);
+    let Some(log) = transcript::parse_files(&files) else {
+        transcript_cache().remove(&session.id);
+        return None;
+    };
+    let log = Arc::new(log);
+    let cacheable =
+        stamps.iter().map(|file| file.len).sum::<u64>() <= TRANSCRIPT_CACHE_SOURCE_BYTES;
+    let mut cache = transcript_cache();
     if !cache.contains_key(&session.id) && cache.len() >= TRANSCRIPT_CACHE_CAPACITY {
         if let Some(oldest) = cache
             .iter()
@@ -175,15 +188,80 @@ fn cached_terminal_conversation(session: &Session) -> Option<transcript::Log> {
             checked_at: Instant::now(),
             last_used_at: Instant::now(),
             files: stamps,
-            log: log.clone(),
+            log: cacheable.then(|| log.clone()),
         },
     );
-    log
+    Some(log)
 }
 
-/// The captured iris-JSON path for a session's branch (`<log_dir>/<branch>/
-/// chat.json`), whether or not it exists yet. `None` only when the log dir can't
-/// be resolved.
+#[derive(Debug)]
+pub struct TranscriptChanged;
+
+impl std::fmt::Display for TranscriptChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The terminal transcript changed. Refresh the conversation before looking up a block.",
+        )
+    }
+}
+
+impl std::error::Error for TranscriptChanged {}
+
+fn terminal_block(
+    session: &Session,
+    message: usize,
+    block: usize,
+) -> anyhow::Result<Option<Option<Block>>> {
+    let preview = transcript_cache().get_mut(&session.id).map(|entry| {
+        entry.last_used_at = Instant::now();
+        entry.clone()
+    });
+    if let Some(log) = preview.as_ref().and_then(|entry| entry.log.as_ref()) {
+        return Ok(Some(
+            log.messages
+                .get(message)
+                .and_then(|msg| msg.blocks.get(block))
+                .cloned(),
+        ));
+    }
+    let files = locate(session);
+    if preview
+        .as_ref()
+        .is_some_and(|entry| file_stamps(&files) != entry.files)
+    {
+        return Err(TranscriptChanged.into());
+    }
+    let Some((_, messages)) = transcript::messages_from_files(&files).ok().flatten() else {
+        return if preview.is_some() {
+            Err(TranscriptChanged.into())
+        } else {
+            Ok(None)
+        };
+    };
+    let mut found = None;
+    for (index, msg) in messages.enumerate() {
+        let Ok(msg) = msg else {
+            return if preview.is_some() {
+                Err(TranscriptChanged.into())
+            } else {
+                Ok(None)
+            };
+        };
+        if index == message {
+            found = msg.blocks.into_iter().nth(block);
+            break;
+        }
+    }
+    if preview
+        .as_ref()
+        .is_some_and(|entry| file_stamps(&files) != entry.files)
+    {
+        return Err(TranscriptChanged.into());
+    }
+    Ok(Some(found))
+}
+
+/// Path to the saved `<log_dir>/<branch>/chat.json`, whether or not it exists.
 pub async fn captured_json_path(db: &Db, branch: &Branch) -> Option<PathBuf> {
     Some(
         log_dir(db)
@@ -224,59 +302,96 @@ fn clip(s: &str, max: usize) -> &str {
 /// content.
 pub fn elide_tool_payloads(log: &mut Log, session_id: &str) {
     for (m, message) in log.messages.iter_mut().enumerate() {
-        for (b, block) in message.blocks.iter_mut().enumerate() {
-            // The pointer names the operation and operands, reachable the same way
-            // from the HTTP API, the `loom` CLI, or an MCP tool.
-            let full =
-                format!("sessions.conversation.block session={session_id} message={m} block={b}");
-            match block {
-                Block::ToolUse { input, .. } => {
-                    let rendered = input.to_string();
-                    if rendered.len() <= TOOL_PREVIEW_BYTES {
-                        continue;
-                    }
-                    *input = json!({
-                        "elided": {
-                            "preview": clip(&rendered, TOOL_PREVIEW_BYTES),
-                            "bytes": rendered.len(),
-                            "full": full,
-                        }
-                    });
+        elide_message_payloads(message, session_id, m);
+    }
+}
+
+fn elide_message_payloads(message: &mut Message, session_id: &str, m: usize) {
+    for (b, block) in message.blocks.iter_mut().enumerate() {
+        // The pointer names the operation and operands, reachable the same way
+        // from the HTTP API, the `loom` CLI, or an MCP tool.
+        let full =
+            format!("sessions.conversation.block session={session_id} message={m} block={b}");
+        match block {
+            Block::ToolUse { input, .. } => {
+                let rendered = input.to_string();
+                if rendered.len() <= TOOL_PREVIEW_BYTES {
+                    continue;
                 }
-                Block::ToolResult { output, .. } => {
-                    if output.len() <= TOOL_PREVIEW_BYTES {
-                        continue;
+                *input = json!({
+                    "elided": {
+                        "preview": clip(&rendered, TOOL_PREVIEW_BYTES),
+                        "bytes": rendered.len(),
+                        "full": full,
                     }
-                    let bytes = output.len();
-                    *output = format!(
-                        "{}\n[elided {bytes} bytes; {full} for the full output]",
-                        clip(output, TOOL_PREVIEW_BYTES)
-                    );
-                }
-                _ => {}
+                });
             }
+            Block::ToolResult { output, .. } => {
+                if output.len() <= TOOL_PREVIEW_BYTES {
+                    continue;
+                }
+                let bytes = output.len();
+                *output = format!(
+                    "{}\n[elided {bytes} bytes; {full} for the full output]",
+                    clip(output, TOOL_PREVIEW_BYTES)
+                );
+            }
+            _ => {}
         }
     }
 }
 
-/// The session's conversation as an iris [`Log`](transcript::Log), for the
-/// dashboard viewer. For an ACP session this reads loom's own chat journal
-/// directly, mapped to iris ([`journal_to_log`]) — served live so the existing
-/// Conversation tab keeps working before the SPA rewires to `/chat`. For a
-/// terminal session, prefer the live transcript (always fresh), falling back to
-/// the captured `chat.json` for an archived session whose transcript files have
-/// since been cleaned up. `None` when neither is available.
-pub async fn conversation(db: &Db, session: &Session, branch: &Branch) -> Option<transcript::Log> {
-    if session.protocol == "acp" {
+/// The whole-conversation response with tool payloads elided as soon as the
+/// records are read or copied.
+pub async fn conversation_preview(
+    db: &Db,
+    session: &Session,
+    branch: &Branch,
+) -> anyhow::Result<Option<Log>> {
+    let log = if session.protocol == "acp" {
         if let Some(log) = journal_to_log(db, session).await {
-            return Some(log);
+            return Ok(Some(log));
         }
-        // An archived ACP session whose journal is gone falls back to the captured
-        // iris JSON, same as a terminal session.
-        let path = captured_json_path(db, branch).await?;
-        let raw = tokio::fs::read_to_string(&path).await.ok()?;
-        return serde_json::from_str(&raw).ok();
-    }
+        captured_log(db, branch).await
+    } else {
+        terminal_conversation(db, session, branch).await
+    };
+    let Some(log) = log else {
+        return Ok(None);
+    };
+    let session_id = session.id.clone();
+    let preview = tokio::task::spawn_blocking(move || match Arc::try_unwrap(log) {
+        Ok(mut log) => {
+            elide_tool_payloads(&mut log, &session_id);
+            log
+        }
+        Err(log) => Log {
+            source: log.source.clone(),
+            session_id: log.session_id.clone(),
+            model: log.model.clone(),
+            cwd: log.cwd.clone(),
+            messages: log
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(index, message)| {
+                    let mut message = message.clone();
+                    elide_message_payloads(&mut message, &session_id, index);
+                    message
+                })
+                .collect(),
+        },
+    })
+    .await?;
+    Ok(Some(preview))
+}
+
+/// Prefer the provider's transcript and use the captured normalized transcript as fallback.
+pub async fn terminal_conversation(
+    db: &Db,
+    session: &Session,
+    branch: &Branch,
+) -> Option<Arc<Log>> {
     // Codex discovery walks its rollout tree and conversion parses potentially
     // large JSONL files. Never run that synchronous filesystem/CPU work on an
     // async request worker: one long chat must not stall artifacts or health.
@@ -292,106 +407,175 @@ pub async fn conversation(db: &Db, session: &Session, branch: &Branch) -> Option
             );
         }
     }
-    let path = captured_json_path(db, branch).await?;
-    let raw = tokio::fs::read_to_string(&path).await.ok()?;
-    serde_json::from_str(&raw).ok()
+    captured_log(db, branch).await
 }
 
-/// Map an ACP session's chat journal ([`crate::chat`]) to an iris [`Log`].
+async fn captured_log(db: &Db, branch: &Branch) -> Option<Arc<Log>> {
+    let path = captured_json_path(db, branch).await?;
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(path).ok()?;
+        serde_json::from_reader(std::io::BufReader::new(file))
+            .ok()
+            .map(Arc::new)
+    })
+    .await
+    .ok()?
+}
+
+// Only rows that produce a message count toward the public message index.
+static CONVERSATION_MESSAGE_KINDS: LazyLock<String> = LazyLock::new(|| {
+    json!([
+        kind::USER_MESSAGE,
+        kind::AGENT_MESSAGE,
+        kind::THOUGHT,
+        kind::TOOL_CALL,
+        kind::PLAN,
+        kind::PERMISSION_REQUEST,
+        kind::MODE_CHANGE,
+        kind::USAGE,
+        kind::HANDOFF,
+    ])
+    .to_string()
+});
+
+pub async fn conversation_block(
+    db: &Db,
+    session: &Session,
+    branch: &Branch,
+    message: u32,
+    block: u32,
+) -> anyhow::Result<Option<Block>> {
+    if session.protocol == "acp" && crate::chat::max_turn_seq(db, &session.id).await?.is_some() {
+        let query = format!("{CONVERSATION_MESSAGE_ROWS} LIMIT 1 OFFSET ?");
+        let row = sqlx::query_as::<_, ChatBlockRow>(&query)
+            .bind(&session.id)
+            .bind(CONVERSATION_MESSAGE_KINDS.as_str())
+            .bind(i64::from(message))
+            .fetch_optional(db)
+            .await?;
+        return Ok(row
+            .map(journal_message)
+            .and_then(|message| message.blocks.into_iter().nth(block as usize)));
+    }
+    if session.protocol != "acp" {
+        let terminal = session.clone();
+        let native = tokio::task::spawn_blocking(move || {
+            terminal_block(&terminal, message as usize, block as usize)
+        })
+        .await??;
+        if let Some(block) = native {
+            return Ok(block);
+        }
+    }
+    let Some(path) = captured_json_path(db, branch).await else {
+        return Ok(None);
+    };
+    Ok(tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(path).ok()?;
+        let mut found = None;
+        normalized::read_messages(std::io::BufReader::new(file), &mut |index, msg| {
+            if index == message as usize {
+                found = msg.blocks.get(block as usize).cloned();
+            }
+        })
+        .ok()?;
+        found
+    })
+    .await?)
+}
+
+/// Map an ACP session's chat journal ([`crate::chat`]) to a normalized [`Log`].
 /// Blocks map as: `user_message` → User/Text, `agent_message` → Assistant/Text,
 /// `thought` → Assistant/Thinking, `tool_call` → Assistant ToolUse+ToolResult.
 /// ACP-only kinds (`plan`, `permission_request`, `mode_change`, `usage`,
 /// `handoff`) flatten to Context notes. `turn_end` is dropped. Returns `None` if
 /// the journal is empty.
-pub async fn journal_to_log(db: &Db, session: &Session) -> Option<Log> {
-    let blocks = crate::chat::list(db, &session.id).await.ok()?;
-    if blocks.is_empty() {
-        return None;
+async fn journal_to_log(db: &Db, session: &Session) -> Option<Log> {
+    crate::chat::max_turn_seq(db, &session.id).await.ok()??;
+    let mut log = journal_log(session);
+    let mut rows = sqlx::query_as::<_, ChatBlockRow>(CONVERSATION_MESSAGE_ROWS)
+        .bind(&session.id)
+        .bind(CONVERSATION_MESSAGE_KINDS.as_str())
+        .fetch(db);
+    while let Some(row) = rows.try_next().await.ok()? {
+        let mut message = journal_message(row);
+        elide_message_payloads(&mut message, &session.id, log.messages.len());
+        log.messages.push(message);
     }
-    let mut messages: Vec<Message> = Vec::with_capacity(blocks.len());
-    for b in &blocks {
-        let ts = Some(b.created_at.clone());
-        let p = &b.payload;
-        let text = |key: &str| {
-            p.get(key)
+    Some(log)
+}
+
+const CONVERSATION_MESSAGE_ROWS: &str =
+    "SELECT turn, seq, kind, payload, created_at FROM chat_blocks
+    WHERE session_id = ? AND kind IN (SELECT value FROM json_each(?)) ORDER BY turn, seq";
+
+// Each row selected by CONVERSATION_MESSAGE_ROWS produces exactly one message.
+fn journal_message(row: ChatBlockRow) -> Message {
+    let b: ChatBlockView = row.into();
+    let ts = Some(b.created_at);
+    let p = &b.payload;
+    let text = |key: &str| {
+        p.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    match b.kind.as_str() {
+        kind::USER_MESSAGE => Message::new(Role::User, ts, vec![Block::text(text("text"))]),
+        kind::AGENT_MESSAGE => Message::new(Role::Assistant, ts, vec![Block::text(text("text"))]),
+        kind::THOUGHT => Message::new(Role::Assistant, ts, vec![Block::thinking(text("text"))]),
+        kind::TOOL_CALL => {
+            let name = match p
+                .get("name")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string()
-        };
-        match b.kind.as_str() {
-            kind::USER_MESSAGE => messages.push(Message::new(
-                Role::User,
-                ts,
-                vec![Block::text(text("text"))],
-            )),
-            kind::AGENT_MESSAGE => messages.push(Message::new(
-                Role::Assistant,
-                ts,
-                vec![Block::text(text("text"))],
-            )),
-            kind::THOUGHT => messages.push(Message::new(
-                Role::Assistant,
-                ts,
-                vec![Block::thinking(text("text"))],
-            )),
-            kind::TOOL_CALL => {
-                let name = match p
-                    .get("name")
+                .filter(|name| !name.is_empty())
+                .or_else(|| p.get("title").and_then(Value::as_str))
+            {
+                Some(t) if !t.is_empty() => t.to_string(),
+                _ => p
+                    .get("tool_kind")
                     .and_then(Value::as_str)
-                    .filter(|name| !name.is_empty())
-                    .or_else(|| p.get("title").and_then(Value::as_str))
-                {
-                    Some(t) if !t.is_empty() => t.to_string(),
-                    _ => p
-                        .get("tool_kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_string(),
-                };
-                let input = p
-                    .get("input")
-                    .filter(|input| !input.is_null())
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        json!({
-                            "tool_kind": p.get("tool_kind").cloned().unwrap_or(Value::Null),
-                            "content": p.get("content").cloned().unwrap_or(Value::Null),
-                            "locations": p.get("locations").cloned().unwrap_or(Value::Null),
-                        })
-                    });
-                let is_error = p.get("status").and_then(Value::as_str) == Some("failed");
-                let output = tool_content_text(p.get("content"));
-                messages.push(Message::new(
-                    Role::Assistant,
-                    ts,
-                    vec![
-                        Block::ToolUse { name, input },
-                        Block::tool_result(output, is_error),
-                    ],
-                ));
-            }
-            kind::PLAN
-            | kind::PERMISSION_REQUEST
-            | kind::MODE_CHANGE
-            | kind::USAGE
-            | kind::HANDOFF => {
-                messages.push(Message::new(
-                    Role::Context,
-                    ts,
-                    vec![Block::text(context_note(&b.kind, p))],
-                ));
-            }
-            // turn_end: a boundary marker.
-            _ => {}
+                    .unwrap_or("tool")
+                    .to_string(),
+            };
+            let input = p
+                .get("input")
+                .filter(|input| !input.is_null())
+                .cloned()
+                .unwrap_or_else(|| {
+                    json!({
+                        "tool_kind": p.get("tool_kind").cloned().unwrap_or(Value::Null),
+                        "content": p.get("content").cloned().unwrap_or(Value::Null),
+                        "locations": p.get("locations").cloned().unwrap_or(Value::Null),
+                    })
+                });
+            let is_error = p.get("status").and_then(Value::as_str) == Some("failed");
+            let output = tool_content_text(p.get("content"));
+            Message::new(
+                Role::Assistant,
+                ts,
+                vec![
+                    Block::ToolUse { name, input },
+                    Block::tool_result(output, is_error),
+                ],
+            )
         }
+        _ => Message::new(
+            Role::Context,
+            ts,
+            vec![Block::text(context_note(&b.kind, p))],
+        ),
     }
-    Some(Log {
+}
+
+fn journal_log(session: &Session) -> Log {
+    Log {
         source: "acp".to_string(),
         session_id: session.acp_session_id.clone(),
         model: None,
         cwd: Some(session.work_dir.clone()),
-        messages,
-    })
+        messages: Vec::new(),
+    }
 }
 
 /// Flatten a `tool_call` block's `content` array into readable result text: text
@@ -420,8 +604,7 @@ pub(crate) fn tool_content_text(content: Option<&Value>) -> String {
     parts.join("\n")
 }
 
-/// A one-line context note for an ACP-only block kind, flattened into the iris
-/// export as injected context.
+/// A one-line note for an ACP-only block kind in the normalized export.
 pub(crate) fn context_note(kind: &str, p: &Value) -> String {
     match kind {
         kind::PLAN => {
@@ -481,8 +664,7 @@ pub async fn capture(
     session: &Session,
     branch: &Branch,
 ) -> (Option<PathBuf>, Vec<String>) {
-    // An ACP session's transcript is loom's own chat journal; map it to iris
-    // and write the same `chat.json`/`chat.md` pair.
+    // ACP archives stream the chat journal into the same capture files.
     if session.protocol == "acp" {
         return capture_acp(db, session, branch).await;
     }
@@ -525,11 +707,12 @@ pub async fn capture(
         return (None, warnings);
     };
     let dest = dir.join(branch_slug(branch));
-    match write_log(&dest, &log).await {
+    let source = log.source.clone();
+    let messages = log.messages.len();
+    match write_terminal_log(&dest, log).await {
         Ok(md_path) => {
             tracing::info!(
-                branch = %branch.branch, source = %log.source,
-                messages = log.messages.len(), path = %md_path.display(),
+                branch = %branch.branch, %source, messages, path = %md_path.display(),
                 "captured conversation log"
             );
             (Some(md_path), warnings)
@@ -541,7 +724,7 @@ pub async fn capture(
     }
 }
 
-/// Capture an ACP session's conversation from its chat journal ([`journal_to_log`]).
+/// Capture an ACP session's conversation from its chat journal.
 /// Best-effort like [`capture`]: an empty journal is a quiet no-op (nothing to
 /// warn about), a write failure a warning.
 async fn capture_acp(
@@ -550,21 +733,20 @@ async fn capture_acp(
     branch: &Branch,
 ) -> (Option<PathBuf>, Vec<String>) {
     let mut warnings = Vec::new();
-    let Some(log) = journal_to_log(db, session).await else {
-        // No journal yet (an ACP session archived before it took a turn) — nothing
-        // to capture, and nothing worth warning about.
-        return (None, warnings);
-    };
+    match crate::chat::max_turn_seq(db, &session.id).await {
+        Ok(None) => return (None, warnings),
+        Err(error) => return (None, vec![format!("reading session journal: {error}")]),
+        Ok(Some(_)) => {}
+    }
     let Some(dir) = log_dir(db).await else {
         warnings.push("cannot resolve session log dir (HOME unset)".to_string());
         return (None, warnings);
     };
     let dest = dir.join(branch_slug(branch));
-    match write_log(&dest, &log).await {
-        Ok(md_path) => {
+    match write_journal(db, session, &dest).await {
+        Ok((md_path, messages)) => {
             tracing::info!(
-                branch = %branch.branch, source = %log.source,
-                messages = log.messages.len(), path = %md_path.display(),
+                branch = %branch.branch, messages, path = %md_path.display(),
                 "captured acp conversation journal"
             );
             (Some(md_path), warnings)
@@ -576,13 +758,123 @@ async fn capture_acp(
     }
 }
 
-/// Write the iris JSON and rendered markdown into `dest`, returning the markdown
-/// path.
-async fn write_log(dest: &Path, log: &transcript::Log) -> std::io::Result<PathBuf> {
+async fn write_journal(
+    db: &Db,
+    session: &Session,
+    dest: &Path,
+) -> anyhow::Result<(PathBuf, usize)> {
+    // Use one snapshot for the Markdown header and both exports. Until both
+    // files are ready, a cancelled or failed export leaves earlier captures intact.
+    let mut snapshot = db.begin().await?;
+    let (count, first, last): (i64, Option<String>, Option<String>) = sqlx::query_as(
+        "WITH messages AS (
+             SELECT created_at, turn, seq FROM chat_blocks
+             WHERE session_id = ? AND kind IN (SELECT value FROM json_each(?))
+         )
+         SELECT count(*),
+            (SELECT created_at FROM messages ORDER BY turn, seq LIMIT 1),
+            (SELECT created_at FROM messages ORDER BY turn DESC, seq DESC LIMIT 1)
+         FROM messages",
+    )
+    .bind(&session.id)
+    .bind(CONVERSATION_MESSAGE_KINDS.as_str())
+    .fetch_one(&mut *snapshot)
+    .await?;
+
     tokio::fs::create_dir_all(dest).await?;
-    tokio::fs::write(dest.join("chat.json"), log.to_json()).await?;
+    let staging = tempfile::tempdir_in(dest)?;
+    let json_path = staging.path().join("chat.json");
+    let md_path = staging.path().join("chat.md");
+    let mut json_file = BufWriter::new(tokio::fs::File::create(&json_path).await?);
+    let mut markdown = BufWriter::new(tokio::fs::File::create(&md_path).await?);
+    let header = journal_log(session).to_json();
+    let prefix = header
+        .strip_suffix("[]\n}")
+        .ok_or_else(|| anyhow::anyhow!("invalid empty conversation export header"))?;
+    json_file.write_all(prefix.as_bytes()).await?;
+    json_file.write_all(b"[").await?;
+    markdown
+        .write_all(
+            normalized::markdown_header(
+                "acp",
+                None,
+                count as usize,
+                first.as_deref().zip(last.as_deref()),
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let mut previous = None;
+    let mut rendered = String::new();
+    {
+        let mut rows = sqlx::query_as::<_, ChatBlockRow>(CONVERSATION_MESSAGE_ROWS)
+            .bind(&session.id)
+            .bind(CONVERSATION_MESSAGE_KINDS.as_str())
+            .fetch(&mut *snapshot);
+        while let Some(row) = rows.try_next().await? {
+            let message = journal_message(row);
+            if previous.is_some() {
+                json_file.write_all(b",").await?;
+            }
+            let message_json = serde_json::to_string_pretty(&message)?;
+            for line in message_json.lines() {
+                json_file.write_all(b"\n    ").await?;
+                json_file.write_all(line.as_bytes()).await?;
+            }
+            normalized::render_message(&mut rendered, &message, previous);
+            markdown.write_all(rendered.as_bytes()).await?;
+            rendered.clear();
+            previous = Some(message.role);
+        }
+    }
+    snapshot.commit().await?;
+    if previous.is_some() {
+        json_file.write_all(b"\n  ").await?;
+    }
+    json_file.write_all(b"]\n}").await?;
+    json_file.flush().await?;
+    markdown.flush().await?;
+    let md = publish_capture(staging.path(), dest).await?;
+    Ok((md, count as usize))
+}
+
+async fn write_terminal_log(dest: &Path, log: Log) -> anyhow::Result<PathBuf> {
+    tokio::fs::create_dir_all(dest).await?;
+    let staging = tempfile::tempdir_in(dest)?;
+    let staging = tokio::task::spawn_blocking(move || {
+        write_log(staging.path(), &log)?;
+        Ok::<_, std::io::Error>(staging)
+    })
+    .await??;
+    Ok(publish_capture(staging.path(), dest).await?)
+}
+
+async fn publish_capture(staging: &Path, dest: &Path) -> std::io::Result<PathBuf> {
+    tokio::fs::rename(staging.join("chat.json"), dest.join("chat.json")).await?;
+    let md = dest.join("chat.md");
+    tokio::fs::rename(staging.join("chat.md"), &md).await?;
+    Ok(md)
+}
+
+/// Write the normalized transcript JSON and rendered markdown into `dest`, returning the markdown
+/// path.
+fn write_log(dest: &Path, log: &Log) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dest)?;
+    let mut json = std::io::BufWriter::new(std::fs::File::create(dest.join("chat.json"))?);
+    serde_json::to_writer_pretty(&mut json, log)?;
+    json.flush()?;
     let md_path = dest.join("chat.md");
-    tokio::fs::write(&md_path, log.render_markdown()).await?;
+    let mut markdown = std::io::BufWriter::new(std::fs::File::create(&md_path)?);
+    markdown.write_all(log.markdown_header().as_bytes())?;
+    let mut previous = None;
+    let mut rendered = String::new();
+    for message in &log.messages {
+        normalized::render_message(&mut rendered, message, previous);
+        markdown.write_all(rendered.as_bytes())?;
+        rendered.clear();
+        previous = Some(message.role);
+    }
+    markdown.flush()?;
     Ok(md_path)
 }
 
@@ -713,7 +1005,7 @@ mod tests {
                 vec![transcript::Block::text("hi")],
             )],
         };
-        let md = write_log(&tmp, &log).await.unwrap();
+        let md = write_terminal_log(&tmp, log).await.unwrap();
         assert!(md.ends_with("chat.md"));
         let md_body = tokio::fs::read_to_string(&md).await.unwrap();
         assert!(md_body.contains("# Conversation log"));

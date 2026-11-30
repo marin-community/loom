@@ -134,7 +134,7 @@ pub enum SessionCmd {
         /// Render a specific raw Claude or Codex transcript file.
         #[arg(long)]
         file: Option<String>,
-        /// Print normalized iris JSON instead of Markdown.
+        /// Print normalized JSON instead of Markdown.
         #[arg(long)]
         json: bool,
     },

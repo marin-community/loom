@@ -75,8 +75,8 @@ and the rule for placing a new module.
 | `crates/loom-core/src/session_manager.rs` | database-backed ownership reconciliation for detached agent/debug supervisors; removes Loom-namespaced runtimes without a live session or active launch-reservation owner |
 | `crates/loom-deliver/src/review_delivery.rs` | submitted-review outbox and protected conversation-inbox delivery, including ACP claim fencing and terminal retry/rehome behavior |
 | `crates/loom-launch/src/metadata_assist.rs` | bounded generated task-title and resumption-cue assistance on the session's ACP runtime, with privacy eligibility, source fences, and deterministic fallback |
-| `crates/loom-store/src/chatlog.rs` | conversation log: capture at archive (write the iris `chat.json` + rendered `chat.md` under `session.log_dir`) and serve it for the Conversation tab (`conversation()` — a terminal session's live transcript, an acp session's chat journal mapped to iris (`journal_to_log`), else the capture) |
-| `crates/loom-store/src/history.rs` | provider-neutral session-history records and bounded paging/literal search across the ACP journal or terminal Iris normalization; optional fields describe only source-supplied data |
+| `crates/loom-store/src/chatlog.rs` | captures normalized `chat.json` and rendered `chat.md` at archive and serves conversation previews and individual blocks |
+| `crates/loom-store/src/history.rs` | provider-neutral session-history records and bounded paging/literal search across the ACP journal or terminal transcript normalization; optional fields describe only source-supplied data |
 | `crates/loom-ctx/src/backend.rs` | the terminal-management seam: every programmatic terminal op (create/has/capture/send/kill/list) drives the session's `tapestry` supervisor. Also the ACP transport seam — `new_relay_session`/`subscribe_relay`/`relay_write`/`relay_ack` drive a session's tapestry **relay** supervisor (a durable JSON-RPC frame spool) |
 | `crates/tapestry/` | the per-session detached supervisor that outlives loom. Two modes: a **terminal** (PTY + vt100 screen emulator + unix control socket, streaming raw PTY bytes so an attached xterm owns its own scrollback/search), and a **relay** (a headless stdio subprocess whose stdout is split into newline-delimited frames, spooled with monotonic seqs, and replayed to a subscriber from any cursor — the durable transport under `loom::acp`) |
 | `crates/loom-editor/src/terminal.rs` | WebSocket ⇄ live-terminal bridge: xterm.js ⇄ the tapestry session socket |
@@ -911,10 +911,9 @@ merge-archive poller get it). For a `terminal` session the agent's transcript
 lives outside the worktree — Claude Code under `~/.claude/projects/<munged-cwd>/`,
 Codex under `~/.codex/sessions/` — so it survives the worktree removal; capture
 locates it and normalizes it through `weaver_core::transcript`. An `acp` session
-has no external JSONL: its transcript **is** loom's own chat journal, mapped to
-the same iris format (`chatlog::journal_to_log`). Either way capture produces the
-same pipeline output (raw → **iris format** → a rendered markdown log) and writes
-`chat.json` (iris) + `chat.md` under
+has no external JSONL. Capture streams Loom's own chat journal into the same
+normalized transcript format. Both capture paths write a machine-readable
+`chat.json` and a rendered `chat.md` under
 `<session.log_dir>/<branch>/` (`session.log_dir` defaults to
 `~/.iris/logs/sessions`). It is best-effort: a missing or unreadable transcript
 is a logged warning, never a failed archive. The same conversion/render pipeline
@@ -933,7 +932,7 @@ Conversation reads time out after 15 seconds; an initial failure offers Retry,
 while a failed background refresh preserves the visible history and offers a
 retry there.
 
-Terminal sessions use `sessions.conversation` (`chatlog::conversation`): the
+Terminal sessions use `sessions.conversation` (`chatlog::conversation_preview`): the
 live transcript when present, else the archived `chat.json`. The Vue viewer
 renders user/assistant turns, collapsible thinking, and tool calls with their
 results. A composer sends prompts to a live terminal via `sessions.send`, and
@@ -943,8 +942,8 @@ and the log remains reviewable.
 
 Agent recall uses the related
 [normalized history/search contract](session-history.md). ACP records come
-directly from `chat_blocks`; terminal records reuse the fingerprint-cached Iris
-normalizer on read and the archived `chat.json` fallback. The trusted
+directly from `chat_blocks`. Terminal history scans the native transcript or the
+archived `chat.json` and retains only the requested page. The trusted
 `loom.session_history` and `loom.session_search` tools call these REST routes.
 Both resolve the
 caller through session-scoped context, so neither adds a parallel data model or

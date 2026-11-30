@@ -2,12 +2,12 @@ import type { Page } from '@playwright/test';
 import { test, expect } from '../fixtures/weaver';
 import type { WeaverFixture } from '../fixtures/weaver';
 
-// The Conversation tab renders a session's normalized iris log as a *skimmable*
+// The Conversation tab renders a session's normalized log as a *skimmable*
 // review surface: prose stays in view, the agent's machinery (tool calls +
 // outputs, thinking, context) folds away collapsed, runs of the same tool call
 // are run-length collapsed, and a right-hand prompt index jumps between turns.
 
-/** A small iris log: three user turns, a thinking block, a folded context
+/** A small normalized transcript: three user turns, a thinking block, a folded context
  *  block, a single Bash call, and a burst of ten identical TaskCreate calls. */
 function demoLog() {
   const tasks: unknown[] = [];

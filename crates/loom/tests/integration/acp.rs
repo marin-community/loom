@@ -1076,7 +1076,7 @@ async fn live_subscription_replays_uncommitted_prose() {
             {"turn": 0, "kind": "thought", "text": "checking"},
         ])
     );
-    let journal = loom::chat::list(&ts.state.db, "acp-live-snapshot")
+    let (journal, _) = loom::chat::list_page(&ts.state.db, "acp-live-snapshot", None, 20)
         .await
         .unwrap();
     assert!(!journal.iter().any(|block| block.kind == "agent_message"));
@@ -6179,7 +6179,7 @@ async fn adopt_reopens_via_load_without_duplicates() {
     );
 }
 
-/// C. `sessions.conversation` serves the journal as an iris log live, and archiving writes
+/// C. `sessions.conversation` serves the journal as a normalized log live, and archiving writes
 ///    the same log to `chat.json` under the configured log dir.
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6206,7 +6206,7 @@ async fn conversation_is_live_and_archive_captures_it() {
     })
     .await;
 
-    // `sessions.conversation` maps the live journal to an iris log for the Conversation tab.
+    // `sessions.conversation` maps the live journal to a normalized log for the Conversation tab.
     let log = ts
         .client
         .post("/api/sessions/conversation", json!({ "session": id }))

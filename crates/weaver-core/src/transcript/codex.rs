@@ -1,4 +1,4 @@
-//! Codex raw rollout transcript → [`iris`](super::iris) format.
+//! Normalize Codex transcripts into [`Log`](super::normalized::Log).
 //!
 //! Codex writes a `rollout-*.jsonl` per session, one JSON object per line, each
 //! `{ timestamp, type, payload }`. Two streams are interleaved: `response_item`
@@ -15,31 +15,23 @@
 
 use serde_json::Value;
 
-use super::iris::{Block, Log, Message, Role};
+use super::normalized::{Block, Log, Message, Role};
 
-/// Convert a Codex rollout transcript (concatenated JSONL is fine) into an iris
+/// Convert a Codex rollout transcript (concatenated JSONL is fine) into a normalized
 /// [`Log`]. Malformed lines and non-conversational records are skipped.
-pub fn to_iris(jsonl: &str) -> Log {
-    let records: Vec<Value> = jsonl
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .collect();
+pub fn normalize(jsonl: &str) -> Log {
+    from_records(jsonl.lines().filter_map(super::decode_line))
+}
 
+pub(super) fn from_records(records: impl Iterator<Item = Value>) -> Log {
     let mut session_id = None;
     let mut model = None;
     let mut cwd = None;
     let mut messages = Vec::new();
 
-    for rec in &records {
+    for rec in records {
         let payload = rec.get("payload");
         let top_type = rec.get("type").and_then(Value::as_str).unwrap_or("");
-        let ts = rec
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
         match top_type {
             "session_meta" => {
                 if let Some(p) = payload {
@@ -55,17 +47,7 @@ pub fn to_iris(jsonl: &str) -> Log {
                     cwd = cwd.or_else(|| p.get("cwd").and_then(Value::as_str).map(str::to_string));
                 }
             }
-            "event_msg" => {
-                if let Some(msg) = convert_event_msg(payload, ts) {
-                    messages.push(msg);
-                }
-            }
-            "response_item" => {
-                if let Some(msg) = convert_response_item(payload, ts) {
-                    messages.push(msg);
-                }
-            }
-            _ => {}
+            _ => messages.extend(convert_record(&rec)),
         }
     }
 
@@ -75,6 +57,19 @@ pub fn to_iris(jsonl: &str) -> Log {
         model,
         cwd,
         messages,
+    }
+}
+
+pub(super) fn convert_record(record: &Value) -> Option<Message> {
+    let payload = record.get("payload");
+    let timestamp = record
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    match record.get("type").and_then(Value::as_str)? {
+        "event_msg" => convert_event_msg(payload, timestamp),
+        "response_item" => convert_response_item(payload, timestamp),
+        _ => None,
     }
 }
 
@@ -320,7 +315,7 @@ mod tests {
         ]
         .join("\n");
 
-        let log = to_iris(&jsonl);
+        let log = normalize(&jsonl);
         assert_eq!(log.source, "codex");
         assert_eq!(log.session_id.as_deref(), Some("sess-1"));
         assert_eq!(log.model.as_deref(), Some("gpt-5.5"));

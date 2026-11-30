@@ -1,4 +1,4 @@
-//! `sessions.conversation` — the normalized iris log behind the dashboard's
+//! `sessions.conversation` — the normalized log behind the dashboard's
 //! Conversation tab.
 
 use serde_json::json;
@@ -6,11 +6,78 @@ use serial_test::serial;
 
 use crate::fixtures::{plant_claude_transcript, HomeGuard, TestServer};
 
-/// With a transcript present, the endpoint returns the parsed iris log: source,
-/// model, and the user/assistant turns the viewer renders.
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn conversation_endpoint_returns_the_iris_log() {
+async fn terminal_block_lookup_uses_the_preview_file_order() {
+    let ts = TestServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::set(home.path());
+    let session = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({"goal": "read logs", "cwd": ts.cwd(), "agent": "shell"}),
+        )
+        .await
+        .unwrap();
+    let id = session["id"].as_str().unwrap();
+    let work_dir = std::path::Path::new(session["work_dir"].as_str().unwrap());
+    let dir = home
+        .path()
+        .join(".claude/projects")
+        .join(weaver_core::transcript::claude_project_dir_name(work_dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("first.jsonl");
+    let second = dir.join("second.jsonl");
+    let set_time = |path: &std::path::Path, seconds| {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    };
+    for (path, text) in [
+        (&first, "first tool output"),
+        (&second, "second tool output"),
+    ] {
+        std::fs::write(
+            path,
+            json!({
+                "type": "user",
+                "message": {"role": "user", "content": [{"type": "tool_result", "content": text}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    set_time(&first, 10);
+    set_time(&second, 20);
+    let preview = ts
+        .client
+        .post("/api/sessions/conversation", json!({"session":id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        preview["messages"][0]["blocks"][0]["output"],
+        "first tool output"
+    );
+
+    set_time(&first, 30);
+    let block = ts
+        .client
+        .post(
+            "/api/sessions/conversation/block",
+            json!({"session":id, "message":0, "block":0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(block["output"], "first tool output");
+}
+
+/// The endpoint returns the normalized transcript with the source, model,
+/// and turns the viewer renders.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_endpoint_returns_the_normalized_transcript() {
     let ts = TestServer::start().await;
     let client = &ts.client;
 
@@ -253,6 +320,16 @@ async fn acp_history_search_is_literal_filtered_and_honest_about_tool_input() {
         &id,
         0,
         1,
+        loom::chat::kind::TURN_END,
+        &json!({ "stop_reason": "end_turn" }),
+    )
+    .await
+    .unwrap();
+    loom::chat::insert(
+        &ts.state.db,
+        &id,
+        1,
+        0,
         loom::chat::kind::TOOL_CALL,
         &json!({
             "tool_call_id": "call-1",
@@ -285,6 +362,15 @@ async fn acp_history_search_is_literal_filtered_and_honest_about_tool_input() {
         tool.get("tool_input").is_none(),
         "ACP did not supply invocation arguments"
     );
+    let block = client
+        .post(
+            "/api/sessions/conversation/block",
+            json!({ "session": id, "message": 1, "block": 1 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(block["kind"], "tool_result");
+    assert_eq!(block["output"], "all green");
 
     assert!(
         client
