@@ -959,6 +959,22 @@ impl AcpHandle {
             .map_err(|_| anyhow!("acp task dropped the reply"))?
     }
 
+    /// Cancel one queued input's automatic interruption deadline so it waits
+    /// for the turn boundary instead. Runs on the ACP task, serialized with
+    /// turn-boundary dispatch like `retract_pending`.
+    pub async fn defer_pending(&self, delivery_key: String) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::DeferPending {
+                delivery_key,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow!("acp task is gone"))?;
+        rx.await
+            .map_err(|_| anyhow!("acp task dropped the reply"))?
+    }
+
     /// Interrupt the in-flight turn (`session/cancel`).
     pub async fn cancel(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
@@ -1556,6 +1572,10 @@ enum Command {
     RetractPending {
         delivery_key: Option<String>,
         reply: oneshot::Sender<Result<String>>,
+    },
+    DeferPending {
+        delivery_key: String,
+        reply: oneshot::Sender<Result<()>>,
     },
     Cancel {
         reply: oneshot::Sender<Result<()>>,
@@ -2567,6 +2587,9 @@ impl Task {
                 let _ = reply.send(Err(setup_error()));
             }
             Command::RetractPending { reply, .. } => {
+                let _ = reply.send(Err(setup_error()));
+            }
+            Command::DeferPending { reply, .. } => {
                 let _ = reply.send(Err(setup_error()));
             }
             Command::Cancel { reply } | Command::SetMode { reply, .. } => {
@@ -4297,6 +4320,22 @@ impl Task {
                     &self.db,
                     &self.session_id,
                     delivery_key.as_deref(),
+                )
+                .await;
+                if result.is_ok() {
+                    self.emit_queue().await;
+                }
+                let _ = reply.send(result);
+            }
+
+            Command::DeferPending {
+                delivery_key,
+                reply,
+            } => {
+                let result = crate::conversation_inbox::defer_input(
+                    &self.db,
+                    &self.session_id,
+                    &delivery_key,
                 )
                 .await;
                 if result.is_ok() {

@@ -528,6 +528,31 @@ test.describe('acp conversation', () => {
     await expect(input).toHaveValue('unsent feedback');
   });
 
+  test('cancelling auto-send holds a queued prompt without dismissing it', async ({
+    page,
+    weaver,
+  }) => {
+    const session = await openAcp(page, weaver, {
+      goal: 'wait:30000|say:unfinished work',
+      name: 'cancel-auto-send',
+    });
+    await expect(page.getByTestId('acp-working')).toBeVisible();
+    await queueAcpPrompt(weaver, session, 'say:held feedback');
+    const pending = page.getByTestId('acp-pending');
+    await expect(pending).toContainText('say:held feedback');
+    await expect(pending.getByTestId('acp-update-timeout')).toHaveText(/Auto-send in \d+:\d{2}/);
+
+    await pending.getByTestId('acp-cancel-auto-send').click();
+    await expect(pending.getByTestId('acp-update-timeout')).toHaveText('Next turn');
+    await expect(pending.getByTestId('acp-cancel-auto-send')).toBeHidden();
+    await expect(pending.getByTestId('acp-force-queued')).toHaveText('Stop & send');
+
+    // The held input is intact: forcing it still stops the turn and sends it.
+    await pending.getByTestId('acp-force-queued').click();
+    await expect(pending).toBeHidden();
+    await expect(page.getByText('held feedback', { exact: true })).toBeVisible();
+  });
+
   // Fails on main: the queued update is never cleared. https://github.com/marin-community/loom/issues/432
   test.fixme('stop and send forces a queued agent update during live work', async ({ page, weaver }) => {
     const session = await openAcp(page, weaver, {

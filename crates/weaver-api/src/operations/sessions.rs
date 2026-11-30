@@ -924,6 +924,31 @@ pub mod prompt {
 
         pub type Output = RetractResult;
     }
+
+    pub mod defer {
+        use super::prelude::*;
+
+        /// Cancel a queued input's auto-send deadline. The input stays
+        /// queued, but instead of interrupting the running turn once its
+        /// deadline passes, it waits for the turn boundary.
+        #[operation(id = "sessions.prompt.defer", actor = SessionSelf, scope = Session,
+                    risk = Write, grants = ["loom/sessions/write@v1"])]
+        pub struct Input {
+            /// The queued input whose auto-send deadline should be cancelled.
+            pub delivery_key: String,
+            #[operand(context)]
+            pub session: String,
+        }
+
+        /// Result of `sessions.prompt.defer`: the input that no longer
+        /// auto-interrupts the running turn.
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+        pub struct DeferResult {
+            pub delivery_key: String,
+        }
+
+        pub type Output = DeferResult;
+    }
 }
 
 pub mod raw {
@@ -1514,6 +1539,7 @@ static OPERATIONS: &[&OperationSpec] = &[
     github::labels::add::SPEC,
     prompt::create::SPEC,
     prompt::retract::SPEC,
+    prompt::defer::SPEC,
     resumption_cue::get::SPEC,
     resumption_cue::ensure::SPEC,
     permissions::answer::SPEC,
