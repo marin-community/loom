@@ -359,7 +359,7 @@ async fn github_webhook_launches_the_configured_run_once_across_transports() {
     let ts = TestServer::start_with_pull_request_app(json!({
         "number": 42,
         "state": "open",
-        "draft": false,
+        "draft": true,
         "user": { "login": "writer", "id": 281, "type": "User" },
         "base": { "sha": sha, "repo": repo },
         "head": { "sha": sha, "repo": repo },
@@ -396,7 +396,7 @@ async fn github_webhook_launches_the_configured_run_once_across_transports() {
     )
     .await
     .unwrap();
-    let routes = json!([{
+    let route = json!({
         "name": "remark",
         "repository_id": 99,
         "target": {"federation": mapping.name},
@@ -407,7 +407,39 @@ async fn github_webhook_launches_the_configured_run_once_across_transports() {
             "goal": "Inspect {head} for #{number}",
             "idempotency_key": "check:{number}:{head}"
         },
-    }]);
+    });
+    let mut ready_only = route.clone();
+    ready_only["name"] = json!("ready-only");
+    ready_only["run"]["idempotency_key"] = json!("ready-only:{number}:{head}");
+    ts.client
+        .post(
+            "/api/deployment/reconcile",
+            json!({ "settings": { "github.pull_request_rules": json!([ready_only]).to_string() } }),
+        )
+        .await
+        .unwrap();
+
+    let mut event = json!({
+        "action": "unlabeled",
+        "label": {"name": "reviewed"},
+        "number": 42,
+        "repository": repo,
+        "pull_request": {"draft": true, "head": {"sha": sha, "repo": repo}},
+    });
+    let draft_body = serde_json::to_vec(&event).unwrap();
+    let ignored_draft = post_event(
+        &ts,
+        "pull_request",
+        "default-draft",
+        Some(sign(SECRET, &draft_body)),
+        &draft_body,
+    )
+    .await;
+    assert_eq!(ignored_draft.status(), reqwest::StatusCode::OK);
+
+    let mut draft_inclusive = route;
+    draft_inclusive["include_drafts"] = json!(true);
+    let routes = json!([ready_only, draft_inclusive]);
     ts.client
         .post(
             "/api/deployment/reconcile",
@@ -416,13 +448,7 @@ async fn github_webhook_launches_the_configured_run_once_across_transports() {
         .await
         .unwrap();
 
-    let mut event = json!({
-        "action": "unlabeled",
-        "label": {"name": "unrelated"},
-        "number": 42,
-        "repository": repo,
-        "pull_request": {"draft": false, "head": {"sha": sha, "repo": repo}},
-    });
+    event["label"]["name"] = json!("unrelated");
     let ignored_body = serde_json::to_vec(&event).unwrap();
     let ignored = post_event(
         &ts,

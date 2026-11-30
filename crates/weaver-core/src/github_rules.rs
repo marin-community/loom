@@ -12,6 +12,8 @@ pub struct Rule {
     pub target: Target,
     pub events: Vec<Event>,
     #[serde(default)]
+    pub include_drafts: bool,
+    #[serde(default)]
     pub excluded_labels: Vec<String>,
     #[serde(default)]
     pub allowed_bots: Vec<String>,
