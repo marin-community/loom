@@ -47,9 +47,16 @@ async function refreshActive(): Promise<void> {
     while (refreshRequested) {
       refreshRequested = false;
       const results = await Promise.allSettled([
-        listSessionSummaries({ automation: true }),
-        listRuns(),
-        getSessionLayout(),
+        listSessionSummaries({ automation: true }).then((next) => {
+          const nextIds = new Set(next.map((session) => session.id));
+          const leftTheFleet = activeSessions.value.some((session) => !nextIds.has(session.id));
+          const returnedFromHistory = next.some((session) => archivedIds.value.has(session.id));
+          activeSessions.value = next;
+          // An active/archived transition invalidates the cached history.
+          if (leftTheFleet || returnedFromHistory) void loadHistory();
+        }),
+        listRuns().then((next) => (runs.value = next)),
+        getSessionLayout().then((next) => (layout.value = next)),
       ]);
       const resources = ['sessions', 'runs', 'layout'] as const;
       const nextErrors = { ...resourceErrors.value };
@@ -57,23 +64,9 @@ async function refreshActive(): Promise<void> {
         const resource = resources[index];
         if (result.status === 'rejected') {
           nextErrors[resource] = (result.reason as Error).message;
-          return;
+        } else {
+          delete nextErrors[resource];
         }
-        delete nextErrors[resource];
-        if (resource === 'sessions') {
-          const next = result.value as SessionSummary[];
-          const nextIds = new Set(next.map((session) => session.id));
-          const leftTheFleet = activeSessions.value.some((session) => !nextIds.has(session.id));
-          const returnedFromHistory = next.some((session) => archivedIds.value.has(session.id));
-          activeSessions.value = next;
-          // An archived snapshot that just went stale: a session left the
-          // active fleet (archived or deleted elsewhere) or an archived one
-          // reappeared (recovered). Reload it so the counts stay correct
-          // without ever putting history on the tick.
-          if (leftTheFleet || returnedFromHistory) void loadHistory();
-        }
-        if (resource === 'runs') runs.value = result.value as AutomationRun[];
-        if (resource === 'layout') layout.value = result.value as SessionLayout;
       });
       resourceErrors.value = nextErrors;
       // One auxiliary projection can fail without declaring the server offline.

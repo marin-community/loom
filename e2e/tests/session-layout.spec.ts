@@ -151,6 +151,25 @@ test.describe('durable session workbench', () => {
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 
+  test('session rows render while automation runs are loading', async ({ page, weaver }) => {
+    const session = await weaver.seedSession({ goal: 'Show a session', name: 'visible-task' });
+    let release = () => {};
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route('**/api/runs/list', async (route) => {
+      await pending;
+      await route.continue();
+    });
+
+    try {
+      await page.goto(weaver.baseUrl);
+      await expect(page.locator(`[data-session-id="${session.id}"]`)).toBeVisible();
+    } finally {
+      release();
+    }
+  });
+
   test('creator scope keeps mine and Ops while hiding other users', async ({ page, weaver }) => {
     const mine = await weaver.seedSession({
       goal: 'My interactive work',

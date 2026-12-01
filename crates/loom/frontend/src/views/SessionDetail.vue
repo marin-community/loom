@@ -447,6 +447,9 @@ async function acknowledgeSessionAttention(): Promise<string> {
     await moveToSessionId(session);
     return '';
   }
+  // Read receipts and tag writes can wait on SQLite. Render the session as
+  // soon as its snapshot is available.
+  if (epoch === sessionLoadEpoch) ws.value = session;
   try {
     // The session id is also its default channel id. Opening the workbench is
     // the user's acknowledgement gesture for both legacy tags and channel
@@ -463,10 +466,7 @@ async function acknowledgeSessionAttention(): Promise<string> {
   // are derived state rather than dismissible tags; a later tag write raises
   // attention again through the normal event stream.
   const keys = [...new Set(signalChips(session).map((chip) => chip.key))];
-  if (!keys.length) {
-    if (epoch === sessionLoadEpoch) ws.value = session;
-    return '';
-  }
+  if (!keys.length) return '';
   const results = await Promise.allSettled(keys.map((key) => clearSessionTag(props.id, key)));
   // Re-read even after a partial failure: successful acknowledgements should
   // disappear, while any failed tag remains available for the existing manual
