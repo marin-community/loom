@@ -631,6 +631,15 @@ const clearableRuns = computed(() =>
   ),
 );
 const clearingRuns = ref(false);
+
+function refreshActiveRuns() {
+  return Promise.all([refresh(), loadRuns()]);
+}
+
+function refreshRunHistory() {
+  return Promise.all([refresh(), loadRunHistory()]);
+}
+
 async function clearLaunchAttempts() {
   clearingRuns.value = true;
   error.value = '';
@@ -639,7 +648,7 @@ async function clearLaunchAttempts() {
     const warnings = results.flatMap((result) => result.warnings);
     archiveResult.value = `Cleared ${results.length} launch attempts.`;
     if (warnings.length) error.value = warnings.join(' ');
-    await Promise.all([refresh(), loadRuns()]);
+    await refreshActiveRuns();
   } catch (err) {
     error.value = (err as Error).message;
   } finally {
@@ -1756,7 +1765,7 @@ function scrollSpaces(direction: number) {
               :key="run.id"
               :run="run"
               :projection="unmatchedRunProjection(run)"
-              @changed="refresh"
+              @changed="refreshActiveRuns"
               @error="error = $event"
             />
           </ul>
@@ -1903,7 +1912,7 @@ function scrollSpaces(direction: number) {
               :key="run.id"
               :run="run"
               projection="history"
-              @changed="refresh"
+              @changed="refreshRunHistory"
               @error="error = $event"
             />
           </ul>
