@@ -160,7 +160,9 @@ test.describe('durable session workbench', () => {
     });
 
     try {
+      const runsRequest = page.waitForRequest('**/api/runs/list');
       await page.goto(weaver.baseUrl);
+      expect((await runsRequest).postDataJSON()).toEqual({ scope: 'active' });
       await expect(page.locator(`[data-session-id="${session.id}"]`)).toBeVisible();
     } finally {
       release();
