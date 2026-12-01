@@ -709,7 +709,7 @@ test.describe('durable session workbench', () => {
     });
     await page.goto(weaver.baseUrl);
     await expect(page.getByTestId('history-view')).toContainText(/\s1200\s*$/);
-    await expect(page.getByText('1200 archived', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('status-bar-history')).toContainText(/\b1200\b/);
 
     const firstPage = page.waitForResponse('**/api/sessions/summary/archived_page');
     await page.getByTestId('history-view').click();

@@ -439,10 +439,7 @@ pub(crate) async fn session_view(
         effort: session.effort.clone(),
         github_repo: session.github_repo.clone(),
         github_issue,
-        last_activity_at: session
-            .last_activity_at
-            .clone()
-            .unwrap_or_else(|| session.created_at.clone()),
+        last_activity_at: session_activity_at(session).to_owned(),
         created_at: session.created_at.clone(),
         updated_at: branch.updated_at.clone(),
         title_generation,
@@ -508,10 +505,7 @@ pub(crate) async fn session_summary_view(
         transition: session_transition_view(session),
         github_repo: session.github_repo.clone(),
         github_issue,
-        last_activity_at: session
-            .last_activity_at
-            .clone()
-            .unwrap_or_else(|| session.created_at.clone()),
+        last_activity_at: session_activity_at(session).to_owned(),
         created_at: session.created_at.clone(),
         parent_id: session.parent_branch_id.clone(),
         parent_session_id: session.parent_session_id.clone(),
@@ -524,6 +518,13 @@ pub(crate) async fn session_summary_view(
         placement,
         branch: BranchSummaryView::from(&branch),
     })
+}
+
+fn session_activity_at(session: &Session) -> &str {
+    session
+        .last_activity_at
+        .as_deref()
+        .unwrap_or(&session.created_at)
 }
 
 fn session_transition_view(session: &Session) -> Option<weaver_api::SessionTransitionView> {

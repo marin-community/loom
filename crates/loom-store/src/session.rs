@@ -11,6 +11,7 @@ use crate::channel_data::{
     MessageKind, SubjectKind, SubscriptionMode, Urgency, OPEN_STATE, SESSION_KIND,
 };
 use crate::db::{now_iso, Db};
+use weaver_api::{ArchivedSessionCounts, ArchivedSessionOrder, SessionCreatorFilter};
 use weaver_core::branch::{self as branch_mod, Branch};
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -833,18 +834,32 @@ pub async fn list_for_collection(
 pub(crate) const VISIBLE_FLEET_SESSION: &str = "managed_by IS NULL AND agent_kind != 'concierge'
     AND id NOT IN (SELECT warm_session_id FROM watches WHERE warm_session_id IS NOT NULL)";
 
-pub async fn archived_counts(db: &Db, viewer: &str) -> Result<weaver_api::ArchivedSessionCounts> {
+fn archive_creator_predicate(creator: Option<SessionCreatorFilter>) -> &'static str {
+    match creator {
+        None => "1 = 1",
+        Some(SessionCreatorFilter::Mine) => "created_by = ?1",
+        Some(SessionCreatorFilter::Ops) => "class = 'automation'",
+        Some(SessionCreatorFilter::MineAndOps) => "(created_by = ?1 OR class = 'automation')",
+        Some(SessionCreatorFilter::OtherUsers) => {
+            "NULLIF(created_by, '') != ?1 AND class != 'automation'"
+        }
+    }
+}
+
+pub async fn archived_counts(db: &Db, viewer: &str) -> Result<ArchivedSessionCounts> {
+    let mine = archive_creator_predicate(Some(SessionCreatorFilter::Mine));
+    let ops = archive_creator_predicate(Some(SessionCreatorFilter::Ops));
+    let mine_and_ops = archive_creator_predicate(Some(SessionCreatorFilter::MineAndOps));
+    let other_users = archive_creator_predicate(Some(SessionCreatorFilter::OtherUsers));
     let (all, mine, ops, mine_and_ops, other_users) = sqlx::query_as(&format!(
-        "SELECT COUNT(*), COUNT(CASE WHEN created_by = ?1 THEN 1 END),
-                COUNT(CASE WHEN class = 'automation' THEN 1 END),
-                COUNT(CASE WHEN created_by = ?1 OR class = 'automation' THEN 1 END),
-                COUNT(CASE WHEN NULLIF(created_by, '') != ?1 AND class != 'automation' THEN 1 END)
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE {mine}), COUNT(*) FILTER (WHERE {ops}),
+                COUNT(*) FILTER (WHERE {mine_and_ops}), COUNT(*) FILTER (WHERE {other_users})
          FROM sessions WHERE status = 'archived' AND {VISIBLE_FLEET_SESSION}"
     ))
     .bind(viewer)
     .fetch_one(db)
     .await?;
-    Ok(weaver_api::ArchivedSessionCounts {
+    Ok(ArchivedSessionCounts {
         all,
         mine,
         ops,
@@ -856,22 +871,12 @@ pub async fn archived_counts(db: &Db, viewer: &str) -> Result<weaver_api::Archiv
 pub async fn archived_page(
     db: &Db,
     viewer: &str,
-    creator: Option<weaver_api::SessionCreatorFilter>,
-    order: weaver_api::ArchivedSessionOrder,
+    creator: Option<SessionCreatorFilter>,
+    order: ArchivedSessionOrder,
     offset: u32,
     limit: u32,
 ) -> Result<Vec<Session>> {
-    use weaver_api::{ArchivedSessionOrder, SessionCreatorFilter};
-
-    let filter = match creator {
-        None => "1 = 1",
-        Some(SessionCreatorFilter::Mine) => "created_by = ?1",
-        Some(SessionCreatorFilter::Ops) => "class = 'automation'",
-        Some(SessionCreatorFilter::MineAndOps) => "(created_by = ?1 OR class = 'automation')",
-        Some(SessionCreatorFilter::OtherUsers) => {
-            "NULLIF(created_by, '') != ?1 AND class != 'automation'"
-        }
-    };
+    let filter = archive_creator_predicate(creator);
     let order_by = match order {
         ArchivedSessionOrder::Created => "created_at DESC",
         ArchivedSessionOrder::Activity => "COALESCE(last_activity_at, created_at) DESC",

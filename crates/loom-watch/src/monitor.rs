@@ -199,8 +199,12 @@ async fn run_inner(state: AppState) {
             // Hash the pane to detect activity and bump `last_activity_at`.
             // Inferred working→idle demotion is gone: liveness is all we can
             // know, and the agent reports the rest via `loom status`.
-            let Ok(screen) = backend::capture(&session.term_session, 0).await else {
-                continue;
+            let screen = match backend::capture(&session.term_session, 0).await {
+                Ok(screen) => screen,
+                Err(error) => {
+                    tracing::debug!(id = %session.id, %error, "terminal activity sample failed");
+                    continue;
+                }
             };
             let h = hash(&normalize_screen(&screen));
             // The first successful capture after startup establishes a baseline.
