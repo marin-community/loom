@@ -361,6 +361,13 @@ async fn legacy_handoff_plan(
             "invalid handoff mode '{mode}'"
         )));
     }
+    if let Some(kind) = crate::agent_kind::BuiltinAgentKind::parse(target) {
+        if crate::agent_kind::acp_mode_for(kind, &mode).is_none() {
+            return Err(HandoffError::bad_request(format!(
+                "{target} cannot express the '{mode}' posture"
+            )));
+        }
+    }
     let lifetime = crate::profile::get_including_retired(&st.db, &session.profile)
         .await?
         .ok_or_else(|| {

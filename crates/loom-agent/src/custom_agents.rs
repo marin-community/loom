@@ -232,6 +232,7 @@ mod tests {
         // Builtin runtimes and retired role names are reserved.
         assert!(validate_name("claude").is_err());
         assert!(validate_name("codex").is_err());
+        assert!(validate_name("antigravity").is_err());
         assert!(validate_name("concierge").is_err());
     }
 

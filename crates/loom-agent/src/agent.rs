@@ -104,6 +104,7 @@ pub struct ClaudeAgentType;
 pub struct CodexAgentType;
 pub struct OpenCodeAgentType;
 pub struct CursorAgentType;
+pub struct AntigravityAgentType;
 
 /// A [`CustomAgent`] row wrapped as an [`AgentType`]: its stages drive the launch
 /// script, and its metadata is derived from the stored fields.
@@ -172,6 +173,7 @@ static CLAUDE_AGENT_TYPE: ClaudeAgentType = ClaudeAgentType;
 static CODEX_AGENT_TYPE: CodexAgentType = CodexAgentType;
 static OPENCODE_AGENT_TYPE: OpenCodeAgentType = OpenCodeAgentType;
 static CURSOR_AGENT_TYPE: CursorAgentType = CursorAgentType;
+static ANTIGRAVITY_AGENT_TYPE: AntigravityAgentType = AntigravityAgentType;
 
 /// The `AgentType` for a builtin kind. Exhaustive, so a new [`BuiltinAgentKind`]
 /// variant forces an arm here.
@@ -181,6 +183,7 @@ fn builtin_agent_type_for(kind: BuiltinAgentKind) -> &'static dyn AgentType {
         BuiltinAgentKind::Codex => &CODEX_AGENT_TYPE,
         BuiltinAgentKind::OpenCode => &OPENCODE_AGENT_TYPE,
         BuiltinAgentKind::CursorAgent => &CURSOR_AGENT_TYPE,
+        BuiltinAgentKind::Antigravity => &ANTIGRAVITY_AGENT_TYPE,
     }
 }
 
@@ -335,6 +338,7 @@ pub async fn builtin_available_kind(kind: BuiltinAgentKind) -> bool {
         BuiltinAgentKind::Codex => is_codex_available().await,
         BuiltinAgentKind::OpenCode => is_opencode_available().await,
         BuiltinAgentKind::CursorAgent => is_cursor_agent_available().await,
+        BuiltinAgentKind::Antigravity => binary_on_path("agy").await,
     }
 }
 
@@ -346,6 +350,7 @@ pub async fn acp_command_for(db: &Db, kind: &str) -> Option<String> {
         BuiltinAgentKind::Codex => Some(codex_acp_cmd(db).await),
         BuiltinAgentKind::OpenCode => Some(opencode_acp_cmd(db).await),
         BuiltinAgentKind::CursorAgent => Some(cursor_agent_acp_cmd(db).await),
+        BuiltinAgentKind::Antigravity => Some(antigravity_acp_cmd(db).await),
     }
 }
 /// The metadata for one agent kind, or `None` when it names no agent.
@@ -792,6 +797,39 @@ impl AgentType for CursorAgentType {
             )
             .await
         })
+    }
+}
+
+impl AgentType for AntigravityAgentType {
+    fn metadata(&self) -> AgentMetadata {
+        let kind = BuiltinAgentKind::Antigravity;
+        AgentMetadata {
+            kind: kind.as_str().to_string(),
+            label: "Antigravity".to_string(),
+            models: AgentChoice::list(&[
+                ("gemini-4-neon", "Gemini 4 Neon"),
+                ("gemini-4-carbon", "Gemini 4 Carbon"),
+                ("gemini-4-argon", "Gemini 4 Argon"),
+                ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+                ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+            ]),
+            efforts: AgentChoice::list(EFFORT_CHOICES),
+            accepts_raw_model: true,
+            supports_hooks: false,
+            builtin: true,
+            supports_acp: true,
+            protocol: "acp".to_string(),
+            available: None,
+            modes: kind.acp_modes().into_iter().map(str::to_string).collect(),
+        }
+    }
+
+    fn create<'a>(&'a self, _ctx: AgentLaunchContext<'a>) -> AgentFuture<'a> {
+        Box::pin(async { anyhow::bail!("Antigravity requires the ACP protocol") })
+    }
+
+    fn adopt<'a>(&'a self, ctx: AgentLaunchContext<'a>) -> AgentFuture<'a> {
+        self.create(ctx)
     }
 }
 
@@ -1296,9 +1334,7 @@ pub fn resolve_protocol(meta: &AgentMetadata, requested: Option<&str>) -> Result
             ))
         };
     }
-    // Declared acp, requested terminal: only a builtin has a terminal launch
-    // path; an acp custom agent has no terminal command to run.
-    if meta.builtin {
+    if meta.builtin && meta.kind != BuiltinAgentKind::Antigravity.as_str() {
         Ok("terminal".to_string())
     } else {
         Err(format!(
@@ -1381,6 +1417,7 @@ pub async fn build_acp_launch(
     let is_claude = builtin_runtime == Some("claude");
     let is_opencode = builtin_runtime == Some("opencode");
     let is_cursor_agent = builtin_runtime == Some("cursor-agent");
+    let is_antigravity = builtin_runtime == Some(BuiltinAgentKind::Antigravity.as_str());
     let adapter_cmd = match spec.custom {
         // The `launch` command *is* the adapter; setup runs first, as for a
         // terminal custom agent.
@@ -1388,6 +1425,13 @@ pub async fn build_acp_launch(
         None if is_codex => codex_acp_cmd(db).await,
         None if is_opencode => opencode_acp_cmd(db).await,
         None if is_cursor_agent => cursor_agent_acp_cmd(db).await,
+        None if is_antigravity => {
+            anyhow::ensure!(
+                !spec.restricted,
+                "Antigravity does not support restricted profiles"
+            );
+            antigravity_acp_cmd(db).await
+        }
         // The `claude` builtin, and any unrecognised builtin, use the claude
         // adapter — the historical default.
         None => claude_acp_cmd(db).await,
@@ -1409,7 +1453,7 @@ pub async fn build_acp_launch(
         .context("invalid session runtime-permission snapshot")?;
     let mcp_snapshot: weaver_api::McpPolicySnapshot =
         serde_json::from_str(spec.mcp_access).context("invalid session MCP policy snapshot")?;
-    if (is_codex || is_opencode || is_cursor_agent) && goal_text.is_none() {
+    if (is_codex || is_opencode || is_cursor_agent || is_antigravity) && goal_text.is_none() {
         // No appendSystemPrompt analogue on these adapters: a primer-only
         // launch seeds the primer positionally, mirroring the terminal path's
         // `goal_file.or(primer_file)`.
@@ -1640,6 +1684,12 @@ async fn cursor_agent_acp_cmd(db: &Db) -> String {
         return cmd;
     }
     format!("{} acp", cursor_agent_bin().await.unwrap_or("cursor-agent"))
+}
+
+async fn antigravity_acp_cmd(db: &Db) -> String {
+    acp_cmd_override(db, "WEAVER_ANTIGRAVITY_ACP_CMD", "acp.antigravity_cmd")
+        .await
+        .unwrap_or_else(|| "exec agy acp --process-per-session".to_string())
 }
 
 /// Apply Loom's Codex policy on top of the shared provider login and any
@@ -2733,7 +2783,7 @@ mod tests {
 
     #[test]
     fn new_builtin_harnesses_are_registered() {
-        for kind in ["opencode", "cursor-agent"] {
+        for kind in ["opencode", "cursor-agent", "antigravity"] {
             assert!(
                 builtin_agent_type(kind).is_some(),
                 "{kind} should resolve to a builtin"
@@ -3278,6 +3328,7 @@ mod tests {
 
     #[test]
     fn resolve_protocol_honours_declared_and_overrides() {
+        assert!(resolve_protocol(&ANTIGRAVITY_AGENT_TYPE.metadata(), Some("terminal")).is_err());
         let claude = meta_for("claude", "terminal", true);
         let codex = meta_for("codex", "terminal", true);
         let acp_custom = meta_for("my-acp", "acp", false);

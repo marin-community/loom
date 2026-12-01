@@ -438,6 +438,9 @@ impl AcpPromptClient {
             let Some(selector) = launch_selector(kind) else {
                 continue;
             };
+            let Some(desired) = launch_config_value(launch, &options, selector, desired) else {
+                continue;
+            };
             let Some(matched) = crate::catalog::selectors::find(&options, selector) else {
                 // Some adapters apply launch selectors out of band and do not
                 // advertise a matching ACP control. session/new is authoritative
@@ -465,20 +468,17 @@ impl AcpPromptClient {
                 })?;
         }
 
-        if let Some(mode) = launch
-            .mode
-            .as_deref()
-            .map(str::trim)
-            .filter(|mode| !mode.is_empty())
-        {
-            if let Some(modes) = &opened.modes {
-                let available = mode_ids(&modes.available_modes);
-                if !available.is_empty() && !available.iter().any(|candidate| candidate == mode) {
-                    bail!(
-                        "launch mode '{mode}' is not available (available modes: {})",
-                        available.join(", ")
-                    );
-                }
+        let available = opened
+            .modes
+            .as_ref()
+            .map(|modes| mode_ids(&modes.available_modes))
+            .unwrap_or_default();
+        if let Some(mode) = advertised_launch_mode(launch, &available) {
+            if !available.is_empty() && !available.iter().any(|candidate| candidate == mode) {
+                bail!(
+                    "launch mode '{mode}' is not available (available modes: {})",
+                    available.join(", ")
+                );
             }
             self.request(
                 method::SESSION_SET_MODE,
@@ -716,6 +716,72 @@ fn launch_config_steps(launch: &AcpLaunch) -> Vec<(&'static str, String)> {
         steps.push(("fast", fast));
     }
     steps
+}
+
+fn launch_config_value(
+    launch: &AcpLaunch,
+    options: &[Value],
+    selector: crate::catalog::selectors::Selector,
+    desired: String,
+) -> Option<String> {
+    use crate::catalog::selectors::{self, Selector};
+
+    if launch.harness != "antigravity" {
+        return Some(desired);
+    }
+    if selector == Selector::Model {
+        // Some accounts expose a separate thinking selector and others name
+        // each thinking level in the model id.
+        let models = selectors::model_choices(options);
+        if !models.iter().any(|model| model.id == desired) {
+            for level in ["high", "medium", "low", "xhigh", "max"] {
+                if launch
+                    .initial_effort
+                    .as_deref()
+                    .is_some_and(|effort| effort != level)
+                {
+                    continue;
+                }
+                let combined = format!("{desired}-{level}");
+                if models.iter().any(|model| model.id == combined) {
+                    return Some(combined);
+                }
+            }
+        }
+    }
+    if selector == Selector::Effort {
+        if let Some(model) = &launch.initial_model {
+            if selectors::current_model(options)
+                .as_deref()
+                .and_then(|current| current.strip_prefix(model))
+                .and_then(|suffix| suffix.strip_prefix('-'))
+                == Some(desired.as_str())
+            {
+                return None;
+            }
+        }
+        if desired == "xhigh" {
+            let efforts = selectors::normalize(options).effort;
+            if !efforts.iter().any(|effort| effort.id == "xhigh")
+                && efforts.iter().any(|effort| effort.id == "extra")
+            {
+                return Some("extra".to_string());
+            }
+        }
+    }
+    Some(desired)
+}
+
+fn advertised_launch_mode<'a>(launch: &'a AcpLaunch, available: &[String]) -> Option<&'a str> {
+    let mode = launch.mode.as_deref()?.trim();
+    if launch.harness == "antigravity"
+        && mode == "auto"
+        && !available.iter().any(|mode| mode == "auto")
+        && available.iter().any(|mode| mode == "default")
+    {
+        return Some("default");
+    }
+    (!mode.is_empty()).then_some(mode)
 }
 
 fn mode_ids(modes: &[Value]) -> Vec<String> {
@@ -1363,12 +1429,22 @@ pub async fn start_handoff(
 async fn start_inner(
     state: &AcpCtx,
     session_id: &str,
-    launch: AcpLaunch,
+    mut launch: AcpLaunch,
     handoff: Option<Value>,
 ) -> Result<()> {
     let session = session::get(&state.db, session_id)
         .await?
         .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+    if launch.harness == "antigravity" && matches!(launch.new_or_load, NewOrLoad::Load { .. }) {
+        use crate::catalog::selectors::{self, Selector};
+
+        // agy can reopen the conversation with account defaults after a
+        // process restart. Reapply the last acknowledged selections.
+        let metadata = Task::load_persisted_metadata(&state.db, session_id).await?;
+        launch.initial_model = selectors::current_model(&metadata.config_options);
+        launch.initial_effort = selectors::find(&metadata.config_options, Selector::Effort)
+            .and_then(|option| option.current);
+    }
     let relay_name = session.term_session.clone();
 
     let env: Vec<(&str, &str)> = launch
@@ -2253,6 +2329,9 @@ impl Task {
                 continue;
             };
             let options = self.metadata.lock().unwrap().config_options.clone();
+            let Some(desired) = launch_config_value(launch, &options, selector, desired) else {
+                continue;
+            };
             let Some(matched) = crate::catalog::selectors::find(&options, selector) else {
                 // The live session does not advertise this selector.
                 continue;
@@ -2453,7 +2532,8 @@ impl Task {
 
         self.reconcile_initial_config(launch, cmd_rx).await?;
 
-        if let Some(mode) = &launch.mode {
+        let available = mode_ids(&self.metadata.lock().unwrap().modes);
+        if let Some(mode) = advertised_launch_mode(launch, &available) {
             let id = self.next_id();
             self.stream
                 .write(&wire::request_line(
@@ -2468,7 +2548,7 @@ impl Task {
             if result.is_none() {
                 bail!("session/set_mode failed: {error:?}");
             }
-            self.current_mode = Some(mode.clone());
+            self.current_mode = Some(mode.to_string());
         }
         if let Some(mode) = &self.current_mode {
             session::set_current_mode(&self.db, &self.session_id, mode).await?;
