@@ -326,7 +326,7 @@ pub async fn list_for(db: &Db, subject: Option<&str>) -> Result<Vec<Run>> {
     }
 }
 
-/// Read the run view without loading the original request payload.
+/// List the selected runs newest first. An omitted scope includes the entire history.
 pub async fn list_views(db: &Db, scope: Option<RunListScope>) -> Result<Vec<RunView>> {
     // Keep the active predicate aligned with idx_automation_runs_active_created.
     const TERMINAL_STATUSES: &str = "('completed', 'cancelled')";

@@ -32,7 +32,7 @@ const authed = computed(() => me.authenticated);
 // view paints from cache the instant it mounts (no empty-state flash, no
 // refetch round-trip) and there is exactly one request per tick. Start it once
 // authenticated; stop on sign-out so the login screen never polls.
-const { startFleetPoll, stopFleetPoll, sessionById } = useFleet();
+const { startFleetPoll, sessionById } = useFleet();
 const route = useRoute();
 const router = useRouter();
 const onSessionWorkbench = () =>
@@ -44,12 +44,11 @@ const onSessionWorkbench = () =>
 // different operator's links never inherit it.
 watch(
   authed,
-  (ok) => {
+  (ok, _, onCleanup) => {
     if (ok) {
-      startFleetPoll(onSessionWorkbench);
+      onCleanup(startFleetPoll(onSessionWorkbench));
       primeFleetLink();
     } else {
-      stopFleetPoll();
       clearFleetLink();
     }
   },

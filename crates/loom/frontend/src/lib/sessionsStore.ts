@@ -1,6 +1,6 @@
 import { computed, ref, watch } from 'vue';
 import { getSessionLayout, listRuns, listSessionSummaries } from '../api';
-import { openTopic, type TopicHandle } from './eventStream';
+import { openTopic } from './eventStream';
 import type { AutomationRun, SessionLayout, SessionSummary } from '../types';
 
 // One shared snapshot of the fleet. The session list, the status bar, and the
@@ -54,7 +54,6 @@ async function refreshActive(): Promise<void> {
           const leftTheFleet = activeSessions.value.some((session) => !nextIds.has(session.id));
           const returnedFromHistory = next.some((session) => archivedIds.value.has(session.id));
           activeSessions.value = next;
-          // An active/archived transition invalidates the cached history.
           if (leftTheFleet || returnedFromHistory) void loadHistory();
         }),
         getSessionLayout().then((next) => {
@@ -143,17 +142,9 @@ function focusSession(id: string): void {
   focusedSessionId.value = id;
 }
 
-// One fleet poll for the whole app, started from the shell (App.vue) once the
-// caller is authenticated and stopped on sign-out. Guarded so a double-call
-// (HMR, a re-mount) can't leave two intervals running.
-let timer: number | undefined;
-let layoutEvents: TopicHandle | undefined;
 const POLL_MS = 3000;
 
-let stopVisiblePoll: (() => void) | undefined;
-
-function startFleetPoll(includeRuns: () => boolean): void {
-  if (timer !== undefined) return;
+function startFleetPoll(includeRuns: () => boolean): () => void {
   function refreshVisibleFleet(): void {
     if (document.hidden) return;
     void refreshActive();
@@ -164,24 +155,16 @@ function startFleetPoll(includeRuns: () => boolean): void {
   const stopRouteWatch = watch(includeRuns, (enabled) => {
     if (enabled && !document.hidden) void loadRuns();
   });
-  timer = window.setInterval(refreshVisibleFleet, POLL_MS);
+  const timer = window.setInterval(refreshVisibleFleet, POLL_MS);
   document.addEventListener('visibilitychange', refreshVisibleFleet);
-  layoutEvents = openTopic('layout');
+  const layoutEvents = openTopic('layout');
   layoutEvents.on('session_layout', refreshVisibleFleet);
-  stopVisiblePoll = () => {
+  return () => {
+    clearInterval(timer);
     stopRouteWatch();
     document.removeEventListener('visibilitychange', refreshVisibleFleet);
+    layoutEvents.close();
   };
-}
-
-function stopFleetPoll(): void {
-  if (timer === undefined) return;
-  clearInterval(timer);
-  timer = undefined;
-  stopVisiblePoll?.();
-  stopVisiblePoll = undefined;
-  layoutEvents?.close();
-  layoutEvents = undefined;
 }
 
 export function useFleet() {
@@ -204,6 +187,5 @@ export function useFleet() {
     loadHistory,
     sessionById,
     startFleetPoll,
-    stopFleetPoll,
   };
 }
