@@ -1341,6 +1341,11 @@ pub struct RestrictedGithubToolView {
     pub text: String,
 }
 
+wire_enum!(RunListScope {
+    Active => "active",
+    History => "history",
+});
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RunView {
     pub id: String,

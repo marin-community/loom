@@ -167,6 +167,21 @@ test.describe('durable session workbench', () => {
     }
   });
 
+  test('loads automation history only on the history view', async ({ page, weaver }) => {
+    const session = await weaver.seedSession({ goal: 'Open detail', name: 'detail-task' });
+    const runsRequests: unknown[] = [];
+    page.on('request', (request) => {
+      if (request.url().endsWith('/api/runs/list')) runsRequests.push(request.postDataJSON());
+    });
+    await page.goto(`${weaver.baseUrl}/s/${session.id}`);
+    await expect(page.getByRole('heading', { name: 'detail-task' })).toBeVisible();
+    expect(runsRequests).toEqual([]);
+
+    const historyRequest = page.waitForRequest('**/api/runs/list');
+    await page.goto(`${weaver.baseUrl}/?history=true`);
+    expect((await historyRequest).postDataJSON()).toEqual({ scope: 'history' });
+  });
+
   test('creator scope keeps mine and Ops while hiding other users', async ({ page, weaver }) => {
     const mine = await weaver.seedSession({
       goal: 'My interactive work',

@@ -63,6 +63,10 @@ const {
   archivedSessions: historySessions,
   historyLoading,
   runs,
+  runHistory,
+  runHistoryLoading,
+  loadRunHistory,
+  loadRuns,
   layout,
   resourceErrors,
   refresh,
@@ -87,7 +91,10 @@ const view = computed<WorkbenchView>(() => {
 watch(
   view,
   (next) => {
-    if (next === 'history') void loadHistory();
+    if (next === 'history') {
+      void loadHistory();
+      void loadRunHistory();
+    }
   },
   { immediate: true },
 );
@@ -597,20 +604,19 @@ watch(
   { immediate: true },
 );
 watch(cursorSessionId, focusSession, { immediate: true });
-const unmatchedRuns = computed(() =>
-  unmatchedAutomationRuns(runs.value, sessions.value).sort((left, right) =>
+function sortedUnmatchedRuns(source: AutomationRun[]) {
+  return unmatchedAutomationRuns(source, sessions.value).sort((left, right) =>
     right.updated_at.localeCompare(left.updated_at),
-  ),
-);
+  );
+}
+const unmatchedRuns = computed(() => sortedUnmatchedRuns(runs.value));
 const interventionRuns = computed(() =>
   unmatchedRuns.value.filter((run) => unmatchedRunProjection(run) === 'intervention'),
 );
 const provisioningRuns = computed(() =>
   unmatchedRuns.value.filter((run) => unmatchedRunProjection(run) === 'provisioning'),
 );
-const historicalRuns = computed(() =>
-  unmatchedRuns.value.filter((run) => unmatchedRunProjection(run) === 'history'),
-);
+const historicalRuns = computed(() => sortedUnmatchedRuns(runHistory.value));
 const visibleInterventionRuns = computed(() => interventionRuns.value.filter(matchesRunCreator));
 const clearableRuns = computed(() =>
   visibleInterventionRuns.value.filter(
@@ -626,7 +632,7 @@ async function clearLaunchAttempts() {
     const warnings = results.flatMap((result) => result.warnings);
     archiveResult.value = `Cleared ${results.length} launch attempts.`;
     if (warnings.length) error.value = warnings.join(' ');
-    await refresh();
+    await Promise.all([refresh(), loadRuns()]);
   } catch (err) {
     error.value = (err as Error).message;
   } finally {
@@ -1901,13 +1907,17 @@ function scrollSpaces(direction: number) {
             !searching &&
             (view !== 'space' || searchResults !== null) &&
             !smartSessions.length &&
-            !(view === 'history' && resourceErrors.history) &&
+            !(view === 'history' && (resourceErrors.history || resourceErrors.runHistory)) &&
             !(view === 'history' && visibleHistoricalRuns.length) &&
             !(showInterventions && operationalRuns.length)
           "
           class="rounded border border-dashed border-line p-6 text-center"
         >
-          <p v-if="view === 'history' && historyLoading" class="text-sm text-muted" role="status">
+          <p
+            v-if="view === 'history' && (historyLoading || runHistoryLoading)"
+            class="text-sm text-muted"
+            role="status"
+          >
             Loading archived sessions…
           </p>
           <p v-else class="text-sm text-muted">

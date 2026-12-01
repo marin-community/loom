@@ -33,6 +33,11 @@ const authed = computed(() => me.authenticated);
 // refetch round-trip) and there is exactly one request per tick. Start it once
 // authenticated; stop on sign-out so the login screen never polls.
 const { startFleetPoll, stopFleetPoll, sessionById } = useFleet();
+const route = useRoute();
+const router = useRouter();
+const onSessionWorkbench = () =>
+  route.matched.length > 0 && route.path === '/' && route.query.history !== 'true';
+
 // The fleet-link snapshot (lib/fleetLink) primes alongside: the shell's
 // "Sessions" links target the operator's saved selections, so it must be
 // loaded before the session list is ever opened, and dropped on sign-out so a
@@ -41,7 +46,7 @@ watch(
   authed,
   (ok) => {
     if (ok) {
-      startFleetPoll();
+      startFleetPoll(onSessionWorkbench);
       primeFleetLink();
     } else {
       stopFleetPoll();
@@ -59,8 +64,6 @@ watch(
 // snapshot — the same source the page header uses — so a rename reflects on the
 // next poll and a deep link shows the base title only until that row arrives (no
 // wrong-name flash, just a late refine).
-const route = useRoute();
-const router = useRouter();
 const commands = useCommandRegistry();
 const globalCommands = computed<Command[]>(() =>
   [

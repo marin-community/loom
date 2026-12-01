@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use anyhow::Result;
-use sqlx::FromRow;
-use weaver_api::RunView;
+use sqlx::{FromRow, Row};
+use weaver_api::{RunListScope, RunView};
 
 use crate::db::{now_iso, Db};
 
@@ -326,6 +326,47 @@ pub async fn list_for(db: &Db, subject: Option<&str>) -> Result<Vec<Run>> {
     }
 }
 
+/// Read the run view without loading the original request payload.
+pub async fn list_views(db: &Db, scope: Option<RunListScope>) -> Result<Vec<RunView>> {
+    // Keep the active predicate aligned with idx_automation_runs_active_created.
+    const TERMINAL_STATUSES: &str = "('completed', 'cancelled')";
+    let filter = match scope {
+        Some(RunListScope::Active) => format!("WHERE status NOT IN {TERMINAL_STATUSES}"),
+        Some(RunListScope::History) => format!("WHERE status IN {TERMINAL_STATUSES}"),
+        None => String::new(),
+    };
+    let query = format!(
+        "SELECT id, actor_subject, source, service_tag, profile, idempotency_key,
+                channel, session_id, status, outcome, summary, created_at, updated_at,
+                CASE WHEN json_valid(request_json) THEN
+                    CASE WHEN json_type(request_json, '$.watch_id') = 'text'
+                         THEN json_extract(request_json, '$.watch_id') END
+                END AS watch_id
+         FROM automation_runs {filter} ORDER BY created_at DESC"
+    );
+    Ok(sqlx::query(&query)
+        .try_map(|row: sqlx::sqlite::SqliteRow| {
+            Ok(RunView {
+                id: row.try_get("id")?,
+                actor_subject: row.try_get("actor_subject")?,
+                source: row.try_get("source")?,
+                watch_id: row.try_get("watch_id")?,
+                service_tag: row.try_get("service_tag")?,
+                profile: row.try_get("profile")?,
+                idempotency_key: row.try_get("idempotency_key")?,
+                channel: row.try_get("channel")?,
+                session_id: row.try_get("session_id")?,
+                status: row.try_get("status")?,
+                outcome: row.try_get("outcome")?,
+                summary: row.try_get("summary")?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            })
+        })
+        .fetch_all(db)
+        .await?)
+}
+
 /// Mark a launch reservation live only while it still owns the launch.
 ///
 /// Archive/remove first make a reservation terminal. A provisioning request
@@ -570,23 +611,39 @@ pub async fn delete_for_session(db: &Db, session_id: &str) -> Result<u64> {
 /// a rollout. Once a session exists, its own lifecycle governs recovery.
 /// Scheduled watches settle on their occurrence deadline.
 pub async fn reconcile_missing_sessions(db: &Db) -> Result<u64> {
-    Ok(sqlx::query(
+    const CANDIDATES: &str = "source != 'watch' AND status IN ('running', 'creating')
+         AND (status = 'running' OR updated_at <= ?)
+         AND NOT EXISTS (
+             SELECT 1 FROM sessions WHERE sessions.id = automation_runs.session_id
+         )";
+    let cutoff = stale_before();
+    let eligible: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM automation_runs WHERE {CANDIDATES})"
+    ))
+    .bind(&cutoff)
+    .fetch_one(db)
+    .await?;
+    if !eligible {
+        return Ok(0);
+    }
+
+    let mut tx = weaver_core::db::begin_immediate(db).await?;
+    let updated = sqlx::query(&format!(
         "UPDATE automation_runs
          SET status = CASE WHEN status = 'creating' THEN 'failed' ELSE 'cancelled' END,
              outcome = CASE WHEN status = 'creating' THEN 'failed' ELSE 'cancelled' END,
              summary = CASE WHEN status = 'creating' THEN ? ELSE 'session provisioning was interrupted' END,
              updated_at = ?
-         WHERE source != 'watch' AND (status = 'running' OR (status = 'creating' AND updated_at <= ?))
-           AND NOT EXISTS (
-               SELECT 1 FROM sessions WHERE sessions.id = automation_runs.session_id
-           )",
-    )
+         WHERE {CANDIDATES}"
+    ))
     .bind(PROVISIONING_TIMEOUT)
     .bind(now_iso())
-    .bind(stale_before())
-    .execute(db)
+    .bind(cutoff)
+    .execute(&mut *tx)
     .await?
-    .rows_affected())
+    .rows_affected();
+    tx.commit().await?;
+    Ok(updated)
 }
 
 /// Fence delayed scheduled provisioning before any ACP task can execute.
@@ -657,6 +714,45 @@ mod tests {
             Reservation::Created(_) => panic!("retry created a duplicate"),
         }
         assert_eq!(list_for(&db, None).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_views_split_history_and_extract_watch_id() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        for (key, payload) in [
+            ("active", r#"{"watch_id":"daily","goal":"large request"}"#),
+            ("historical", "legacy non-JSON request"),
+        ] {
+            reserve(
+                &db,
+                NewRun {
+                    subject: "subject",
+                    source: "actions",
+                    service_tag: "test-actions",
+                    profile: "default",
+                    idempotency_key: key,
+                    channel: None,
+                    request_json: payload,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "UPDATE automation_runs SET status = 'completed' WHERE idempotency_key = 'historical'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let active = list_views(&db, Some(RunListScope::Active)).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].watch_id.as_deref(), Some("daily"));
+        let history = list_views(&db, Some(RunListScope::History)).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, "completed");
+        assert_eq!(history[0].watch_id, None);
+        assert_eq!(list_views(&db, None).await.unwrap().len(), 2);
     }
 
     #[tokio::test]

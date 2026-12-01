@@ -547,13 +547,9 @@ pub(super) async fn create_run(
 /// list even its own runs through this operation.
 pub(super) async fn list_runs(
     context: OperationContext,
-    _input: run_operations::list::Input,
+    input: run_operations::list::Input,
 ) -> ApiResult<Vec<RunView>> {
-    Ok(crate::runs::list_for(&context.state.db, None)
-        .await?
-        .into_iter()
-        .map(Into::into)
-        .collect())
+    Ok(crate::runs::list_views(&context.state.db, input.scope).await?)
 }
 
 /// `runs.get`, same constraint as `runs.list`: only `Grant::Admin`/

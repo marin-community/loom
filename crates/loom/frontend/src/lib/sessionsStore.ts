@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { getSessionLayout, listRuns, listSessionSummaries } from '../api';
 import { openTopic, type TopicHandle } from './eventStream';
 import type { AutomationRun, SessionLayout, SessionSummary } from '../types';
@@ -16,11 +16,13 @@ import type { AutomationRun, SessionLayout, SessionSummary } from '../types';
 const activeSessions = ref<SessionSummary[]>([]);
 const archivedSessions = ref<SessionSummary[]>([]);
 const archivedIds = computed(() => new Set(archivedSessions.value.map(({ id }) => id)));
-const historyLoading = ref(false);
 const sessions = computed(() => [...activeSessions.value, ...archivedSessions.value]);
 const runs = ref<AutomationRun[]>([]);
+const runHistory = ref<AutomationRun[]>([]);
 const layout = ref<SessionLayout | null>(null);
-const resourceErrors = ref<Partial<Record<'sessions' | 'history' | 'runs' | 'layout', string>>>({});
+const resourceErrors = ref<
+  Partial<Record<'sessions' | 'history' | 'runs' | 'runHistory' | 'layout', string>>
+>({});
 // Last fetch reached the server? Drives the status bar's online dot; the cached
 // counts dim rather than vanish while the server is briefly unreachable.
 const online = ref(true);
@@ -46,7 +48,7 @@ async function refreshActive(): Promise<void> {
   inflight = (async () => {
     while (refreshRequested) {
       refreshRequested = false;
-      const results = await Promise.allSettled([
+      const requests = [
         listSessionSummaries({ automation: true }).then((next) => {
           const nextIds = new Set(next.map((session) => session.id));
           const leftTheFleet = activeSessions.value.some((session) => !nextIds.has(session.id));
@@ -55,10 +57,12 @@ async function refreshActive(): Promise<void> {
           // An active/archived transition invalidates the cached history.
           if (leftTheFleet || returnedFromHistory) void loadHistory();
         }),
-        listRuns().then((next) => (runs.value = next)),
-        getSessionLayout().then((next) => (layout.value = next)),
-      ]);
-      const resources = ['sessions', 'runs', 'layout'] as const;
+        getSessionLayout().then((next) => {
+          layout.value = next;
+        }),
+      ];
+      const resources = ['sessions', 'layout'] as const;
+      const results = await Promise.allSettled(requests);
       const nextErrors = { ...resourceErrors.value };
       results.forEach((result, index) => {
         const resource = resources[index];
@@ -81,35 +85,48 @@ async function refreshActive(): Promise<void> {
   return inflight;
 }
 
-let historyInflight: Promise<void> | null = null;
+function fleetResource(resource: 'history' | 'runs' | 'runHistory', request: () => Promise<void>) {
+  const loading = ref(false);
+  let inflight: Promise<void> | null = null;
+  function load(): Promise<void> {
+    if (inflight) return inflight;
+    loading.value = true;
+    inflight = request()
+      .then(() => {
+        const errors = { ...resourceErrors.value };
+        delete errors[resource];
+        resourceErrors.value = errors;
+      })
+      .catch((cause) => {
+        resourceErrors.value = { ...resourceErrors.value, [resource]: (cause as Error).message };
+      })
+      .finally(() => {
+        inflight = null;
+        loading.value = false;
+      });
+    return inflight;
+  }
+  return { loading, load };
+}
+
 let historyLoaded = false;
-async function loadHistory(): Promise<void> {
-  if (historyInflight) return historyInflight;
-  historyLoading.value = true;
-  historyInflight = listSessionSummaries({
+const { loading: historyLoading, load: loadHistory } = fleetResource('history', async () => {
+  archivedSessions.value = await listSessionSummaries({
     archived: true,
     archivedOnly: true,
     automation: true,
-  })
-    .then((history) => {
-      archivedSessions.value = history;
-      historyLoaded = true;
-      const errors = { ...resourceErrors.value };
-      delete errors.history;
-      resourceErrors.value = errors;
-    })
-    .catch((cause) => {
-      resourceErrors.value = {
-        ...resourceErrors.value,
-        history: (cause as Error).message,
-      };
-    })
-    .finally(() => {
-      historyInflight = null;
-      historyLoading.value = false;
-    });
-  return historyInflight;
-}
+  });
+  historyLoaded = true;
+});
+const { load: loadRuns } = fleetResource('runs', async () => {
+  runs.value = await listRuns('active');
+});
+const { loading: runHistoryLoading, load: loadRunHistory } = fleetResource(
+  'runHistory',
+  async () => {
+    runHistory.value = await listRuns('history');
+  },
+);
 
 // Explicit mutations refresh the history snapshot too; the background timer
 // below intentionally stays on the active projection.
@@ -133,21 +150,36 @@ let timer: number | undefined;
 let layoutEvents: TopicHandle | undefined;
 const POLL_MS = 3000;
 
-function startFleetPoll(): void {
+let stopVisiblePoll: (() => void) | undefined;
+
+function startFleetPoll(includeRuns: () => boolean): void {
   if (timer !== undefined) return;
-  refreshActive();
-  // One history fetch up front so the archived counts are right from the
-  // start; the tick below stays on the active projection.
-  void loadHistory();
-  timer = window.setInterval(refreshActive, POLL_MS);
+  function refreshVisibleFleet(): void {
+    if (document.hidden) return;
+    void refreshActive();
+    if (!historyLoaded) void loadHistory();
+    if (includeRuns()) void loadRuns();
+  }
+  refreshVisibleFleet();
+  const stopRouteWatch = watch(includeRuns, (enabled) => {
+    if (enabled && !document.hidden) void loadRuns();
+  });
+  timer = window.setInterval(refreshVisibleFleet, POLL_MS);
+  document.addEventListener('visibilitychange', refreshVisibleFleet);
   layoutEvents = openTopic('layout');
-  layoutEvents.on('session_layout', () => void refreshActive());
+  layoutEvents.on('session_layout', refreshVisibleFleet);
+  stopVisiblePoll = () => {
+    stopRouteWatch();
+    document.removeEventListener('visibilitychange', refreshVisibleFleet);
+  };
 }
 
 function stopFleetPoll(): void {
   if (timer === undefined) return;
   clearInterval(timer);
   timer = undefined;
+  stopVisiblePoll?.();
+  stopVisiblePoll = undefined;
   layoutEvents?.close();
   layoutEvents = undefined;
 }
@@ -159,6 +191,10 @@ export function useFleet() {
     archivedSessions,
     historyLoading,
     runs,
+    runHistory,
+    runHistoryLoading,
+    loadRunHistory,
+    loadRuns,
     layout,
     resourceErrors,
     online,
