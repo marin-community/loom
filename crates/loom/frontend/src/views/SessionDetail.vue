@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   ref,
+  inject,
   reactive,
   computed,
   watch,
@@ -32,7 +33,7 @@ import { cancelSessionBacktrack, completeSessionOpen } from '../lib/workbenchMet
 import { openSessionEvents, type SessionEventsHandle } from '../lib/sessionEvents';
 import { useCommandScope, type Command } from '../lib/commands';
 import { signalChips } from '../lib/sessionState';
-import { useFleet } from '../lib/sessionsStore';
+import { sessionChromeKey } from '../lib/sessionsStore';
 import {
   clearMobileSessionNavigation,
   publishMobileSessionNavigation,
@@ -52,9 +53,11 @@ const router = useRouter();
 // The fleet cache is intentionally compact. A session page fetches the complete
 // resource on demand rather than pretending its summary is full detail.
 const ws = ref<Session | null>(null);
-const { rememberSessionDetail } = useFleet();
+const sessionChrome = inject(sessionChromeKey);
 watch([ws, () => route.params.id], ([session, id]) => {
-  if (session && session.id === id) rememberSessionDetail(session);
+  if (!sessionChrome || !session || session.id !== id) return;
+  const { title, name, github } = session.branch;
+  sessionChrome.value = { id, branch: { title, name, github }, github_issue: session.github_issue };
 });
 const events = ref<WeaverEvent[]>([]);
 const error = ref('');

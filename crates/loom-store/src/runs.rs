@@ -362,7 +362,9 @@ pub async fn list_views(
     );
     Ok(sqlx::query(&query)
         .try_map(|row: sqlx::sqlite::SqliteRow| {
+            // The SQL projection extracts watch_id without loading request_json.
             Ok(RunView {
+                // wl-allow: wl-duplicate-logic
                 id: row.try_get("id")?,
                 actor_subject: row.try_get("actor_subject")?,
                 source: row.try_get("source")?,

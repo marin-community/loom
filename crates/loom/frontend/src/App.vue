@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue';
+import { computed, provide, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import AppRail from './components/AppRail.vue';
 import ConfirmDialog from './components/ConfirmDialog.vue';
@@ -13,7 +13,7 @@ import {
   type Command,
 } from './lib/commands';
 import { acceptConfirmation, cancelConfirmation, confirmation } from './lib/confirmation';
-import { useFleet } from './lib/sessionsStore';
+import { sessionChromeKey, useFleet, type SessionChrome } from './lib/sessionsStore';
 import { clearFleetLink, primeFleetLink } from './lib/fleetLink';
 
 // The workbench shell (docs/loom-ui.md): nav rail on the left, a thin status
@@ -119,6 +119,9 @@ const globalCommands = computed<Command[]>(() =>
 );
 useCommandScope('global', 'Global', globalCommands, -100);
 useCommandDispatcher();
+const sessionChrome = ref<SessionChrome | null>(null);
+provide(sessionChromeKey, sessionChrome);
+
 const BASE_TITLE = 'Loom';
 function withSection(section?: string | null): string {
   return section ? `${BASE_TITLE} - ${section}` : BASE_TITLE;
@@ -127,7 +130,9 @@ const docTitle = computed(() => {
   const id = route.params.id;
   if (typeof route.params.path === 'string') return withSection(route.params.path);
   if (typeof id === 'string' && route.path.startsWith(`/s/${id}`)) {
-    return withSection(sessionById(id)?.branch.title || sessionById(id)?.branch.name);
+    const session =
+      sessionById(id) ?? (sessionChrome.value?.id === id ? sessionChrome.value : null);
+    return withSection(session?.branch.title || session?.branch.name);
   }
   return withSection(route.meta.title as string | undefined);
 });

@@ -1,5 +1,10 @@
-import { computed, ref, watch } from 'vue';
-import { getArchivedSessionCounts, getSessionLayout, listRuns, listSessionSummaries } from '../api';
+import { computed, ref, watch, type InjectionKey, type Ref } from 'vue';
+import {
+  getArchivedSessionCounts,
+  getSessionLayout,
+  listSessionSummaries,
+  listUnmatchedRuns,
+} from '../api';
 import { openTopic } from './eventStream';
 import type { ArchivedSessionCounts } from '../api/generated';
 import type { AutomationRun, Session, SessionLayout, SessionSummary } from '../types';
@@ -101,7 +106,7 @@ const { error: historyError, load: loadArchivedCounts } = fleetResource(async ()
   archivedCounts.value = await getArchivedSessionCounts();
 });
 const { error: runsError, load: loadRuns } = fleetResource(async () => {
-  runs.value = await listRuns('active');
+  runs.value = await listUnmatchedRuns('active');
 });
 const fleetErrors = computed(() => ({
   ...resourceErrors.value,
@@ -112,7 +117,7 @@ const fleetErrors = computed(() => ({
 export function useRunHistory() {
   const runs = ref<AutomationRun[]>([]);
   const { loading, error, load } = fleetResource(async () => {
-    runs.value = await listRuns('history');
+    runs.value = await listUnmatchedRuns('history');
   });
   return { runs, loading, error, load };
 }
@@ -122,17 +127,14 @@ async function refresh(): Promise<void> {
   await loadArchivedCounts();
 }
 
-const loadedDetail = ref<Session | null>(null);
+export type SessionChrome = Pick<Session, 'id' | 'github_issue'> & {
+  branch: Pick<Session['branch'], 'title' | 'name' | 'github'>;
+};
 
-function rememberSessionDetail(session: Session): void {
-  loadedDetail.value = session;
-}
+export const sessionChromeKey: InjectionKey<Ref<SessionChrome | null>> = Symbol('session chrome');
 
-function sessionById(id: string): SessionSummary | Session | undefined {
-  return (
-    activeSessions.value.find((s) => s.id === id) ??
-    (loadedDetail.value?.id === id ? loadedDetail.value : undefined)
-  );
+function sessionById(id: string): SessionSummary | undefined {
+  return activeSessions.value.find((s) => s.id === id);
 }
 
 function focusSession(id: string): void {
@@ -178,7 +180,6 @@ export function useFleet() {
     focusSession,
     refresh,
     sessionById,
-    rememberSessionDetail,
     startFleetPoll,
   };
 }

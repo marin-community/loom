@@ -2744,8 +2744,9 @@ impl Task {
     ///
     /// Turn boundaries are too coarse a signal — a turn can run for hours —
     /// so this stamps on live frame receipt instead; a wedged turn still goes
-    /// stale. Both relay backlog and `session/load` replay preserve the activity
-    /// timestamp.
+    /// stale. Exclude history from `session/load` and frames the relay had
+    /// already spooled when reattachment probed it. Output produced after the
+    /// probe counts as activity even if it arrived during attachment.
     async fn touch_activity(&mut self, seq: u64) {
         if seq <= self.activity_replay_through || self.suppress_journal {
             return;

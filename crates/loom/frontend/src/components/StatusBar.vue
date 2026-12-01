@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed, inject, onMounted, onUnmounted } from 'vue';
 import { useRoute } from 'vue-router';
 import { unmatchedAutomationRuns, unmatchedRunProjection } from '../lib/automationSessions';
 import {
@@ -10,7 +10,7 @@ import {
 } from '../lib/githubStatus';
 import { effectiveAttention } from '../lib/sessionState';
 import { fleetRoute } from '../lib/fleetLink';
-import { useFleet } from '../lib/sessionsStore';
+import { sessionChromeKey, useFleet } from '../lib/sessionsStore';
 import { useCommandRegistry } from '../lib/commands';
 import KeyHint from './KeyHint.vue';
 
@@ -25,6 +25,7 @@ import KeyHint from './KeyHint.vue';
 const { sessions, archivedCounts, runs, online, focusedSessionId, sessionById } = useFleet();
 const { chord: commandChord, hints: commandHints } = useCommandRegistry();
 const route = useRoute();
+const sessionChrome = inject(sessionChromeKey);
 const clock = ref('');
 
 // Automation sessions are ordinary fleet sessions now. Only failed launch
@@ -46,7 +47,8 @@ const contextSession = computed(() => {
       : route.path === '/'
         ? focusedSessionId.value
         : '';
-  return id ? sessionById(id) : undefined;
+  if (!id) return undefined;
+  return sessionById(id) ?? (sessionChrome?.value?.id === id ? sessionChrome.value : undefined);
 });
 const github = computed(() => contextSession.value?.branch.github ?? null);
 const githubIssue = computed(() => contextSession.value?.github_issue ?? null);

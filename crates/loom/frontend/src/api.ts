@@ -221,7 +221,7 @@ export const decidePermissionRequest = (
 
 /** Durable automation launch reservations, including failures that never
  *  produced a usable session. */
-export const listRuns = (scope: RunListScope) =>
+export const listUnmatchedRuns = (scope: RunListScope) =>
   invokeOperation('runs.list', { scope, unmatched: true });
 export const clearRuns = (ids: string[]) => invokeOperation('runs.clear', { ids });
 /** Archive a session (tear down runtime, keep history). `children` also
