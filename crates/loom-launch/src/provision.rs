@@ -13,6 +13,7 @@ use weaver_core::branch::{Branch, TitleProvenance};
 use weaver_core::tags;
 use weaver_core::BoxFut;
 
+use crate::agent_kind::BuiltinAgentKind;
 use crate::auth::{Grant, Principal};
 use crate::runtime::{configure_session_github_auth, layer_launch_environment, set_env};
 use crate::scratch::{prepare_initial_scratch, scratch_note, write_prepared_initial_scratch};
@@ -610,14 +611,13 @@ async fn create_inner(
     let stamped_mcp_access = serde_json::to_string(&resolved.mcp_policy)
         .map_err(|error| ProvisionError::invalid(error.to_string()))?;
 
-    // Builtin ACP metadata intentionally accepts provider-specific model ids,
-    // while the available model/mode set depends on the account represented by
-    // this profile's environment. Exercise the real adapter contract before
-    // creating a worktree or durable session so an unavailable selector fails
-    // as launch validation instead of leaving a broken session behind. Custom
-    // adapters remain operator-owned and retain their recoverable failed-session
-    // behavior.
-    if protocol == "acp" && crate::agent::builtin_agent_type(&runtime).is_some() {
+    // Codex and Claude check selectors during the real handshake. Other
+    // built-in ACP adapters preflight account-specific selectors before we
+    // create a worktree. Custom adapters own their launch behavior.
+    if protocol == "acp"
+        && BuiltinAgentKind::parse(&runtime)
+            .is_some_and(|kind| !kind.validates_acp_selectors_in_session())
+    {
         let mut validation_launch = agent::build_acp_launch(
             &st.db,
             &agent::AcpLaunchSpec {
@@ -1094,34 +1094,37 @@ async fn create_inner(
                 .await?;
         // A custom ACP agent supplies the exact adapter command accepted by
         // canonical resolution; registry edits after preview cannot replace it.
-        let launch = agent::build_acp_launch(
-            &st.db,
-            &agent::AcpLaunchSpec {
-                session_id: &session.id,
-                branch_id: &branch.id,
-                runtime: &runtime,
-                work_dir: &work_dir,
-                server_addr: &st.addr,
-                model: &model,
-                effort: &effort,
-                fast: &fast,
-                goal_file: goal_file.as_deref(),
-                primer_file: None,
-                extra_env: &extra_env,
-                env_clear: launch_profile.env_clear,
-                mode: &mode,
-                mode_from_live: false,
-                prelude: &launch_profile.prelude,
-                restricted: launch_profile.restricted,
-                allowed_tools: &stamped_allowed_tools,
-                mcp_access: &launch_policy.mcp_access,
-                custom: custom_agent.as_ref(),
-            },
-            agent::AcpOpen::Fresh,
-        )
-        .await
-        .map_err(|e| ProvisionError::internal(e.to_string()))?;
-        if let Err(e) = crate::acp::start(&st.acp_ctx(), &session.id, launch).await {
+        let started = async {
+            let launch = agent::build_acp_launch(
+                &st.db,
+                &agent::AcpLaunchSpec {
+                    session_id: &session.id,
+                    branch_id: &branch.id,
+                    runtime: &runtime,
+                    work_dir: &work_dir,
+                    server_addr: &st.addr,
+                    model: &model,
+                    effort: &effort,
+                    fast: &fast,
+                    goal_file: goal_file.as_deref(),
+                    primer_file: None,
+                    extra_env: &extra_env,
+                    env_clear: launch_profile.env_clear,
+                    mode: &mode,
+                    mode_from_live: false,
+                    prelude: &launch_profile.prelude,
+                    restricted: launch_profile.restricted,
+                    allowed_tools: &stamped_allowed_tools,
+                    mcp_access: &launch_policy.mcp_access,
+                    custom: custom_agent.as_ref(),
+                },
+                agent::AcpOpen::Fresh,
+            )
+            .await?;
+            crate::acp::start(&st.acp_ctx(), &session.id, launch).await
+        }
+        .await;
+        if let Err(e) = started {
             crate::auth::revoke_session_tokens(&st.db, &session.id)
                 .await
                 .ok();

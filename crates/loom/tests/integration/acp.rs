@@ -4833,61 +4833,57 @@ async fn rest_create_uses_the_configured_permission_default() {
         .unwrap();
 }
 
-/// Provider-owned selectors are vetted before a durable session or worktree is
-/// created, so an account/model combination that lacks the profile's mode is a
-/// normal validation error instead of a recoverable broken runtime.
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rest_create_vets_builtin_profile_before_provisioning() {
+async fn claude_and_codex_report_selector_errors_from_the_real_session() {
     let ts = TestServer::start().await;
     let before = backend::list_sessions().await.unwrap();
+    let adapter = format!(
+        "FAKE_ACP_MODES=default,plan FAKE_ACP_MODELS=claude-opus-5-5 {}",
+        agent_cmd()
+    );
     weaver_core::config::apply(
         &ts.state.db,
-        &[(
-            "acp.claude_cmd".to_string(),
-            Some(format!(
-                "FAKE_ACP_MODELS=claude-opus-5-5,fake-fast,fake-deep {}",
-                agent_cmd()
-            )),
-        )],
-    )
-    .await
-    .unwrap();
-    loom::profile::env_set(
-        &ts.state.db,
-        loom::profile::DEFAULT_PROFILE,
-        "FAKE_ACP_MODES",
-        "default,plan",
+        &[
+            ("acp.claude_cmd".to_string(), Some(adapter.clone())),
+            ("acp.codex_cmd".to_string(), Some(adapter)),
+        ],
     )
     .await
     .unwrap();
 
-    let worktree = ts.repo_path().join(".worktrees").join("invalid-profile");
-    let response = reqwest::Client::new()
-        .post(format!("http://{}/api/sessions/launch", ts.addr))
-        .json(&json!({
-            "goal": "must not start",
-            "cwd": ts.cwd(),
-            "agent": "claude",
-            "protocol": "acp",
-            "name": "invalid-profile"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-    let body: Value = response.json().await.unwrap();
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("launch mode 'auto' is not available"),
-        "{body}"
-    );
-    assert!(
-        !worktree.exists(),
-        "validation happens before worktree creation"
-    );
+    for (agent, model, rejected_selector) in [
+        ("claude", "claude-opus-5-5", "auto"),
+        ("codex", "gpt-5.5", "gpt-5.5"),
+    ] {
+        let response = reqwest::Client::new()
+            .post(format!("http://{}/api/sessions/launch", ts.addr))
+            .json(&json!({
+                "goal": "must not start",
+                "cwd": ts.cwd(),
+                "agent": agent,
+                "model": model,
+                "mode": "auto",
+                "protocol": "acp",
+                "name": format!("invalid-{agent}")
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY, "{agent}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains(rejected_selector), "{body}");
+        let id = body["session_id"].as_str().unwrap();
+        let view = ts
+            .client
+            .post("/api/sessions/get", json!({ "session": id }))
+            .await
+            .unwrap();
+        assert_eq!(view["status"], "error");
+        assert!(Path::new(view["work_dir"].as_str().unwrap()).is_dir());
+    }
     assert_eq!(backend::list_sessions().await.unwrap(), before);
 }
 

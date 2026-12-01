@@ -62,6 +62,7 @@ use serde_json::{json, Value};
 use tapestry::RelayEvent;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::agent_kind::BuiltinAgentKind;
 use crate::chat::{self, kind, ChatBlockView};
 use crate::db::{now_iso, Db};
 use crate::session;
@@ -170,6 +171,14 @@ pub struct AcpLaunch {
     /// Maximum time to wait for one ACP setup response. Kept on the launch so
     /// integration tests can exercise a silent adapter without a 30-second wait.
     pub setup_timeout: Duration,
+}
+
+impl AcpLaunch {
+    fn validates_selectors_in_session(&self) -> bool {
+        matches!(self.new_or_load, NewOrLoad::New { .. })
+            && BuiltinAgentKind::parse(&self.harness)
+                .is_some_and(BuiltinAgentKind::validates_acp_selectors_in_session)
+    }
 }
 
 const ONE_SHOT_INPUT_MAX_BYTES: usize = 128 * 1024;
@@ -474,12 +483,7 @@ impl AcpPromptClient {
             .map(|modes| mode_ids(&modes.available_modes))
             .unwrap_or_default();
         if let Some(mode) = advertised_launch_mode(launch, &available) {
-            if !available.is_empty() && !available.iter().any(|candidate| candidate == mode) {
-                bail!(
-                    "launch mode '{mode}' is not available (available modes: {})",
-                    available.join(", ")
-                );
-            }
+            validate_advertised_mode(mode, &available)?;
             self.request(
                 method::SESSION_SET_MODE,
                 wire::set_mode_params(&self.session_id, mode),
@@ -782,6 +786,16 @@ fn advertised_launch_mode<'a>(launch: &'a AcpLaunch, available: &[String]) -> Op
         return Some("default");
     }
     (!mode.is_empty()).then_some(mode)
+}
+
+fn validate_advertised_mode(mode: &str, available: &[String]) -> Result<()> {
+    if !available.is_empty() && !available.iter().any(|candidate| candidate == mode) {
+        bail!(
+            "launch mode '{mode}' is not available (available modes: {})",
+            available.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn mode_ids(modes: &[Value]) -> Vec<String> {
@@ -2336,13 +2350,19 @@ impl Task {
                 // The live session does not advertise this selector.
                 continue;
             };
-            let Some(raw) = crate::catalog::selectors::raw_value(&options, selector, &desired)
-            else {
-                continue;
-            };
             if matched.current.as_deref() == Some(desired.as_str()) {
                 continue;
             }
+            let Some(raw) = crate::catalog::selectors::raw_value(&options, selector, &desired)
+            else {
+                if launch.validates_selectors_in_session() {
+                    bail!(
+                        "launch {kind} '{desired}' is not an available value{}",
+                        advertised_suffix(&options, &matched.id, kind)
+                    );
+                }
+                continue;
+            };
 
             let id = self.next_id();
             self.stream
@@ -2534,6 +2554,9 @@ impl Task {
 
         let available = mode_ids(&self.metadata.lock().unwrap().modes);
         if let Some(mode) = advertised_launch_mode(launch, &available) {
+            if launch.validates_selectors_in_session() {
+                validate_advertised_mode(mode, &available)?;
+            }
             let id = self.next_id();
             self.stream
                 .write(&wire::request_line(
