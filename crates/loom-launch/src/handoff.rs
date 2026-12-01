@@ -97,16 +97,17 @@ fn handoff_mode_for(mode: &str, target: &str, source: &str) -> Result<String> {
         // source cannot tell us what its id meant.
         return Ok(mode.to_string());
     };
-    if source_kind == target_kind || target_kind.acp_modes().contains(&mode) {
+    let target_modes = crate::agent::harnesses::for_kind(target_kind).acp_modes();
+    if source_kind == target_kind || target_modes.contains(&mode) {
         return Ok(mode.to_string());
     }
-    let posture = crate::agent_kind::loom_mode_for(source_kind, mode).ok_or_else(|| {
+    let posture = crate::agent::harnesses::loom_mode_for(source_kind, mode).ok_or_else(|| {
         HandoffError::bad_request(format!(
             "{source} mode '{mode}' has no Loom posture to hand off with; set an explicit mode \
              for the target"
         ))
     })?;
-    if crate::agent_kind::acp_mode_for(target_kind, posture).is_none() {
+    if crate::agent::harnesses::acp_mode_for(target_kind, posture).is_none() {
         return Err(HandoffError::bad_request(format!(
             "{target} cannot express the source's '{posture}' posture; set an explicit mode \
              for the target"
@@ -362,7 +363,7 @@ async fn legacy_handoff_plan(
         )));
     }
     if let Some(kind) = crate::agent_kind::BuiltinAgentKind::parse(target) {
-        if crate::agent_kind::acp_mode_for(kind, &mode).is_none() {
+        if crate::agent::harnesses::acp_mode_for(kind, &mode).is_none() {
             return Err(HandoffError::bad_request(format!(
                 "{target} cannot express the '{mode}' posture"
             )));

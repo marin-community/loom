@@ -98,16 +98,10 @@ const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const GOAL_TURN_GRACE: Duration = crate::conversation_inbox::NORMAL_INTERRUPT_DELAY;
 
 /// Whether an adapter's setup error is the transient "not ready yet" class.
-fn retryable_setup_error(error: &Value) -> bool {
-    let text = error.to_string();
-    text.contains("ServiceUnavailableError")
-        || text.contains("Location plugins did not finish activating")
-}
-
-fn retryable_setup_error_anyhow(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}");
-    text.contains("ServiceUnavailableError")
-        || text.contains("Location plugins did not finish activating")
+/// Whether an adapter's setup error is the transient "not ready yet" class,
+/// per the harness that reported it.
+fn retryable_setup_error(harness: &str, error_text: &str) -> bool {
+    crate::harnesses::for_kind_str(harness).is_some_and(|h| h.retryable_setup_error(error_text))
 }
 
 // ---------------------------------------------------------------------------
@@ -724,64 +718,18 @@ fn launch_config_value(
     selector: crate::catalog::selectors::Selector,
     desired: String,
 ) -> Option<String> {
-    use crate::catalog::selectors::{self, Selector};
-
-    if launch.harness != "antigravity" {
-        return Some(desired);
-    }
-    if selector == Selector::Model {
-        // Some accounts expose a separate thinking selector and others name
-        // each thinking level in the model id.
-        let models = selectors::model_choices(options);
-        if !models.iter().any(|model| model.id == desired) {
-            for level in ["high", "medium", "low", "xhigh", "max"] {
-                if launch
-                    .initial_effort
-                    .as_deref()
-                    .is_some_and(|effort| effort != level)
-                {
-                    continue;
-                }
-                let combined = format!("{desired}-{level}");
-                if models.iter().any(|model| model.id == combined) {
-                    return Some(combined);
-                }
-            }
-        }
-    }
-    if selector == Selector::Effort {
-        if let Some(model) = &launch.initial_model {
-            if selectors::current_model(options)
-                .as_deref()
-                .and_then(|current| current.strip_prefix(model))
-                .and_then(|suffix| suffix.strip_prefix('-'))
-                == Some(desired.as_str())
-            {
-                return None;
-            }
-        }
-        if desired == "xhigh" {
-            let efforts = selectors::normalize(options).effort;
-            if !efforts.iter().any(|effort| effort.id == "xhigh")
-                && efforts.iter().any(|effort| effort.id == "extra")
-            {
-                return Some("extra".to_string());
-            }
-        }
-    }
-    Some(desired)
+    crate::harnesses::for_kind_str(&launch.harness)?.launch_config_value(
+        launch.initial_model.as_deref(),
+        launch.initial_effort.as_deref(),
+        selector,
+        &desired,
+        options,
+    )
 }
 
 fn advertised_launch_mode<'a>(launch: &'a AcpLaunch, available: &[String]) -> Option<&'a str> {
-    let mode = launch.mode.as_deref()?.trim();
-    if launch.harness == "antigravity"
-        && mode == "auto"
-        && !available.iter().any(|mode| mode == "auto")
-        && available.iter().any(|mode| mode == "default")
-    {
-        return Some("default");
-    }
-    (!mode.is_empty()).then_some(mode)
+    crate::harnesses::for_kind_str(&launch.harness)?
+        .advertised_launch_mode(launch.mode.as_deref().unwrap_or(""), available)
 }
 
 fn mode_ids(modes: &[Value]) -> Vec<String> {
@@ -1505,7 +1453,7 @@ async fn start_inner(
             if let Some(turn) = latest.as_ref().and_then(session::acp_inflight_turn) {
                 let _ = chat::close_abandoned_turn(&state.db, session_id, turn).await;
             }
-            let retryable = retryable_setup_error_anyhow(&error);
+            let retryable = retryable_setup_error(&launch.harness, &format!("{error:#}"));
             // The abandoned turn claim must not outlive this cleanup even
             // when the kill below fails: the retry path that would re-attach
             // reads `acp_inflight` and would otherwise resurrect the
@@ -2433,7 +2381,12 @@ impl Task {
                         .recv_until_response(id, method::SESSION_NEW, launch.setup_timeout, cmd_rx)
                         .await?;
                     if res.is_none()
-                        && err.as_ref().is_some_and(retryable_setup_error)
+                        && err
+                            .as_ref()
+                            .is_some_and(|error| retryable_setup_error(
+                                &launch.harness,
+                                &error.to_string(),
+                            ))
                         && attempts < SETUP_READINESS_RETRIES
                     {
                         attempts += 1;
@@ -2494,7 +2447,12 @@ impl Task {
                         .recv_until_response(id, method::SESSION_LOAD, load_timeout, cmd_rx)
                         .await?;
                     if res.is_none()
-                        && err.as_ref().is_some_and(retryable_setup_error)
+                        && err
+                            .as_ref()
+                            .is_some_and(|error| retryable_setup_error(
+                                &launch.harness,
+                                &error.to_string(),
+                            ))
                         && attempts < SETUP_READINESS_RETRIES
                     {
                         attempts += 1;
@@ -4128,7 +4086,7 @@ impl Task {
             return Ok(());
         }
         let auto_approve = self.effective_mode.as_deref().is_some_and(|mode| {
-            crate::agent_kind::auto_approves_permissions_for(self.harness, mode)
+            crate::harnesses::auto_approves_permissions_for(self.harness, mode)
         });
         if auto_approve {
             if let Some(opt) = auto_choice(&params.options) {

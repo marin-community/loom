@@ -19,17 +19,21 @@ async fn env_vars(db: &Db) -> ApiResult<Vec<AgentEnvVarView>> {
 
 /// A harness credential lives in the default profile's environment. Changing it
 /// is a full catalogue refresh for the harness that reads that credential.
+/// The names come from the harness registry, so a harness's credentials and
+/// its invalidation rule can never drift apart.
 pub(super) fn invalidate_catalog_if_credential(db: &crate::db::Db, name: &str) {
-    let harness = match name {
-        "CURSOR_API_KEY" | "CURSOR_AUTH_TOKEN" => "cursor-agent",
-        "ANTHROPIC_API_KEY" | "CLAUDE_CODE_OAUTH_TOKEN" => "claude",
-        "OPENAI_API_KEY" => "codex",
-        "OPENCODE_CONFIG_CONTENT" => "opencode",
-        _ => return,
+    let harness = crate::agent::harnesses::all().find(|harness| {
+        harness
+            .credentials()
+            .iter()
+            .any(|credential| *credential == name)
+    });
+    let Some(harness) = harness else {
+        return;
     };
     let _ = crate::catalog::spawn_refresh(
         db.clone(),
-        Some(harness.to_string()),
+        Some(harness.kind().as_str().to_string()),
         crate::catalog::Trigger::Credential,
     );
 }

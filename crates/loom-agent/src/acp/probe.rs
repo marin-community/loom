@@ -136,7 +136,9 @@ impl LiveSession {
             lines,
             next_id: new_id,
             session_id,
-            pace: pace_for(harness),
+            pace: crate::harnesses::for_kind_str(harness)
+                .map(|harness| harness.probe_pace())
+                .unwrap_or_default(),
         })
     }
 }
@@ -180,16 +182,8 @@ impl Drop for LiveSession {
     }
 }
 
-pub fn pace_for(harness: &str) -> Duration {
-    if harness == "cursor-agent" {
-        Duration::from_millis(200)
-    } else {
-        Duration::ZERO
-    }
-}
-
 pub(crate) fn client_capabilities(harness: &str) -> Value {
-    match selectors::initialize_meta(harness) {
+    match crate::harnesses::for_kind_str(harness).and_then(|h| h.initialize_meta()) {
         Some(meta) => serde_json::json!({ "_meta": meta }),
         None => serde_json::json!({}),
     }

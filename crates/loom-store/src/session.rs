@@ -319,7 +319,7 @@ impl SessionLaunchPolicy {
         };
         Self {
             profile: crate::agent_kind::DEFAULT_PROFILE.to_string(),
-            launch_mode: crate::agent_kind::DEFAULT_ACP_MODE.to_string(),
+            launch_mode: weaver_core::config::DEFAULT_AGENT_MODE.to_string(),
             profile_revision: 1,
             profile_lifetime: 1,
             strict: false,
