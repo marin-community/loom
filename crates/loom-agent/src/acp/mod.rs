@@ -62,6 +62,7 @@ use serde_json::{json, Value};
 use tapestry::RelayEvent;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::agent_kind::BuiltinAgentKind;
 use crate::chat::{self, kind, ChatBlockView};
 use crate::db::{now_iso, Db};
 use crate::session;
@@ -175,7 +176,8 @@ pub struct AcpLaunch {
 impl AcpLaunch {
     fn validates_selectors_in_session(&self) -> bool {
         matches!(self.new_or_load, NewOrLoad::New { .. })
-            && matches!(self.harness.as_str(), "codex" | "claude")
+            && BuiltinAgentKind::parse(&self.harness)
+                .is_some_and(BuiltinAgentKind::validates_acp_on_start)
     }
 }
 

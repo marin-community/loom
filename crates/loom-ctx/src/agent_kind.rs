@@ -47,6 +47,11 @@ impl BuiltinAgentKind {
             .into_iter()
             .find(|candidate| candidate.as_str() == kind)
     }
+
+    /// Whether ordinary launches validate selectors in the durable ACP session.
+    pub fn validates_acp_on_start(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex)
+    }
 }
 
 /// Whether `kind` names one of the code-shipped runtimes.

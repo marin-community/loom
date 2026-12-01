@@ -4838,7 +4838,10 @@ async fn rest_create_uses_the_configured_permission_default() {
 async fn claude_and_codex_report_selector_errors_from_the_real_session() {
     let ts = TestServer::start().await;
     let before = backend::list_sessions().await.unwrap();
-    let adapter = format!("FAKE_ACP_MODES=default,plan {}", agent_cmd());
+    let adapter = format!(
+        "FAKE_ACP_MODES=default,plan FAKE_ACP_MODELS=claude-opus-5-5 {}",
+        agent_cmd()
+    );
     weaver_core::config::apply(
         &ts.state.db,
         &[
@@ -4849,13 +4852,9 @@ async fn claude_and_codex_report_selector_errors_from_the_real_session() {
     .await
     .unwrap();
 
-    for (agent, model, error) in [
-        ("claude", "fake-fast", "launch mode 'auto' is not available"),
-        (
-            "codex",
-            "gpt-unavailable",
-            "Model gpt-unavailable is not available",
-        ),
+    for (agent, model, rejected_selector) in [
+        ("claude", "claude-opus-5-5", "auto"),
+        ("codex", "gpt-5.5", "gpt-5.5"),
     ] {
         let response = reqwest::Client::new()
             .post(format!("http://{}/api/sessions/launch", ts.addr))
@@ -4871,9 +4870,13 @@ async fn claude_and_codex_report_selector_errors_from_the_real_session() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let status = response.status();
         let body: Value = response.json().await.unwrap();
-        assert!(body["error"].as_str().unwrap().contains(error), "{body}");
+        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY, "{agent}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains(rejected_selector),
+            "{body}"
+        );
         let id = body["session_id"].as_str().unwrap();
         let view = ts
             .client
