@@ -528,13 +528,13 @@ async fn create_inner(
 
     // Now acquire the managed clone (inside the gate), or reuse the local root
     // resolved above. The traversal / allowlist boundary lives in `repo`.
-    let pinned_base = if req.existing_branch.is_none() {
+    let base_revision = if req.existing_branch.is_none() {
         req.base.as_deref()
     } else {
         None
     };
     let repo_root = match managed_repo {
-        Some(input) => repo::resolve_clone(&st.db, input, pinned_base, st.trigger.app())
+        Some(input) => repo::resolve_clone(&st.db, input, base_revision, st.trigger.app())
             .await
             .map_err(|e| match e {
                 repo::ResolveError::BadRequest(m) => ProvisionError::invalid(m),

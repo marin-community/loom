@@ -285,7 +285,7 @@ pub async fn registered_path(db: &Db, input: &str) -> std::result::Result<PathBu
 /// `input` is a slug or URL; it is parsed strictly (traversal rejected), looked
 /// up in the registered allowlist (an unregistered repo is refused — the trigger
 /// boundary), then cloned if absent or fetched. A local full commit matching
-/// `pinned_base` lets an existing checkout be reused without refreshing refs.
+/// `base_revision` lets an existing checkout be reused without refreshing refs.
 ///
 /// `app` (when the GitHub App is configured and installed on the repo) mints a
 /// short-lived installation token for the clone/fetch — least-privilege, in
@@ -294,7 +294,7 @@ pub async fn registered_path(db: &Db, input: &str) -> std::result::Result<PathBu
 pub async fn resolve_clone(
     db: &Db,
     input: &str,
-    pinned_base: Option<&str>,
+    base_revision: Option<&str>,
     app: Option<&crate::github_app::GithubApp>,
 ) -> std::result::Result<PathBuf, ResolveError> {
     tracing::debug!(input, "resolving managed repo clone");
@@ -314,7 +314,7 @@ pub async fn resolve_clone(
         };
     // A full commit ID is immutable. Branches, tags, and abbreviations still
     // need fresh remote refs, as does a commit that this clone doesn't have.
-    if let Some(base) = pinned_base.filter(|base| {
+    if let Some(base) = base_revision.filter(|base| {
         matches!(base.len(), 40 | 64) && base.bytes().all(|byte| byte.is_ascii_hexdigit())
     }) {
         if dest.join(".git").exists()
