@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities, MessageId,
+    Implementation, InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities, MessageId,
     NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionConfigId,
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
     SessionConfigSelectOption, SessionConfigValueId, SessionId, SessionMode, SessionModeId,
@@ -365,11 +365,16 @@ async fn main() -> Result<()> {
                     return never;
                 }
                 responder.respond(
-                    InitializeResponse::new(request.protocol_version).agent_capabilities(
-                        AgentCapabilities::new()
-                            .load_session(true)
-                            .mcp_capabilities(McpCapabilities::new().http(true)),
-                    ),
+                    InitializeResponse::new(request.protocol_version)
+                        .agent_info(Implementation::new(
+                            "acp-catalog-fixture",
+                            env!("CARGO_PKG_VERSION"),
+                        ))
+                        .agent_capabilities(
+                            AgentCapabilities::new()
+                                .load_session(true)
+                                .mcp_capabilities(McpCapabilities::new().http(true)),
+                        ),
                 )
             },
             agent_client_protocol::on_receive_request!(),
