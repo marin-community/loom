@@ -234,6 +234,22 @@ pub struct SessionSummaryView {
     pub branch: BranchSummaryView,
 }
 
+/// Archived session counts by creator scope, relative to the caller.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ArchivedSessionCounts {
+    pub all: i64,
+    pub mine: i64,
+    pub ops: i64,
+    pub mine_and_ops: i64,
+    pub other_users: i64,
+}
+
+wire_enum!(ArchivedSessionOrder {
+    Created => "created",
+    Activity => "activity",
+    Name => "name",
+});
+
 /// The complete session view, as against the compact
 /// [`SessionSummaryView`] fleet indexes poll: every field a session detail view
 /// needs, including the session's whole [`BranchView`].
@@ -1340,6 +1356,11 @@ pub struct SlackThreadRef {
 pub struct RestrictedGithubToolView {
     pub text: String,
 }
+
+wire_enum!(RunListScope {
+    Active => "active",
+    History => "history",
+});
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RunView {

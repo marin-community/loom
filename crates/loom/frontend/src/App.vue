@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue';
+import { computed, provide, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import AppRail from './components/AppRail.vue';
 import ConfirmDialog from './components/ConfirmDialog.vue';
@@ -13,7 +13,7 @@ import {
   type Command,
 } from './lib/commands';
 import { acceptConfirmation, cancelConfirmation, confirmation } from './lib/confirmation';
-import { useFleet } from './lib/sessionsStore';
+import { sessionChromeKey, useFleet, type SessionChrome } from './lib/sessionsStore';
 import { clearFleetLink, primeFleetLink } from './lib/fleetLink';
 
 // The workbench shell (docs/loom-ui.md): nav rail on the left, a thin status
@@ -32,19 +32,23 @@ const authed = computed(() => me.authenticated);
 // view paints from cache the instant it mounts (no empty-state flash, no
 // refetch round-trip) and there is exactly one request per tick. Start it once
 // authenticated; stop on sign-out so the login screen never polls.
-const { startFleetPoll, stopFleetPoll, sessionById } = useFleet();
+const { startFleetPoll, findSessionChrome } = useFleet();
+const route = useRoute();
+const router = useRouter();
+const onActiveSessionList = () =>
+  route.matched.length > 0 && route.path === '/' && route.query.history !== 'true';
+
 // The fleet-link snapshot (lib/fleetLink) primes alongside: the shell's
 // "Sessions" links target the operator's saved selections, so it must be
 // loaded before the session list is ever opened, and dropped on sign-out so a
 // different operator's links never inherit it.
 watch(
   authed,
-  (ok) => {
+  (ok, _, onCleanup) => {
     if (ok) {
-      startFleetPoll();
+      onCleanup(startFleetPoll(onActiveSessionList));
       primeFleetLink();
     } else {
-      stopFleetPoll();
       clearFleetLink();
     }
   },
@@ -59,8 +63,6 @@ watch(
 // snapshot — the same source the page header uses — so a rename reflects on the
 // next poll and a deep link shows the base title only until that row arrives (no
 // wrong-name flash, just a late refine).
-const route = useRoute();
-const router = useRouter();
 const commands = useCommandRegistry();
 const globalCommands = computed<Command[]>(() =>
   [
@@ -117,6 +119,9 @@ const globalCommands = computed<Command[]>(() =>
 );
 useCommandScope('global', 'Global', globalCommands, -100);
 useCommandDispatcher();
+const sessionChrome = ref<SessionChrome | null>(null);
+provide(sessionChromeKey, sessionChrome);
+
 const BASE_TITLE = 'Loom';
 function withSection(section?: string | null): string {
   return section ? `${BASE_TITLE} - ${section}` : BASE_TITLE;
@@ -125,7 +130,8 @@ const docTitle = computed(() => {
   const id = route.params.id;
   if (typeof route.params.path === 'string') return withSection(route.params.path);
   if (typeof id === 'string' && route.path.startsWith(`/s/${id}`)) {
-    return withSection(sessionById(id)?.branch.title || sessionById(id)?.branch.name);
+    const session = findSessionChrome(id, sessionChrome.value);
+    return withSection(session?.branch.title || session?.branch.name);
   }
   return withSection(route.meta.title as string | undefined);
 });

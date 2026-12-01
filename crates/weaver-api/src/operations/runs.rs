@@ -71,7 +71,14 @@ pub mod list {
     /// List automation-triggered runs (GitHub Actions / ops / Grafana
     /// deliveries): their status, launched session, and outcome.
     #[operation(id = "runs.list", actor = User, scope = Global, risk = Read, cli = "runs list")]
-    pub struct Input {}
+    pub struct Input {
+        /// Restrict the list to active or historical runs. Omitted lists all.
+        #[operand(default = None)]
+        pub scope: Option<RunListScope>,
+        /// Return only reservations without a visible session.
+        #[operand(default = false)]
+        pub unmatched: bool,
+    }
 
     pub type Output = Vec<RunView>;
 }

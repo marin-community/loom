@@ -1249,6 +1249,8 @@ pub(super) fn bound_operations() -> Vec<Bound> {
     let mut bound = vec![
         register::<ops::list::Op, _, _>(op_list),
         register::<ops::summary::list::Op, _, _>(op_summary_list),
+        register::<ops::summary::archived_counts::Op, _, _>(op_archived_counts),
+        register::<ops::summary::archived_page::Op, _, _>(op_archived_page),
         register::<ops::get::Op, _, _>(op_get),
         register::<ops::launch::Op, _, _>(op_launch),
         register::<ops::launches::resolve::Op, _, _>(op_launches_resolve),
@@ -1359,6 +1361,38 @@ async fn op_summary_list(
         },
     )
     .await
+}
+
+async fn op_archived_counts(
+    context: OperationContext,
+    _input: ops::summary::archived_counts::Input,
+) -> ApiResult<weaver_api::ArchivedSessionCounts> {
+    Ok(session_mod::archived_counts(&context.state.db, &context.principal.username).await?)
+}
+
+async fn op_archived_page(
+    context: OperationContext,
+    input: ops::summary::archived_page::Input,
+) -> ApiResult<Vec<SessionSummaryView>> {
+    let db = &context.state.db;
+    let sessions = session_mod::archived_page(
+        db,
+        &context.principal.username,
+        input.creator,
+        input
+            .order
+            .unwrap_or(weaver_api::ArchivedSessionOrder::Created),
+        input.offset,
+        input.limit,
+    )
+    .await?;
+    let mut views = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        if let Some(branch) = branch_mod::get(db, &session.branch_id).await? {
+            views.push(session_summary_view(db, &session, &branch).await?);
+        }
+    }
+    Ok(views)
 }
 
 async fn op_get(context: OperationContext, input: ops::get::Input) -> ApiResult<SessionView> {

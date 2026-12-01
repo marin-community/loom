@@ -133,6 +133,7 @@ pub(crate) use scope::{require_branch_access, require_repo_access, require_sessi
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::HttpBody as _,
@@ -438,10 +439,7 @@ pub(crate) async fn session_view(
         effort: session.effort.clone(),
         github_repo: session.github_repo.clone(),
         github_issue,
-        last_activity_at: session
-            .last_activity_at
-            .clone()
-            .unwrap_or_else(|| branch.updated_at.clone()),
+        last_activity_at: session_activity_at(session).to_owned(),
         created_at: session.created_at.clone(),
         updated_at: branch.updated_at.clone(),
         title_generation,
@@ -507,10 +505,7 @@ pub(crate) async fn session_summary_view(
         transition: session_transition_view(session),
         github_repo: session.github_repo.clone(),
         github_issue,
-        last_activity_at: session
-            .last_activity_at
-            .clone()
-            .unwrap_or_else(|| branch.updated_at.clone()),
+        last_activity_at: session_activity_at(session).to_owned(),
         created_at: session.created_at.clone(),
         parent_id: session.parent_branch_id.clone(),
         parent_session_id: session.parent_session_id.clone(),
@@ -523,6 +518,13 @@ pub(crate) async fn session_summary_view(
         placement,
         branch: BranchSummaryView::from(&branch),
     })
+}
+
+fn session_activity_at(session: &Session) -> &str {
+    session
+        .last_activity_at
+        .as_deref()
+        .unwrap_or(&session.created_at)
 }
 
 fn session_transition_view(session: &Session) -> Option<weaver_api::SessionTransitionView> {
@@ -719,7 +721,22 @@ async fn request_context_span(request: Request<axum::body::Body>, next: Next) ->
         method = %request.method(),
         path = %request.uri().path(),
     );
-    next.run(request).instrument(span).await
+    let is_api = request.uri().path().starts_with("/api/");
+    async move {
+        let start = Instant::now();
+        let response = next.run(request).await;
+        let elapsed = start.elapsed();
+        if is_api && elapsed >= Duration::from_millis(500) {
+            tracing::warn!(
+                status = response.status().as_u16(),
+                elapsed_ms = elapsed.as_millis(),
+                "slow API request"
+            );
+        }
+        response
+    }
+    .instrument(span)
+    .await
 }
 
 // ---------------------------------------------------------------------------

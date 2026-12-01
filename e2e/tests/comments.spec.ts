@@ -1,4 +1,4 @@
-import { test, expect } from '../fixtures/weaver';
+import { test, expect, deferred } from '../fixtures/weaver';
 import type { Page } from '@playwright/test';
 
 const DOC = [
@@ -38,14 +38,6 @@ async function selectPhrase(page: Page, phrase: string) {
     document.dispatchEvent(new Event('selectionchange'));
     body.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
   }, phrase);
-}
-
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
 }
 
 test.describe('staged artifact reviews', () => {

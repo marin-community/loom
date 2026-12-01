@@ -1,22 +1,30 @@
-import { test, expect } from '../fixtures/weaver';
+import { test, expect, deferred } from '../fixtures/weaver';
 
 test.describe('session detail view', () => {
-  test('does not surface a failed background channel acknowledgement', async ({ page, weaver }) => {
+  test('renders while a channel acknowledgement is pending and tolerates its failure', async ({ page, weaver }) => {
     const session = await weaver.seedSession({
       goal: 'Keep working',
       name: 'ack-failure',
     });
+    const { promise: pending, resolve: release } = deferred();
     await page.route('**/api/channels/read_marker/set', async (route) => {
       const operands = route.request().postDataJSON() as { channel?: string };
       if (operands?.channel !== session.id) return route.fallback();
+      await pending;
       await route.fulfill({
         status: 500,
         json: { error: 'read marker failed' },
       });
     });
 
-    await page.goto(`${weaver.baseUrl}/s/${session.id}`);
-    await expect(page.getByRole('heading', { name: 'ack-failure' })).toBeVisible();
+    const acknowledgement = page.waitForResponse('**/api/channels/read_marker/set');
+    try {
+      await page.goto(`${weaver.baseUrl}/s/${session.id}`);
+      await expect(page.getByRole('heading', { name: 'ack-failure' })).toBeVisible();
+    } finally {
+      release();
+    }
+    await acknowledgement;
     await expect(page.getByText(/couldn't acknowledge the channel/i)).toHaveCount(0);
   });
 

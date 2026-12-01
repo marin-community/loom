@@ -1,7 +1,13 @@
-import { computed, ref } from 'vue';
-import { getSessionLayout, listRuns, listSessionSummaries } from '../api';
-import { openTopic, type TopicHandle } from './eventStream';
-import type { AutomationRun, SessionLayout, SessionSummary } from '../types';
+import { computed, ref, watch, type InjectionKey, type Ref } from 'vue';
+import {
+  getArchivedSessionCounts,
+  getSessionLayout,
+  listSessionSummaries,
+  listUnmatchedRuns,
+} from '../api';
+import { openTopic } from './eventStream';
+import type { ArchivedSessionCounts } from '../api/generated';
+import type { AutomationRun, Session, SessionLayout, SessionSummary } from '../types';
 
 // One shared snapshot of the fleet. The session list, the status bar, and the
 // detail-page tab title all read from here instead of each polling the fleet on
@@ -14,10 +20,7 @@ import type { AutomationRun, SessionLayout, SessionSummary } from '../types';
 // the view is a projection of REST state, never a separate browser-local truth.
 
 const activeSessions = ref<SessionSummary[]>([]);
-const archivedSessions = ref<SessionSummary[]>([]);
-const archivedIds = computed(() => new Set(archivedSessions.value.map(({ id }) => id)));
-const historyLoading = ref(false);
-const sessions = computed(() => [...activeSessions.value, ...archivedSessions.value]);
+const archivedCounts = ref<ArchivedSessionCounts | null>(null);
 const runs = ref<AutomationRun[]>([]);
 const layout = ref<SessionLayout | null>(null);
 const resourceErrors = ref<Partial<Record<'sessions' | 'history' | 'runs' | 'layout', string>>>({});
@@ -32,48 +35,36 @@ const focusedSessionId = ref('');
 let inflight: Promise<void> | null = null;
 let refreshRequested = false;
 
-// Pull the compact active fleet only. Archived history is both much larger and
-// operationally cold, so it never rides the three-second tick: it is fetched
-// once when the poll starts — the History badge and the status bar's archived
-// count are visible before the view is ever opened — after explicit mutations,
-// and whenever the active snapshot shows a session crossing the live/archived
-// boundary, so background archives and recoveries are picked up too. Concurrent
-// callers coalesce onto one in-flight loop. A request arriving while a snapshot
-// is loading marks the loop dirty and guarantees one trailing fetch.
+// Coalesce fleet refreshes. A request arriving mid-refresh queues one more
+// snapshot so mutations made during the read still reach the view.
 async function refreshActive(): Promise<void> {
   refreshRequested = true;
   if (inflight) return inflight;
   inflight = (async () => {
     while (refreshRequested) {
       refreshRequested = false;
-      const results = await Promise.allSettled([
-        listSessionSummaries({ automation: true }),
-        listRuns(),
-        getSessionLayout(),
-      ]);
-      const resources = ['sessions', 'runs', 'layout'] as const;
+      const requests = [
+        listSessionSummaries({ automation: true }).then((next) => {
+          const previousIds = new Set(activeSessions.value.map(({ id }) => id));
+          activeSessions.value = next;
+          if (previousIds.size !== next.length || next.some(({ id }) => !previousIds.has(id))) {
+            void loadArchivedCounts();
+          }
+        }),
+        getSessionLayout().then((next) => {
+          layout.value = next;
+        }),
+      ];
+      const resources = ['sessions', 'layout'] as const;
+      const results = await Promise.allSettled(requests);
       const nextErrors = { ...resourceErrors.value };
       results.forEach((result, index) => {
         const resource = resources[index];
         if (result.status === 'rejected') {
           nextErrors[resource] = (result.reason as Error).message;
-          return;
+        } else {
+          delete nextErrors[resource];
         }
-        delete nextErrors[resource];
-        if (resource === 'sessions') {
-          const next = result.value as SessionSummary[];
-          const nextIds = new Set(next.map((session) => session.id));
-          const leftTheFleet = activeSessions.value.some((session) => !nextIds.has(session.id));
-          const returnedFromHistory = next.some((session) => archivedIds.value.has(session.id));
-          activeSessions.value = next;
-          // An archived snapshot that just went stale: a session left the
-          // active fleet (archived or deleted elsewhere) or an archived one
-          // reappeared (recovered). Reload it so the counts stay correct
-          // without ever putting history on the tick.
-          if (leftTheFleet || returnedFromHistory) void loadHistory();
-        }
-        if (resource === 'runs') runs.value = result.value as AutomationRun[];
-        if (resource === 'layout') layout.value = result.value as SessionLayout;
       });
       resourceErrors.value = nextErrors;
       // One auxiliary projection can fail without declaring the server offline.
@@ -88,93 +79,113 @@ async function refreshActive(): Promise<void> {
   return inflight;
 }
 
-let historyInflight: Promise<void> | null = null;
-let historyLoaded = false;
-async function loadHistory(): Promise<void> {
-  if (historyInflight) return historyInflight;
-  historyLoading.value = true;
-  historyInflight = listSessionSummaries({
-    archived: true,
-    archivedOnly: true,
-    automation: true,
-  })
-    .then((history) => {
-      archivedSessions.value = history;
-      historyLoaded = true;
-      const errors = { ...resourceErrors.value };
-      delete errors.history;
-      resourceErrors.value = errors;
-    })
-    .catch((cause) => {
-      resourceErrors.value = {
-        ...resourceErrors.value,
-        history: (cause as Error).message,
-      };
-    })
-    .finally(() => {
-      historyInflight = null;
-      historyLoading.value = false;
-    });
-  return historyInflight;
+function fleetResource(request: () => Promise<void>) {
+  const loading = ref(false);
+  const error = ref('');
+  let inflight: Promise<void> | null = null;
+  function load(): Promise<void> {
+    if (inflight) return inflight;
+    loading.value = true;
+    inflight = request()
+      .then(() => {
+        error.value = '';
+      })
+      .catch((cause) => {
+        error.value = (cause as Error).message;
+      })
+      .finally(() => {
+        inflight = null;
+        loading.value = false;
+      });
+    return inflight;
+  }
+  return { loading, error, load };
 }
 
-// Explicit mutations refresh the history snapshot too; the background timer
-// below intentionally stays on the active projection.
+const { error: historyError, load: loadArchivedCounts } = fleetResource(async () => {
+  archivedCounts.value = await getArchivedSessionCounts();
+});
+const { error: runsError, load: loadRuns } = fleetResource(async () => {
+  runs.value = await listUnmatchedRuns('active');
+});
+const fleetErrors = computed(() => ({
+  ...resourceErrors.value,
+  ...(historyError.value ? { history: historyError.value } : {}),
+  ...(runsError.value ? { runs: runsError.value } : {}),
+}));
+
+export function useRunHistory() {
+  const runs = ref<AutomationRun[]>([]);
+  const { loading, error, load } = fleetResource(async () => {
+    runs.value = await listUnmatchedRuns('history');
+  });
+  return { runs, loading, error, load };
+}
+
 async function refresh(): Promise<void> {
   await refreshActive();
-  if (historyLoaded) await loadHistory();
+  await loadArchivedCounts();
 }
 
-function sessionById(id: string): SessionSummary | undefined {
-  return sessions.value.find((s) => s.id === id);
+export type SessionChrome = Pick<Session, 'id' | 'github_issue'> & {
+  branch: Pick<Session['branch'], 'title' | 'name' | 'github'>;
+};
+
+export const sessionChromeKey: InjectionKey<Ref<SessionChrome | null>> = Symbol('session chrome');
+
+function findSessionChrome(
+  id: string,
+  detail: SessionChrome | null | undefined,
+): SessionChrome | undefined {
+  return (
+    activeSessions.value.find((session) => session.id === id) ??
+    (detail?.id === id ? detail : undefined)
+  );
 }
 
 function focusSession(id: string): void {
   focusedSessionId.value = id;
 }
 
-// One fleet poll for the whole app, started from the shell (App.vue) once the
-// caller is authenticated and stopped on sign-out. Guarded so a double-call
-// (HMR, a re-mount) can't leave two intervals running.
-let timer: number | undefined;
-let layoutEvents: TopicHandle | undefined;
 const POLL_MS = 3000;
 
-function startFleetPoll(): void {
-  if (timer !== undefined) return;
-  refreshActive();
-  // One history fetch up front so the archived counts are right from the
-  // start; the tick below stays on the active projection.
-  void loadHistory();
-  timer = window.setInterval(refreshActive, POLL_MS);
-  layoutEvents = openTopic('layout');
-  layoutEvents.on('session_layout', () => void refreshActive());
-}
-
-function stopFleetPoll(): void {
-  if (timer === undefined) return;
-  clearInterval(timer);
-  timer = undefined;
-  layoutEvents?.close();
-  layoutEvents = undefined;
+function startFleetPoll(includeRuns: () => boolean): () => void {
+  function refreshVisibleFleet(): void {
+    if (document.hidden) return;
+    void refreshActive();
+    if (!archivedCounts.value) void loadArchivedCounts();
+    if (includeRuns()) void loadRuns();
+  }
+  refreshVisibleFleet();
+  const stopRouteWatch = watch(includeRuns, (enabled) => {
+    if (enabled && !document.hidden) void loadRuns();
+  });
+  const timer = window.setInterval(refreshVisibleFleet, POLL_MS);
+  document.addEventListener('visibilitychange', refreshVisibleFleet);
+  const layoutEvents = openTopic('layout');
+  layoutEvents.on('session_layout', refreshVisibleFleet);
+  return () => {
+    clearInterval(timer);
+    stopRouteWatch();
+    document.removeEventListener('visibilitychange', refreshVisibleFleet);
+    layoutEvents.close();
+  };
 }
 
 export function useFleet() {
   return {
-    sessions,
+    sessions: activeSessions,
     activeSessions,
-    archivedSessions,
-    historyLoading,
+    archivedCounts,
     runs,
+    loadRuns,
     layout,
-    resourceErrors,
+    resourceErrors: fleetErrors,
     online,
     focusedSessionId,
     focusSession,
     refresh,
-    loadHistory,
-    sessionById,
+    findSessionChrome,
     startFleetPoll,
-    stopFleetPoll,
   };
 }

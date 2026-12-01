@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   ref,
+  inject,
   reactive,
   computed,
   watch,
@@ -32,6 +33,7 @@ import { cancelSessionBacktrack, completeSessionOpen } from '../lib/workbenchMet
 import { openSessionEvents, type SessionEventsHandle } from '../lib/sessionEvents';
 import { useCommandScope, type Command } from '../lib/commands';
 import { signalChips } from '../lib/sessionState';
+import { sessionChromeKey } from '../lib/sessionsStore';
 import {
   clearMobileSessionNavigation,
   publishMobileSessionNavigation,
@@ -51,6 +53,12 @@ const router = useRouter();
 // The fleet cache is intentionally compact. A session page fetches the complete
 // resource on demand rather than pretending its summary is full detail.
 const ws = ref<Session | null>(null);
+const sessionChrome = inject(sessionChromeKey);
+watch([ws, () => route.params.id], ([session, id]) => {
+  if (!sessionChrome || !session || session.id !== id) return;
+  const { title, name, github } = session.branch;
+  sessionChrome.value = { id, branch: { title, name, github }, github_issue: session.github_issue };
+});
 const events = ref<WeaverEvent[]>([]);
 const error = ref('');
 
@@ -447,6 +455,9 @@ async function acknowledgeSessionAttention(): Promise<string> {
     await moveToSessionId(session);
     return '';
   }
+  // Read receipts and tag writes can wait on SQLite. Render the session as
+  // soon as its snapshot is available.
+  if (epoch === sessionLoadEpoch) ws.value = session;
   try {
     // The session id is also its default channel id. Opening the workbench is
     // the user's acknowledgement gesture for both legacy tags and channel
@@ -463,10 +474,7 @@ async function acknowledgeSessionAttention(): Promise<string> {
   // are derived state rather than dismissible tags; a later tag write raises
   // attention again through the normal event stream.
   const keys = [...new Set(signalChips(session).map((chip) => chip.key))];
-  if (!keys.length) {
-    if (epoch === sessionLoadEpoch) ws.value = session;
-    return '';
-  }
+  if (!keys.length) return '';
   const results = await Promise.allSettled(keys.map((key) => clearSessionTag(props.id, key)));
   // Re-read even after a partial failure: successful acknowledgements should
   // disappear, while any failed tag remains available for the existing manual

@@ -83,8 +83,9 @@ pub async fn run_server(cmd: ServerCmd) -> Result<()> {
 pub(crate) fn init_tracing() {
     use tracing_subscriber::prelude::*;
     use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("loom=info,weaver_core=info,tower_http=warn"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new("loom=info,weaver_core=info,tower_http=warn,sqlx::query=warn")
+    });
     // Registry-of-layers so the ring-buffer capture (the in-browser log viewer)
     // runs *alongside* the existing stdout output — `docker compose logs` is
     // unchanged; the buffer tees. The one `EnvFilter` gates both layers.

@@ -1365,7 +1365,7 @@ async fn launch_inner(
     let history = pull_history(web, trigger).await;
 
     // Reuse or relaunch: does a branch already exist for this thread?
-    let repo_root = crate::repo::resolve_clone(&state.db, repo, state.trigger.app())
+    let repo_root = crate::repo::resolve_clone(&state.db, repo, None, state.trigger.app())
         .await
         .map_err(|e| anyhow!("{e:?}"))?;
     let repo_root_str = repo_root.to_string_lossy().to_string();

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed, inject, onMounted, onUnmounted } from 'vue';
 import { useRoute } from 'vue-router';
 import { unmatchedAutomationRuns, unmatchedRunProjection } from '../lib/automationSessions';
 import {
@@ -10,7 +10,7 @@ import {
 } from '../lib/githubStatus';
 import { effectiveAttention } from '../lib/sessionState';
 import { fleetRoute } from '../lib/fleetLink';
-import { useFleet } from '../lib/sessionsStore';
+import { sessionChromeKey, useFleet } from '../lib/sessionsStore';
 import { useCommandRegistry } from '../lib/commands';
 import KeyHint from './KeyHint.vue';
 
@@ -22,15 +22,16 @@ import KeyHint from './KeyHint.vue';
 // that every durable health signal (for example a PR conflict) has disappeared).
 // Right: connection dot +
 // a ticking clock — the "is this thing live?" glance.
-const { sessions, runs, online, focusedSessionId, sessionById } = useFleet();
+const { sessions, archivedCounts, runs, online, focusedSessionId, findSessionChrome } = useFleet();
 const { chord: commandChord, hints: commandHints } = useCommandRegistry();
 const route = useRoute();
+const sessionChrome = inject(sessionChromeKey);
 const clock = ref('');
 
 // Automation sessions are ordinary fleet sessions now. Only failed launch
 // attempts without a session are counted separately as typed interventions.
 const live = computed(() => sessions.value.filter((s) => s.status !== 'archived'));
-const history = computed(() => sessions.value.filter((s) => s.status === 'archived'));
+const archivedCount = computed(() => archivedCounts.value?.all ?? 0);
 const needsMe = computed(
   () =>
     live.value.filter((s) => effectiveAttention(s).level !== 'ok').length +
@@ -46,7 +47,8 @@ const contextSession = computed(() => {
       : route.path === '/'
         ? focusedSessionId.value
         : '';
-  return id ? sessionById(id) : undefined;
+  if (!id) return undefined;
+  return findSessionChrome(id, sessionChrome?.value);
 });
 const github = computed(() => contextSession.value?.branch.github ?? null);
 const githubIssue = computed(() => contextSession.value?.github_issue ?? null);
@@ -109,12 +111,12 @@ onUnmounted(() => clearInterval(clockTimer));
         {{ live.length }} active session{{ live.length === 1 ? '' : 's' }}
       </router-link>
       <router-link
-        v-if="history.length"
+        v-if="archivedCount"
         to="/?history=true"
         class="whitespace-nowrap text-faint hover:text-fg"
         data-testid="status-bar-history"
       >
-        {{ history.length }} archived
+        {{ archivedCount }} archived
       </router-link>
       <router-link
         v-if="needsMe"

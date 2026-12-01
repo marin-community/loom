@@ -1226,6 +1226,33 @@ pub mod summary {
         pub type Output = SessionCatchupView;
     }
 
+    pub mod archived_counts {
+        use super::prelude::*;
+
+        /// Count visible archived sessions by creator scope without loading summaries.
+        #[operation(id = "sessions.summary.archived_counts", actor = User, scope = Global, risk = Read)]
+        pub struct Input {}
+
+        pub type Output = ArchivedSessionCounts;
+    }
+
+    pub mod archived_page {
+        use super::prelude::*;
+
+        /// Read a page of visible archived sessions. The service caps the page size at 100.
+        #[operation(id = "sessions.summary.archived_page", actor = User, scope = Global, risk = Read)]
+        pub struct Input {
+            pub offset: u32,
+            pub limit: u32,
+            #[operand(default = None)]
+            pub order: Option<ArchivedSessionOrder>,
+            #[operand(json, default = None)]
+            pub creator: Option<SessionCreatorFilter>,
+        }
+
+        pub type Output = Vec<SessionSummaryView>;
+    }
+
     pub mod list {
         use super::prelude::*;
 
@@ -1465,6 +1492,8 @@ static OPERATIONS: &[&OperationSpec] = &[
     context::SPEC,
     summary::get::SPEC,
     summary::list::SPEC,
+    summary::archived_counts::SPEC,
+    summary::archived_page::SPEC,
     list::SPEC,
     get::SPEC,
     launch::SPEC,

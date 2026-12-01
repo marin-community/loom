@@ -18,7 +18,7 @@ use loom::acp::{self, AcpLaunch, AcpPromptEffort, AcpPromptModel, NewOrLoad, Sse
 use loom::backend;
 use loom::session::{self as session_mod, NewSession};
 
-use crate::fixtures::{age_past_runtime_start_grace, branch_tag_value, TestServer};
+use crate::fixtures::{branch_tag_value, TestServer};
 use weaver_api::operations::sessions;
 
 fn editable_text(chat: &Value) -> Option<&str> {
@@ -3876,9 +3876,20 @@ async fn crash_recovery_replays_without_duplicates() {
         .unwrap()
         .unwrap();
 
-    // "Crash" the loom-side task; the relay + agent survive.
+    // Let the relay finish the turn while Loom is disconnected, so the
+    // replacement receives only replayed frames until the next prompt.
+    let mut relay = tapestry::Client::connect(&before.term_session)
+        .await
+        .unwrap();
+    let spool_before = relay.ping().await.unwrap().spooled;
     assert!(ts.state.acp.stop("acp-crash"), "a task was running");
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while relay.ping().await.unwrap().spooled <= spool_before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("relay spools the turn response while Loom is disconnected");
 
     // Re-attach: replay from the persisted cursor.
     acp::attach(&ts.state.acp_ctx(), "acp-crash")
@@ -3927,6 +3938,27 @@ async fn crash_recovery_replays_without_duplicates() {
         before.acp_ack_seq,
         after.acp_ack_seq
     );
+    assert_eq!(
+        after.last_activity_at, before.last_activity_at,
+        "replayed output preserves the idle clock"
+    );
+
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "say:fresh", "session": "acp-crash" }),
+        )
+        .await
+        .unwrap();
+    poll_chat(&ts, "acp-crash", Duration::from_secs(10), |blocks| {
+        count_kind(blocks, "turn_end") == 2
+    })
+    .await;
+    let fresh = session_mod::get(&ts.state.db, "acp-crash")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fresh.last_activity_at > after.last_activity_at);
 }
 
 /// Losing only Loom's relay subscription must not leave a session claiming it
@@ -6010,11 +6042,8 @@ async fn adopt_can_answer_a_permission_replayed_during_load() {
 
     assert!(ts.state.acp.stop(&id), "the original task was live");
     backend::kill_session_and_wait(&relay).await.unwrap();
-    age_past_runtime_start_grace(&ts.state.db, &id).await;
-    poll_view(&ts, &id, Duration::from_secs(15), |view| {
-        view["status"] == "orphaned"
-    })
-    .await;
+    // Stage the detached state so this test exercises adoption and replay.
+    assert!(session_mod::mark_orphaned(&ts.state.db, &id).await.unwrap());
 
     // Adoption remains in `session/load` until this response arrives. Drive it
     // through the public route concurrently, exactly as the dashboard does.
@@ -6111,12 +6140,8 @@ async fn adopt_reopens_via_load_without_duplicates() {
     assert!(ts.state.acp.stop(&id), "a task was running");
     backend::kill_session(&term_session).await.ok();
 
-    // The monitor notices the dead terminal and marks the row orphaned.
-    age_past_runtime_start_grace(&ts.state.db, &id).await;
-    poll_view(&ts, &id, Duration::from_secs(15), |v| {
-        v["status"] == "orphaned"
-    })
-    .await;
+    // Stage the detached state before exercising session/load.
+    assert!(session_mod::mark_orphaned(&ts.state.db, &id).await.unwrap());
 
     // Adopt: respawn + `session/load`. The replayed history dedups against the
     // existing journal, so the counts are unchanged (no duplicate blocks).

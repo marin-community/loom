@@ -8,7 +8,7 @@
 //! pane internally to hash for activity (last-activity) and orphan detection.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
@@ -21,7 +21,8 @@ use weaver_core::config as core_config;
 use weaver_core::BoxFut;
 
 const TICK: Duration = Duration::from_millis(1500);
-const RUNTIME_START_GRACE_SECS: i64 = 10;
+const RUNTIME_START_GRACE_SECS: i64 = 60;
+const RUNTIME_LOSS_GRACE: Duration = Duration::from_secs(60);
 
 /// The retention reaper runs at most once every this many monitor ticks
 /// (~90s at the 1.5s tick) — archiving is heavyweight next to the per-tick work.
@@ -38,6 +39,7 @@ pub fn run(state: AppState) -> BoxFut<'static, ()> {
 
 async fn run_inner(state: AppState) {
     let mut screen_hash: HashMap<String, u64> = HashMap::new();
+    let mut missing_since: HashMap<String, Instant> = HashMap::new();
     // The session ids the monitor has already announced `stale` for, so a
     // session that stays quiet is announced once (edge-detected), not every
     // tick. A session leaves the set the moment its activity advances; it is
@@ -121,6 +123,7 @@ async fn run_inner(state: AppState) {
             // runtime is the point, and watch staleness must not nag a
             // session the operator parked on purpose.
             if session_mod::is_suspended(&session.status) {
+                missing_since.remove(&session.id);
                 continue;
             }
 
@@ -137,19 +140,23 @@ async fn run_inner(state: AppState) {
                 .await;
             }
             if runtime_starting(&session.created_at, now) {
+                missing_since.remove(&session.id);
                 continue;
             }
-            if !backend::has_session(&session.term_session).await {
-                // An orphaned session is already marked; a suspended session's
-                // missing supervisor is deliberate dormancy, not loss.
-                if session.status == "orphaned" || session_mod::is_suspended(&session.status) {
-                    continue;
-                }
-                // A row mid-transition is owned by that operation: a
-                // suspending row's dead supervisor is its own teardown, and a
-                // waking or adopting row's is about to be respawned — none of
-                // them is loss, and marking here would race the commit.
-                if session.lifecycle_transition.is_some() {
+            let reachable = backend::has_session(&session.term_session).await;
+            // Wake, adopt, and suspend own the runtime while a transition is
+            // in progress. A new probe after the transition gets a fresh grace
+            // window even if the previous runtime was already unresponsive.
+            let can_mark_orphaned =
+                session.status != "orphaned" && session.lifecycle_transition.is_none();
+            let runtime_lost = if can_mark_orphaned {
+                observe_runtime(&mut missing_since, &session.id, reachable, Instant::now())
+            } else {
+                missing_since.remove(&session.id);
+                false
+            };
+            if !reachable {
+                if !runtime_lost {
                     continue;
                 }
                 match session_mod::mark_orphaned(&state.db, &session.id).await {
@@ -192,12 +199,19 @@ async fn run_inner(state: AppState) {
             // Hash the pane to detect activity and bump `last_activity_at`.
             // Inferred working→idle demotion is gone: liveness is all we can
             // know, and the agent reports the rest via `loom status`.
-            let screen = backend::capture(&session.term_session, 0)
-                .await
-                .unwrap_or_default();
+            let screen = match backend::capture(&session.term_session, 0).await {
+                Ok(screen) => screen,
+                Err(error) => {
+                    tracing::debug!(id = %session.id, %error, "terminal activity sample failed");
+                    continue;
+                }
+            };
             let h = hash(&normalize_screen(&screen));
-            if screen_hash.get(&session.id) != Some(&h) {
-                screen_hash.insert(session.id.clone(), h);
+            // The first successful capture after startup establishes a baseline.
+            if screen_hash
+                .insert(session.id.clone(), h)
+                .is_some_and(|previous| previous != h)
+            {
                 tracing::debug!(id = %session.id, "activity detected; touching session");
                 let _ = session_mod::touch(&state.db, &session.id).await;
             }
@@ -205,6 +219,7 @@ async fn run_inner(state: AppState) {
 
         screen_hash.retain(|k, _| alive.contains(k));
         stale_seen.retain(|k| alive.contains(k));
+        missing_since.retain(|k, _| alive.contains(k));
 
         // 3. Retention: suspend long-idle ordinary sessions (freeing their
         //    runtime's memory), then reap archived-tier TTLs — on a slower
@@ -558,6 +573,22 @@ fn parse_iso(ts: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
+// A probe timeout and a lost supervisor both read as unreachable. Require
+// sustained failure before labelling a live session detached under load.
+fn observe_runtime(
+    missing_since: &mut HashMap<String, Instant>,
+    session_id: &str,
+    reachable: bool,
+    now: Instant,
+) -> bool {
+    if reachable {
+        missing_since.remove(session_id);
+        return false;
+    }
+    let first_failure = missing_since.entry(session_id.to_string()).or_insert(now);
+    now.duration_since(*first_failure) >= RUNTIME_LOSS_GRACE
+}
+
 fn runtime_starting(created_at: &str, now: DateTime<Utc>) -> bool {
     parse_iso(created_at)
         .is_some_and(|created_at| (now - created_at).num_seconds() < RUNTIME_START_GRACE_SECS)
@@ -633,8 +664,12 @@ fn normalize_screen(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_stale, normalize_screen, runtime_starting, Session, SessionLiveness};
+    use super::{
+        is_stale, normalize_screen, observe_runtime, runtime_starting, Session, SessionLiveness,
+    };
     use chrono::{Duration, Utc};
+    use std::collections::HashMap;
+    use std::time::{Duration as StdDuration, Instant};
     use weaver_core::tags;
 
     /// A bare `Session` with the given `last_activity_at`; only the timestamps
@@ -725,11 +760,32 @@ mod tests {
         let now = Utc::now();
         let iso = |time: chrono::DateTime<Utc>| time.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-        let starting = session_with_activity(None, &iso(now - Duration::seconds(2)));
+        let starting = session_with_activity(None, &iso(now - Duration::seconds(59)));
         assert!(runtime_starting(&starting.created_at, now));
 
-        let missing = session_with_activity(None, &iso(now - Duration::seconds(11)));
+        let missing = session_with_activity(None, &iso(now - Duration::seconds(60)));
         assert!(!runtime_starting(&missing.created_at, now));
+    }
+
+    #[test]
+    fn transient_probe_failures_do_not_orphan_a_session() {
+        let start = Instant::now();
+        let mut missing = HashMap::new();
+        let mut probe = |reachable, seconds| {
+            observe_runtime(
+                &mut missing,
+                "session",
+                reachable,
+                start + StdDuration::from_secs(seconds),
+            )
+        };
+
+        assert!(!probe(false, 0));
+        assert!(!probe(false, 59));
+        assert!(!probe(true, 60));
+        assert!(!probe(false, 61));
+        assert!(!probe(false, 120));
+        assert!(probe(false, 121));
     }
 
     #[test]

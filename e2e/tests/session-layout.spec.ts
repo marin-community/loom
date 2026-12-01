@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { expect, test } from '../fixtures/weaver';
+import { expect, test, deferred } from '../fixtures/weaver';
 
 interface Group {
   id: string;
@@ -149,6 +149,39 @@ async function createFailedRun(baseUrl: string) {
 test.describe('durable session workbench', () => {
   test.afterEach(async ({ page }) => {
     await page.unrouteAll({ behavior: 'ignoreErrors' });
+  });
+
+  test('session rows render while automation runs are loading', async ({ page, weaver }) => {
+    const session = await weaver.seedSession({ goal: 'Show a session', name: 'visible-task' });
+    const { promise: pending, resolve: release } = deferred();
+    await page.route('**/api/runs/list', async (route) => {
+      await pending;
+      await route.continue();
+    });
+
+    try {
+      const runsRequest = page.waitForRequest('**/api/runs/list');
+      await page.goto(weaver.baseUrl);
+      expect((await runsRequest).postDataJSON()).toEqual({ scope: 'active', unmatched: true });
+      await expect(page.locator(`[data-session-id="${session.id}"]`)).toBeVisible();
+    } finally {
+      release();
+    }
+  });
+
+  test('loads automation history only on the history view', async ({ page, weaver }) => {
+    const session = await weaver.seedSession({ goal: 'Open detail', name: 'detail-task' });
+    const runsRequests: unknown[] = [];
+    page.on('request', (request) => {
+      if (request.url().endsWith('/api/runs/list')) runsRequests.push(request.postDataJSON());
+    });
+    await page.goto(`${weaver.baseUrl}/s/${session.id}`);
+    await expect(page.getByRole('heading', { name: 'detail-task' })).toBeVisible();
+    expect(runsRequests).toEqual([]);
+
+    const historyRequest = page.waitForRequest('**/api/runs/list');
+    await page.goto(`${weaver.baseUrl}/?history=true`);
+    expect((await historyRequest).postDataJSON()).toEqual({ scope: 'history', unmatched: true });
   });
 
   test('creator scope keeps mine and Ops while hiding other users', async ({ page, weaver }) => {
@@ -668,7 +701,21 @@ test.describe('durable session workbench', () => {
   }) => {
     const archiveSize = 1_200;
     weaver.seedArchivedSessions(archiveSize);
-    await page.goto(`${weaver.baseUrl}/?history=true`);
+    const fullArchiveRequests: unknown[] = [];
+    page.on('request', (request) => {
+      if (!request.url().endsWith('/api/sessions/summary/list')) return;
+      const body = request.postDataJSON();
+      if (body.archived && !body.q) fullArchiveRequests.push(body);
+    });
+    await page.goto(weaver.baseUrl);
+    await expect(page.getByTestId('history-view')).toContainText(/\s1200\s*$/);
+    await expect(page.getByTestId('status-bar-history')).toContainText(/\b1200\b/);
+
+    const firstPage = page.waitForResponse('**/api/sessions/summary/archived_page');
+    await page.getByTestId('history-view').click();
+    const response = await firstPage;
+    expect((await response.json()).length).toBeLessThan(archiveSize / 4);
+    expect(fullArchiveRequests).toEqual([]);
 
     const pager = page.getByRole('navigation', { name: 'Session pages' });
     const previous = pager.getByRole('button', { name: 'Previous' });
