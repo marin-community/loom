@@ -10,6 +10,7 @@ loom-store = { path = "../loom-store" }
 weaver-core = { path = "../weaver-core" }
 weaver-api = { path = "../weaver-api" }
 tapestry = { path = "../tapestry" }
+agent-client-protocol = { version = "5.6.1", features = ["process"] }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
