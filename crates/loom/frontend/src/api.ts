@@ -4,6 +4,7 @@ import {
   type OperationId,
   type OperationInput,
   type OperationOutput,
+  type RunListScope,
   type SessionCreatorFilter,
   type SessionSearchAttention,
   type SessionSearchStatus,
@@ -207,7 +208,7 @@ export const decidePermissionRequest = (
 
 /** Durable automation launch reservations, including failures that never
  *  produced a usable session. */
-export const listRuns = (scope: 'active' | 'history') => invokeOperation('runs.list', { scope });
+export const listRuns = (scope: RunListScope) => invokeOperation('runs.list', { scope });
 export const clearRuns = (ids: string[]) => invokeOperation('runs.clear', { ids });
 /** Archive a session (tear down runtime, keep history). `children` also
  * archives its live descendants; omitted follows the setting. */

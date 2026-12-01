@@ -18,11 +18,8 @@ const archivedSessions = ref<SessionSummary[]>([]);
 const archivedIds = computed(() => new Set(archivedSessions.value.map(({ id }) => id)));
 const sessions = computed(() => [...activeSessions.value, ...archivedSessions.value]);
 const runs = ref<AutomationRun[]>([]);
-const runHistory = ref<AutomationRun[]>([]);
 const layout = ref<SessionLayout | null>(null);
-const resourceErrors = ref<
-  Partial<Record<'sessions' | 'history' | 'runs' | 'runHistory' | 'layout', string>>
->({});
+const resourceErrors = ref<Partial<Record<'sessions' | 'history' | 'runs' | 'layout', string>>>({});
 // Last fetch reached the server? Drives the status bar's online dot; the cached
 // counts dim rather than vanish while the server is briefly unreachable.
 const online = ref(true);
@@ -84,20 +81,19 @@ async function refreshActive(): Promise<void> {
   return inflight;
 }
 
-function fleetResource(resource: 'history' | 'runs' | 'runHistory', request: () => Promise<void>) {
+function fleetResource(request: () => Promise<void>) {
   const loading = ref(false);
+  const error = ref('');
   let inflight: Promise<void> | null = null;
   function load(): Promise<void> {
     if (inflight) return inflight;
     loading.value = true;
     inflight = request()
       .then(() => {
-        const errors = { ...resourceErrors.value };
-        delete errors[resource];
-        resourceErrors.value = errors;
+        error.value = '';
       })
       .catch((cause) => {
-        resourceErrors.value = { ...resourceErrors.value, [resource]: (cause as Error).message };
+        error.value = (cause as Error).message;
       })
       .finally(() => {
         inflight = null;
@@ -105,11 +101,15 @@ function fleetResource(resource: 'history' | 'runs' | 'runHistory', request: () 
       });
     return inflight;
   }
-  return { loading, load };
+  return { loading, error, load };
 }
 
 let historyLoaded = false;
-const { loading: historyLoading, load: loadHistory } = fleetResource('history', async () => {
+const {
+  loading: historyLoading,
+  error: historyError,
+  load: loadHistory,
+} = fleetResource(async () => {
   archivedSessions.value = await listSessionSummaries({
     archived: true,
     archivedOnly: true,
@@ -117,15 +117,22 @@ const { loading: historyLoading, load: loadHistory } = fleetResource('history', 
   });
   historyLoaded = true;
 });
-const { load: loadRuns } = fleetResource('runs', async () => {
+const { error: runsError, load: loadRuns } = fleetResource(async () => {
   runs.value = await listRuns('active');
 });
-const { loading: runHistoryLoading, load: loadRunHistory } = fleetResource(
-  'runHistory',
-  async () => {
-    runHistory.value = await listRuns('history');
-  },
-);
+const fleetErrors = computed(() => ({
+  ...resourceErrors.value,
+  ...(historyError.value ? { history: historyError.value } : {}),
+  ...(runsError.value ? { runs: runsError.value } : {}),
+}));
+
+export function useRunHistory() {
+  const runs = ref<AutomationRun[]>([]);
+  const { loading, error, load } = fleetResource(async () => {
+    runs.value = await listRuns('history');
+  });
+  return { runs, loading, error, load };
+}
 
 // Explicit mutations refresh the history snapshot too; the background timer
 // below intentionally stays on the active projection.
@@ -174,12 +181,9 @@ export function useFleet() {
     archivedSessions,
     historyLoading,
     runs,
-    runHistory,
-    runHistoryLoading,
-    loadRunHistory,
     loadRuns,
     layout,
-    resourceErrors,
+    resourceErrors: fleetErrors,
     online,
     focusedSessionId,
     focusSession,

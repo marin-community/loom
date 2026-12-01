@@ -49,7 +49,7 @@ import {
   preferenceSnapshot,
   type FilterPreferenceKey,
 } from '../lib/fleetLink';
-import { useFleet } from '../lib/sessionsStore';
+import { useFleet, useRunHistory } from '../lib/sessionsStore';
 import { beginSessionOpen, recordSessionListReturn } from '../lib/workbenchMetrics';
 import { useCommandScope, type Command } from '../lib/commands';
 
@@ -63,16 +63,23 @@ const {
   archivedSessions: historySessions,
   historyLoading,
   runs,
-  runHistory,
-  runHistoryLoading,
-  loadRunHistory,
   loadRuns,
   layout,
-  resourceErrors,
+  resourceErrors: fleetErrors,
   refresh,
   loadHistory,
   focusSession,
 } = useFleet();
+const {
+  runs: runHistory,
+  loading: runHistoryLoading,
+  error: runHistoryError,
+  load: loadRunHistory,
+} = useRunHistory();
+const resourceErrors = computed(() => ({
+  ...fleetErrors.value,
+  ...(runHistoryError.value ? { runHistory: runHistoryError.value } : {}),
+}));
 
 type WorkbenchView = 'space' | 'attention' | 'all' | 'history';
 type SessionSort = 'manual' | 'name' | 'activity' | 'created';
