@@ -262,7 +262,7 @@ async fn handle_trigger(
     // `--all`, so a PR's head lands as `origin/<ref>`), then resolve the branch
     // this trigger targets: a PR works on its own head branch so the agent's
     // commits land on the PR; an issue gets a stable `weaver/issue-<n>`.
-    let repo_root = match repo::resolve_clone(&st.db, &slug.slug(), st.trigger.app()).await {
+    let repo_root = match repo::resolve_clone(&st.db, &slug.slug(), None, st.trigger.app()).await {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(repo = %slug.slug(), error = ?e, "github webhook: clone/allowlist rejected");

@@ -201,6 +201,11 @@ pub async fn remote_url(dir: &Path, name: &str) -> Result<String> {
 
 /// Whether `rev` resolves to a commit in this repo.
 pub async fn revision_exists(dir: &Path, rev: &str) -> bool {
+    resolve_commit(dir, rev).await.is_ok()
+}
+
+/// Resolve a local revision to its full commit ID.
+pub async fn resolve_commit(dir: &Path, rev: &str) -> Result<String> {
     git(
         dir,
         &[
@@ -211,7 +216,6 @@ pub async fn revision_exists(dir: &Path, rev: &str) -> bool {
         ],
     )
     .await
-    .is_ok()
 }
 
 pub fn missing_revision_message(dir: &Path, rev: &str) -> String {

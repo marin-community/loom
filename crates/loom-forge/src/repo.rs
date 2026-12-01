@@ -284,7 +284,8 @@ pub async fn registered_path(db: &Db, input: &str) -> std::result::Result<PathBu
 /// Resolve a managed-repo reference to its on-disk clone, ensuring it is present.
 /// `input` is a slug or URL; it is parsed strictly (traversal rejected), looked
 /// up in the registered allowlist (an unregistered repo is refused — the trigger
-/// boundary), then cloned-if-absent / fetched. Returns the managed checkout path.
+/// boundary), then cloned if absent or fetched. A local full commit matching
+/// `pinned_base` lets an existing checkout be reused without refreshing refs.
 ///
 /// `app` (when the GitHub App is configured and installed on the repo) mints a
 /// short-lived installation token for the clone/fetch — least-privilege, in
@@ -293,6 +294,7 @@ pub async fn registered_path(db: &Db, input: &str) -> std::result::Result<PathBu
 pub async fn resolve_clone(
     db: &Db,
     input: &str,
+    pinned_base: Option<&str>,
     app: Option<&crate::github_app::GithubApp>,
 ) -> std::result::Result<PathBuf, ResolveError> {
     tracing::debug!(input, "resolving managed repo clone");
@@ -310,6 +312,20 @@ pub async fn resolve_clone(
             )?),
             None => None,
         };
+    // A full commit ID is immutable. Branches, tags, and abbreviations still
+    // need fresh remote refs, as does a commit that this clone doesn't have.
+    if let Some(base) = pinned_base.filter(|base| {
+        matches!(base.len(), 40 | 64) && base.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        if dest.join(".git").exists()
+            && git::resolve_commit(&dest, base)
+                .await
+                .is_ok_and(|commit| commit.eq_ignore_ascii_case(base))
+        {
+            tracing::debug!(repo = %slug_str, "using managed clone with pinned commit");
+            return Ok(dest);
+        }
+    }
     tracing::info!(repo = %slug_str, dest = %dest.display(), authenticated = token.is_some(), "acquiring managed repo clone");
     git::clone(&registered.remote_url, &dest, token.as_deref())
         .await
@@ -477,12 +493,12 @@ mod tests {
 
         // Unregistered → BadRequest, no clone attempted.
         assert!(matches!(
-            resolve_clone(&db, "ghost/repo", None).await,
+            resolve_clone(&db, "ghost/repo", None, None).await,
             Err(ResolveError::BadRequest(_))
         ));
         // Traversal → BadRequest before any lookup.
         assert!(matches!(
-            resolve_clone(&db, "../etc", None).await,
+            resolve_clone(&db, "../etc", None, None).await,
             Err(ResolveError::BadRequest(_))
         ));
 
@@ -521,14 +537,32 @@ mod tests {
         .await
         .unwrap();
 
-        let path = resolve_clone(&db, "acme/widgets", None).await.unwrap();
+        let path = resolve_clone(&db, "acme/widgets", None, None)
+            .await
+            .unwrap();
         assert_eq!(path, dest);
         assert!(
             dest.join(".git").exists(),
             "repo was cloned to the managed path"
         );
         // Idempotent: a second resolve fetches into the existing clone.
-        resolve_clone(&db, "acme/widgets", None).await.unwrap();
+        resolve_clone(&db, "acme/widgets", None, None)
+            .await
+            .unwrap();
+        let base = git::resolve_commit(&dest, "HEAD").await.unwrap();
+        std::fs::rename(&bare_path, bare.path().join("offline.git")).unwrap();
+        assert_eq!(
+            resolve_clone(&db, "acme/widgets", Some(&base), None)
+                .await
+                .unwrap(),
+            dest
+        );
+        for base in ["main", "1111111111111111111111111111111111111111"] {
+            assert!(matches!(
+                resolve_clone(&db, "acme/widgets", Some(base), None).await,
+                Err(ResolveError::Clone(_))
+            ));
+        }
     }
 
     /// An unconfigured GitHub App (`Some(&app)`, but no App id/key stored) can't
@@ -571,7 +605,7 @@ mod tests {
         .unwrap();
 
         let app = crate::github_app::GithubApp::new(db.clone());
-        let error = resolve_clone(&db, "acme/gizmos", Some(&app))
+        let error = resolve_clone(&db, "acme/gizmos", None, Some(&app))
             .await
             .unwrap_err();
         let ResolveError::Clone(message) = error else {

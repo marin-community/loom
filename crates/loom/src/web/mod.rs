@@ -133,6 +133,7 @@ pub(crate) use scope::{require_branch_access, require_repo_access, require_sessi
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::HttpBody as _,
@@ -719,7 +720,22 @@ async fn request_context_span(request: Request<axum::body::Body>, next: Next) ->
         method = %request.method(),
         path = %request.uri().path(),
     );
-    next.run(request).instrument(span).await
+    let is_api = request.uri().path().starts_with("/api/");
+    async move {
+        let start = Instant::now();
+        let response = next.run(request).await;
+        let elapsed = start.elapsed();
+        if is_api && elapsed >= Duration::from_millis(500) {
+            tracing::warn!(
+                status = response.status().as_u16(),
+                elapsed_ms = elapsed.as_millis(),
+                "slow API request"
+            );
+        }
+        response
+    }
+    .instrument(span)
+    .await
 }
 
 // ---------------------------------------------------------------------------
