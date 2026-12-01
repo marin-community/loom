@@ -615,7 +615,8 @@ async fn create_inner(
     // built-in ACP adapters preflight account-specific selectors before we
     // create a worktree. Custom adapters own their launch behavior.
     if protocol == "acp"
-        && BuiltinAgentKind::parse(&runtime).is_some_and(|kind| !kind.validates_acp_on_start())
+        && BuiltinAgentKind::parse(&runtime)
+            .is_some_and(|kind| !kind.validates_acp_selectors_in_session())
     {
         let mut validation_launch = agent::build_acp_launch(
             &st.db,

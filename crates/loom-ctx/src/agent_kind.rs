@@ -49,7 +49,7 @@ impl BuiltinAgentKind {
     }
 
     /// Whether ordinary launches validate selectors in the durable ACP session.
-    pub fn validates_acp_on_start(self) -> bool {
+    pub fn validates_acp_selectors_in_session(self) -> bool {
         matches!(self, Self::Claude | Self::Codex)
     }
 }

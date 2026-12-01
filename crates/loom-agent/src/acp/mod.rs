@@ -177,7 +177,7 @@ impl AcpLaunch {
     fn validates_selectors_in_session(&self) -> bool {
         matches!(self.new_or_load, NewOrLoad::New { .. })
             && BuiltinAgentKind::parse(&self.harness)
-                .is_some_and(BuiltinAgentKind::validates_acp_on_start)
+                .is_some_and(BuiltinAgentKind::validates_acp_selectors_in_session)
     }
 }
 

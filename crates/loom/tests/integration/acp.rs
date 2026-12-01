@@ -4873,8 +4873,9 @@ async fn claude_and_codex_report_selector_errors_from_the_real_session() {
         let status = response.status();
         let body: Value = response.json().await.unwrap();
         assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY, "{agent}: {body}");
+        let error = body["error"].as_str().unwrap();
         assert!(
-            body["error"].as_str().unwrap().contains(rejected_selector),
+            error.contains(rejected_selector) && error.contains("not available"),
             "{body}"
         );
         let id = body["session_id"].as_str().unwrap();
