@@ -591,17 +591,39 @@ fn github_request_error(action: &str, error: anyhow::Error) -> AppError {
 /// the agent (resuming the prior Claude conversation with `--continue`, exactly as
 /// [`adopt`] does). The session rejoins the active fleet.
 async fn recover(st: &AppState, session: &Session, _branch: &Branch) -> Result<(), AppError> {
-    let _source_permit = st.launch_gate.acquire_session(&session.id).await;
+    // Recovery publishes an `adopting` marker, so it runs in a server-owned task
+    // like adopt: dropping the request must not strand a marker this process
+    // can no longer distinguish from live work.
+    let st = st.clone();
+    let session_id = session.id.clone();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    weaver_core::spawn_boxed(Box::pin(async move {
+        let result = recover_locked(&st, &session_id).await;
+        let _ = result_tx.send(result);
+    }));
+    result_rx.await.map_err(|_| {
+        AppError::internal(
+            format!(
+                "Could not finish recovering session {}. Its branch and conversation are safe; retry in a moment.",
+                session.id
+            ),
+            anyhow::anyhow!("recover task stopped before reporting its result"),
+        )
+    })?
+}
+
+async fn recover_locked(st: &AppState, session_id: &str) -> Result<(), AppError> {
+    let _source_permit = st.launch_gate.acquire_session(session_id).await;
     let _lifecycle = crate::runtime::LIFECYCLE_LOCK.lock().await;
     let Some((current_session, current_branch)) =
-        session_mod::with_branch(&st.db, &session.id).await?
+        session_mod::with_branch(&st.db, session_id).await?
     else {
         return Err(AppError::not_found("session"));
     };
     let session = &current_session;
     let branch = &current_branch;
     tracing::info!(session = %session.id, branch = %branch.id, "recovering archived session");
-    let refreshed = crate::lifecycle::release_abandoned_transition(&st.db, session).await?;
+    let refreshed = crate::lifecycle::release_abandoned_transition_locked(&st.db, session).await?;
     let session = &refreshed;
     require_no_transition(session)?;
     if session.status != "archived" {

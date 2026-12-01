@@ -296,11 +296,10 @@ async fn stop_session(state: &AppState, id: &str) -> Result<()> {
     let Some((session, branch)) = crate::session::with_branch(&state.db, id).await? else {
         return crate::backend::kill_session_and_wait(&format!("weaver-{id}")).await;
     };
-    let session = if session.lifecycle_transition.as_deref() == Some("finishing") {
-        crate::lifecycle::release_abandoned_transition(&state.db, &session).await?
-    } else {
-        session
-    };
+    // Holding the lifecycle lock, any marker still on the row is abandoned —
+    // including one this process left behind when its operation was dropped.
+    let session =
+        crate::lifecycle::release_abandoned_transition_locked(&state.db, &session).await?;
     crate::lifecycle::require_no_transition(&session)?;
     if session.status == "archived" {
         return crate::backend::kill_session_and_wait(&session.term_session).await;
