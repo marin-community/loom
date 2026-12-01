@@ -1,4 +1,4 @@
-import { test, expect } from '../fixtures/weaver';
+import { test, expect, deferred } from '../fixtures/weaver';
 
 test.describe('session detail view', () => {
   test('renders while a channel acknowledgement is pending and tolerates its failure', async ({ page, weaver }) => {
@@ -6,10 +6,7 @@ test.describe('session detail view', () => {
       goal: 'Keep working',
       name: 'ack-failure',
     });
-    let release = () => {};
-    const pending = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const { promise: pending, resolve: release } = deferred();
     await page.route('**/api/channels/read_marker/set', async (route) => {
       const operands = route.request().postDataJSON() as { channel?: string };
       if (operands?.channel !== session.id) return route.fallback();

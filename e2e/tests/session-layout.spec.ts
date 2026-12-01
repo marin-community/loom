@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { expect, test } from '../fixtures/weaver';
+import { expect, test, deferred } from '../fixtures/weaver';
 
 interface Group {
   id: string;
@@ -153,10 +153,7 @@ test.describe('durable session workbench', () => {
 
   test('session rows render while automation runs are loading', async ({ page, weaver }) => {
     const session = await weaver.seedSession({ goal: 'Show a session', name: 'visible-task' });
-    let release = () => {};
-    const pending = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const { promise: pending, resolve: release } = deferred();
     await page.route('**/api/runs/list', async (route) => {
       await pending;
       await route.continue();

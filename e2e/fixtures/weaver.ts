@@ -11,6 +11,14 @@ const LOOM_BINARY = join(CARGO_TARGET_DIR, 'debug', 'loom');
 const FRONTEND_DIR = join(WEAVER_ROOT, 'crates', 'loom', 'frontend');
 const DIST_INDEX = join(WEAVER_ROOT, 'crates', 'loom', 'static', 'dist', 'index.html');
 
+export function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 /** One (key, value) annotation on a branch. The well-known loud keys are
  *  `attention` (the agent) and `triage` (a watch / `manual`); any other
  *  key is a quiet pill. Absence is the calm state — there is no `ok` tag. */
