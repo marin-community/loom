@@ -442,7 +442,7 @@ pub(crate) async fn session_view(
         last_activity_at: session
             .last_activity_at
             .clone()
-            .unwrap_or_else(|| branch.updated_at.clone()),
+            .unwrap_or_else(|| session.created_at.clone()),
         created_at: session.created_at.clone(),
         updated_at: branch.updated_at.clone(),
         title_generation,
@@ -511,7 +511,7 @@ pub(crate) async fn session_summary_view(
         last_activity_at: session
             .last_activity_at
             .clone()
-            .unwrap_or_else(|| branch.updated_at.clone()),
+            .unwrap_or_else(|| session.created_at.clone()),
         created_at: session.created_at.clone(),
         parent_id: session.parent_branch_id.clone(),
         parent_session_id: session.parent_session_id.clone(),

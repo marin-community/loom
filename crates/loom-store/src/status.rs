@@ -45,7 +45,13 @@ pub fn promote_lifecycle<'a>(
     session: &'a Session,
     kind: &'a str,
 ) -> BoxFut<'a, Option<i64>> {
-    Box::pin(promote_lifecycle_inner(db, bus, session, kind))
+    Box::pin(promote_lifecycle_inner(
+        db,
+        bus,
+        session,
+        kind,
+        Some(now_iso()),
+    ))
 }
 
 async fn promote_lifecycle_inner(
@@ -53,6 +59,7 @@ async fn promote_lifecycle_inner(
     bus: &EventBus,
     session: &Session,
     kind: &str,
+    activity_at: Option<String>,
 ) -> Option<i64> {
     let mutations = lifecycle_mutations(kind)?;
     let branch_id = session.branch_id.as_str();
@@ -74,7 +81,7 @@ async fn promote_lifecycle_inner(
     let promoted = match sqlx::query_scalar::<_, i64>(
         "UPDATE sessions
          SET status = 'running',
-             last_activity_at = ?,
+             last_activity_at = COALESCE(?, last_activity_at),
              turn_count = turn_count + ?,
              mutation_revision = mutation_revision + 1
          WHERE id = ?
@@ -83,7 +90,7 @@ async fn promote_lifecycle_inner(
            AND status IN ('created', 'running', 'orphaned')
          RETURNING turn_count",
     )
-    .bind(now_iso())
+    .bind(activity_at)
     .bind(increment)
     .bind(&session.id)
     .bind(session.mutation_revision)
@@ -239,7 +246,10 @@ pub async fn record_acp_lifecycle(db: &Db, bus: &EventBus, session_id: &str, kin
     {
         tracing::warn!(session = %session_id, error = %e, "acp lifecycle: hook audit write failed");
     }
-    let _ = promote_lifecycle(db, bus, &session, kind).await;
+    // Reattached relays can replay a turn end. Live frames already update the
+    // clock, and only starting a new turn needs another activity stamp here.
+    let activity_at = (kind == "working").then(now_iso);
+    let _ = promote_lifecycle_inner(db, bus, &session, kind, activity_at).await;
 }
 
 /// Detach an ACP session whose driver stopped unexpectedly and leave durable,

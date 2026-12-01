@@ -3876,9 +3876,20 @@ async fn crash_recovery_replays_without_duplicates() {
         .unwrap()
         .unwrap();
 
-    // "Crash" the loom-side task; the relay + agent survive.
+    // Let the relay finish the turn while Loom is disconnected, so the
+    // replacement receives only replayed frames until the next prompt.
+    let mut relay = tapestry::Client::connect(&before.term_session)
+        .await
+        .unwrap();
+    let spool_before = relay.ping().await.unwrap().spooled;
     assert!(ts.state.acp.stop("acp-crash"), "a task was running");
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while relay.ping().await.unwrap().spooled <= spool_before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("relay spools the turn response while Loom is disconnected");
 
     // Re-attach: replay from the persisted cursor.
     acp::attach(&ts.state.acp_ctx(), "acp-crash")
@@ -3927,6 +3938,27 @@ async fn crash_recovery_replays_without_duplicates() {
         before.acp_ack_seq,
         after.acp_ack_seq
     );
+    assert_eq!(
+        after.last_activity_at, before.last_activity_at,
+        "replayed output preserves the idle clock"
+    );
+
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "say:fresh", "session": "acp-crash" }),
+        )
+        .await
+        .unwrap();
+    poll_chat(&ts, "acp-crash", Duration::from_secs(10), |blocks| {
+        count_kind(blocks, "turn_end") == 2
+    })
+    .await;
+    let fresh = session_mod::get(&ts.state.db, "acp-crash")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fresh.last_activity_at > after.last_activity_at);
 }
 
 /// Losing only Loom's relay subscription must not leave a session claiming it

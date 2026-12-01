@@ -1486,7 +1486,10 @@ pub async fn attach(state: &AcpCtx, session_id: &str) -> Result<()> {
     // driver the relay had, and the evicted task must already be fenced out of
     // the row by the time its stream ends.
     let driver_epoch = session::claim_acp_driver(&state.db, session_id).await?;
-    let stream = crate::backend::subscribe_relay(&relay_name, cursor).await?;
+    // Frames already spooled before attachment are needed for journal recovery.
+    let mut relay = tapestry::Client::connect(&relay_name).await?;
+    let replay_through = relay.ping().await?.spooled;
+    let stream = relay.subscribe(cursor).await?;
 
     let (events_tx, _) = broadcast::channel(256);
     let mut task = Task::recover(
@@ -1499,6 +1502,7 @@ pub async fn attach(state: &AcpCtx, session_id: &str) -> Result<()> {
     )
     .await?;
     task.driver_epoch = driver_epoch;
+    task.activity_replay_through = replay_through;
 
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     task.generation = state.acp.register(
@@ -1906,6 +1910,7 @@ struct Task {
     journal_failed: bool,
     /// When this task last stamped `last_activity_at`. See [`Task::touch_activity`].
     last_activity_touch: Option<Instant>,
+    activity_replay_through: u64,
 }
 
 impl Task {
@@ -2011,6 +2016,7 @@ impl Task {
             acked: 0,
             journal_failed: false,
             last_activity_touch: None,
+            activity_replay_through: 0,
         })
     }
 
@@ -2142,6 +2148,7 @@ impl Task {
             acked: session.acp_ack_seq.max(0) as u64,
             journal_failed: false,
             last_activity_touch: None,
+            activity_replay_through: 0,
         })
     }
 
@@ -2611,7 +2618,7 @@ impl Task {
                 ev = self.stream.recv() => match ev {
                     Some(RelayEvent::Frame { seq, payload }) => {
                         self.highest_seq = seq;
-                        self.touch_activity().await;
+                        self.touch_activity(seq).await;
                         match serde_json::from_slice::<Incoming>(&payload) {
                             Ok(inc) => self.dispatch_frame(seq, inc).await,
                             Err(e) => tracing::warn!(session = %self.session_id, error = %e, "unparseable acp frame"),
@@ -2736,11 +2743,11 @@ impl Task {
     /// throttled to [`ACTIVITY_TOUCH_INTERVAL`].
     ///
     /// Turn boundaries are too coarse a signal — a turn can run for hours —
-    /// so this stamps on frame receipt instead; a wedged turn still goes
-    /// stale. A `session/load` replay is excluded since re-streamed history
-    /// isn't new activity.
-    async fn touch_activity(&mut self) {
-        if self.suppress_journal {
+    /// so this stamps on live frame receipt instead; a wedged turn still goes
+    /// stale. Both relay backlog and `session/load` replay preserve the activity
+    /// timestamp.
+    async fn touch_activity(&mut self, seq: u64) {
+        if seq <= self.activity_replay_through || self.suppress_journal {
             return;
         }
         let now = Instant::now();
@@ -4168,7 +4175,7 @@ impl Task {
                 event = self.stream.recv() => match event {
                     Some(RelayEvent::Frame { seq, payload }) => {
                         self.highest_seq = seq;
-                        self.touch_activity().await;
+                        self.touch_activity(seq).await;
                         if let Ok(inc) = serde_json::from_slice::<Incoming>(&payload) {
                             let target = inc.kind() == IncomingKind::Response
                                 && inc.id.as_ref().and_then(Value::as_u64) == Some(want);
