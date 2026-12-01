@@ -22,7 +22,7 @@ import KeyHint from './KeyHint.vue';
 // that every durable health signal (for example a PR conflict) has disappeared).
 // Right: connection dot +
 // a ticking clock — the "is this thing live?" glance.
-const { sessions, archivedCounts, runs, online, focusedSessionId, sessionById } = useFleet();
+const { sessions, archivedCounts, runs, online, focusedSessionId, findSessionChrome } = useFleet();
 const { chord: commandChord, hints: commandHints } = useCommandRegistry();
 const route = useRoute();
 const sessionChrome = inject(sessionChromeKey);
@@ -48,7 +48,7 @@ const contextSession = computed(() => {
         ? focusedSessionId.value
         : '';
   if (!id) return undefined;
-  return sessionById(id) ?? (sessionChrome?.value?.id === id ? sessionChrome.value : undefined);
+  return findSessionChrome(id, sessionChrome?.value);
 });
 const github = computed(() => contextSession.value?.branch.github ?? null);
 const githubIssue = computed(() => contextSession.value?.github_issue ?? null);

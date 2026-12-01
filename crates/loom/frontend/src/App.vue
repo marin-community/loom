@@ -32,10 +32,10 @@ const authed = computed(() => me.authenticated);
 // view paints from cache the instant it mounts (no empty-state flash, no
 // refetch round-trip) and there is exactly one request per tick. Start it once
 // authenticated; stop on sign-out so the login screen never polls.
-const { startFleetPoll, sessionById } = useFleet();
+const { startFleetPoll, findSessionChrome } = useFleet();
 const route = useRoute();
 const router = useRouter();
-const onSessionWorkbench = () =>
+const onActiveSessionList = () =>
   route.matched.length > 0 && route.path === '/' && route.query.history !== 'true';
 
 // The fleet-link snapshot (lib/fleetLink) primes alongside: the shell's
@@ -46,7 +46,7 @@ watch(
   authed,
   (ok, _, onCleanup) => {
     if (ok) {
-      onCleanup(startFleetPoll(onSessionWorkbench));
+      onCleanup(startFleetPoll(onActiveSessionList));
       primeFleetLink();
     } else {
       clearFleetLink();
@@ -130,8 +130,7 @@ const docTitle = computed(() => {
   const id = route.params.id;
   if (typeof route.params.path === 'string') return withSection(route.params.path);
   if (typeof id === 'string' && route.path.startsWith(`/s/${id}`)) {
-    const session =
-      sessionById(id) ?? (sessionChrome.value?.id === id ? sessionChrome.value : null);
+    const session = findSessionChrome(id, sessionChrome.value);
     return withSection(session?.branch.title || session?.branch.name);
   }
   return withSection(route.meta.title as string | undefined);

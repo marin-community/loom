@@ -133,8 +133,14 @@ export type SessionChrome = Pick<Session, 'id' | 'github_issue'> & {
 
 export const sessionChromeKey: InjectionKey<Ref<SessionChrome | null>> = Symbol('session chrome');
 
-function sessionById(id: string): SessionSummary | undefined {
-  return activeSessions.value.find((s) => s.id === id);
+function findSessionChrome(
+  id: string,
+  detail: SessionChrome | null | undefined,
+): SessionChrome | undefined {
+  return (
+    activeSessions.value.find((session) => session.id === id) ??
+    (detail?.id === id ? detail : undefined)
+  );
 }
 
 function focusSession(id: string): void {
@@ -179,7 +185,7 @@ export function useFleet() {
     focusedSessionId,
     focusSession,
     refresh,
-    sessionById,
+    findSessionChrome,
     startFleetPoll,
   };
 }
