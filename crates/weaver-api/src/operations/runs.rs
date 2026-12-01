@@ -75,6 +75,9 @@ pub mod list {
         /// Restrict the list to active or historical runs. Omitted lists all.
         #[operand(default = None)]
         pub scope: Option<RunListScope>,
+        /// Return only reservations without a visible session.
+        #[operand(default = false)]
+        pub unmatched: bool,
     }
 
     pub type Output = Vec<RunView>;

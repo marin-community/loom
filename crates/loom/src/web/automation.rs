@@ -549,7 +549,7 @@ pub(super) async fn list_runs(
     context: OperationContext,
     input: run_operations::list::Input,
 ) -> ApiResult<Vec<RunView>> {
-    Ok(crate::runs::list_views(&context.state.db, input.scope).await?)
+    Ok(crate::runs::list_views(&context.state.db, input.scope, input.unmatched).await?)
 }
 
 /// `runs.get`, same constraint as `runs.list`: only `Grant::Admin`/

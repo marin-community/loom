@@ -1,5 +1,6 @@
 import {
   OPERATION_ROUTES,
+  type ArchivedSessionOrder,
   type CommentTarget,
   type OperationId,
   type OperationInput,
@@ -155,6 +156,18 @@ export const listSessionSummaries = (
     { signal },
   );
 
+export const getArchivedSessionCounts = () =>
+  invokeOperation('sessions.summary.archived_counts', {});
+
+export const listArchivedSessionPage = (
+  offset: number,
+  limit: number,
+  order: ArchivedSessionOrder,
+  creator: SessionCreatorFilter | null,
+  signal: AbortSignal,
+) =>
+  invokeOperation('sessions.summary.archived_page', { offset, limit, order, creator }, { signal });
+
 export const getSession = (id: string) => invokeOperation('sessions.get', { session: id });
 
 export const getSessionConversation = (id: string) =>
@@ -208,7 +221,8 @@ export const decidePermissionRequest = (
 
 /** Durable automation launch reservations, including failures that never
  *  produced a usable session. */
-export const listRuns = (scope: RunListScope) => invokeOperation('runs.list', { scope });
+export const listRuns = (scope: RunListScope) =>
+  invokeOperation('runs.list', { scope, unmatched: true });
 export const clearRuns = (ids: string[]) => invokeOperation('runs.clear', { ids });
 /** Archive a session (tear down runtime, keep history). `children` also
  * archives its live descendants; omitted follows the setting. */

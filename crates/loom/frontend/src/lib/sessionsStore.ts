@@ -1,7 +1,8 @@
 import { computed, ref, watch } from 'vue';
-import { getSessionLayout, listRuns, listSessionSummaries } from '../api';
+import { getArchivedSessionCounts, getSessionLayout, listRuns, listSessionSummaries } from '../api';
 import { openTopic } from './eventStream';
-import type { AutomationRun, SessionLayout, SessionSummary } from '../types';
+import type { ArchivedSessionCounts } from '../api/generated';
+import type { AutomationRun, Session, SessionLayout, SessionSummary } from '../types';
 
 // One shared snapshot of the fleet. The session list, the status bar, and the
 // detail-page tab title all read from here instead of each polling the fleet on
@@ -14,9 +15,7 @@ import type { AutomationRun, SessionLayout, SessionSummary } from '../types';
 // the view is a projection of REST state, never a separate browser-local truth.
 
 const activeSessions = ref<SessionSummary[]>([]);
-const archivedSessions = ref<SessionSummary[]>([]);
-const archivedIds = computed(() => new Set(archivedSessions.value.map(({ id }) => id)));
-const sessions = computed(() => [...activeSessions.value, ...archivedSessions.value]);
+const archivedCounts = ref<ArchivedSessionCounts | null>(null);
 const runs = ref<AutomationRun[]>([]);
 const layout = ref<SessionLayout | null>(null);
 const resourceErrors = ref<Partial<Record<'sessions' | 'history' | 'runs' | 'layout', string>>>({});
@@ -31,14 +30,8 @@ const focusedSessionId = ref('');
 let inflight: Promise<void> | null = null;
 let refreshRequested = false;
 
-// Pull the compact active fleet only. Archived history is both much larger and
-// operationally cold, so it never rides the three-second tick: it is fetched
-// once when the poll starts — the History badge and the status bar's archived
-// count are visible before the view is ever opened — after explicit mutations,
-// and whenever the active snapshot shows a session crossing the live/archived
-// boundary, so background archives and recoveries are picked up too. Concurrent
-// callers coalesce onto one in-flight loop. A request arriving while a snapshot
-// is loading marks the loop dirty and guarantees one trailing fetch.
+// Coalesce fleet refreshes. A request arriving mid-refresh queues one more
+// snapshot so mutations made during the read still reach the view.
 async function refreshActive(): Promise<void> {
   refreshRequested = true;
   if (inflight) return inflight;
@@ -47,11 +40,11 @@ async function refreshActive(): Promise<void> {
       refreshRequested = false;
       const requests = [
         listSessionSummaries({ automation: true }).then((next) => {
-          const nextIds = new Set(next.map((session) => session.id));
-          const leftTheFleet = activeSessions.value.some((session) => !nextIds.has(session.id));
-          const returnedFromHistory = next.some((session) => archivedIds.value.has(session.id));
+          const previousIds = new Set(activeSessions.value.map(({ id }) => id));
           activeSessions.value = next;
-          if (leftTheFleet || returnedFromHistory) void loadHistory();
+          if (previousIds.size !== next.length || next.some(({ id }) => !previousIds.has(id))) {
+            void loadArchivedCounts();
+          }
         }),
         getSessionLayout().then((next) => {
           layout.value = next;
@@ -104,18 +97,8 @@ function fleetResource(request: () => Promise<void>) {
   return { loading, error, load };
 }
 
-let historyLoaded = false;
-const {
-  loading: historyLoading,
-  error: historyError,
-  load: loadHistory,
-} = fleetResource(async () => {
-  archivedSessions.value = await listSessionSummaries({
-    archived: true,
-    archivedOnly: true,
-    automation: true,
-  });
-  historyLoaded = true;
+const { error: historyError, load: loadArchivedCounts } = fleetResource(async () => {
+  archivedCounts.value = await getArchivedSessionCounts();
 });
 const { error: runsError, load: loadRuns } = fleetResource(async () => {
   runs.value = await listRuns('active');
@@ -134,15 +117,22 @@ export function useRunHistory() {
   return { runs, loading, error, load };
 }
 
-// Explicit mutations refresh the history snapshot too; the background timer
-// below intentionally stays on the active projection.
 async function refresh(): Promise<void> {
   await refreshActive();
-  if (historyLoaded) await loadHistory();
+  await loadArchivedCounts();
 }
 
-function sessionById(id: string): SessionSummary | undefined {
-  return sessions.value.find((s) => s.id === id);
+const loadedDetail = ref<Session | null>(null);
+
+function rememberSessionDetail(session: Session): void {
+  loadedDetail.value = session;
+}
+
+function sessionById(id: string): SessionSummary | Session | undefined {
+  return (
+    activeSessions.value.find((s) => s.id === id) ??
+    (loadedDetail.value?.id === id ? loadedDetail.value : undefined)
+  );
 }
 
 function focusSession(id: string): void {
@@ -155,7 +145,7 @@ function startFleetPoll(includeRuns: () => boolean): () => void {
   function refreshVisibleFleet(): void {
     if (document.hidden) return;
     void refreshActive();
-    if (!historyLoaded) void loadHistory();
+    if (!archivedCounts.value) void loadArchivedCounts();
     if (includeRuns()) void loadRuns();
   }
   refreshVisibleFleet();
@@ -176,10 +166,9 @@ function startFleetPoll(includeRuns: () => boolean): () => void {
 
 export function useFleet() {
   return {
-    sessions,
+    sessions: activeSessions,
     activeSessions,
-    archivedSessions,
-    historyLoading,
+    archivedCounts,
     runs,
     loadRuns,
     layout,
@@ -188,8 +177,8 @@ export function useFleet() {
     focusedSessionId,
     focusSession,
     refresh,
-    loadHistory,
     sessionById,
+    rememberSessionDetail,
     startFleetPoll,
   };
 }

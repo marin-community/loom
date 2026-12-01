@@ -27,6 +27,7 @@ import {
   fetchArchiveChildrenDefault,
   getPreferences,
   getSession,
+  listArchivedSessionPage,
   listSessionSummaries,
   moveSessions,
   patchPreferences,
@@ -58,16 +59,13 @@ defineOptions({ name: 'SessionList' });
 const route = useRoute();
 const router = useRouter();
 const {
-  sessions,
   activeSessions: liveSessions,
-  archivedSessions: historySessions,
-  historyLoading,
+  archivedCounts,
   runs,
   loadRuns,
   layout,
   resourceErrors: fleetErrors,
   refresh,
-  loadHistory,
   focusSession,
 } = useFleet();
 const {
@@ -76,8 +74,13 @@ const {
   error: runHistoryError,
   load: loadRunHistory,
 } = useRunHistory();
+const historySessions = ref<SessionSummary[]>([]);
+const historyLoading = ref(false);
+const historyError = ref('');
+const sessions = computed(() => [...liveSessions.value, ...historySessions.value]);
 const resourceErrors = computed(() => ({
   ...fleetErrors.value,
+  ...(historyError.value ? { history: historyError.value } : {}),
   ...(runHistoryError.value ? { runHistory: runHistoryError.value } : {}),
 }));
 
@@ -98,10 +101,7 @@ const view = computed<WorkbenchView>(() => {
 watch(
   view,
   (next) => {
-    if (next === 'history') {
-      void loadHistory();
-      void loadRunHistory();
-    }
+    if (next === 'history') void loadRunHistory();
   },
   { immediate: true },
 );
@@ -341,13 +341,14 @@ watch(
 watch([liveSessions, layout], () => {
   if (view.value !== 'history' && !searching.value) queueSearch(false);
 });
-watch(historySessions, () => {
-  if (view.value === 'history' || includeHistory.value) queueSearch(false);
+watch(archivedCounts, (next, previous) => {
+  if (next?.all !== previous?.all && (view.value === 'history' || includeHistory.value)) {
+    queueSearch(false);
+  }
 });
 onActivated(() => {
   recordSessionListReturn();
   void restoreFilterPreferences();
-  if (view.value === 'history') void loadHistory();
   queueSearch(false);
 });
 
@@ -363,7 +364,22 @@ function matchesFilters(session: SessionSummary): boolean {
 }
 
 const creatorScopedLiveSessions = computed(() => liveSessions.value.filter(matchesCreator));
-const creatorScopedHistorySessions = computed(() => historySessions.value.filter(matchesCreator));
+const creatorScopedArchiveCount = computed(() => {
+  const counts = archivedCounts.value;
+  if (!counts) return 0;
+  switch (creatorFilter.value) {
+    case 'mine':
+      return counts.mine;
+    case 'ops':
+      return counts.ops;
+    case 'mine-and-ops':
+      return counts.mine_and_ops;
+    case 'other-users':
+      return counts.other_users;
+    default:
+      return counts.all;
+  }
+});
 const creatorScopedAttentionSessions = computed(() =>
   creatorScopedLiveSessions.value.filter((session) => effectiveAttention(session).level !== 'ok'),
 );
@@ -388,9 +404,7 @@ function matchesCreatorScope(mine: boolean, ops: boolean, otherUser: boolean): b
 
 const baseSessions = computed(() => {
   if (view.value === 'history') {
-    return searchText.value.trim()
-      ? (searchResults.value ?? [])
-      : creatorScopedHistorySessions.value;
+    return searchText.value.trim() ? (searchResults.value ?? []) : historySessions.value;
   }
   if (searchResults.value) {
     return searchResults.value.map((result) => sessionsById.value.get(result.id) ?? result);
@@ -550,22 +564,34 @@ const orderedGroups = computed(() => {
       ]
     : [];
 });
-// Page the flattened tree so ancestry, filtering and sorting still use every
-// match. Only the current page mounts session rows and participates in cursor navigation.
+// History browsing is paged by the server. Explicit searches still page the
+// flattened result tree so grouping and sorting apply to all search matches.
 const SESSION_PAGE_SIZE = 50;
 const sessionPage = ref(1);
+const browsingHistory = computed(() => view.value === 'history' && !searchText.value.trim());
+const archiveMatchesFilters = computed(
+  () =>
+    (!statusFilter.value || statusFilter.value === 'archived') &&
+    (!attentionFilter.value || attentionFilter.value === 'ok'),
+);
 const paginated = computed(
   () => view.value === 'history' || (includeHistory.value && searchResults.value !== null),
 );
 const matchedSessionCount = computed(() =>
-  paginated.value ? (orderedGroups.value[0]?.rows.length ?? 0) : 0,
+  browsingHistory.value
+    ? archiveMatchesFilters.value
+      ? creatorScopedArchiveCount.value
+      : 0
+    : paginated.value
+      ? (orderedGroups.value[0]?.rows.length ?? 0)
+      : 0,
 );
 const sessionPageCount = computed(() =>
   Math.max(1, Math.ceil(matchedSessionCount.value / SESSION_PAGE_SIZE)),
 );
 const sessionPageStart = computed(() => (sessionPage.value - 1) * SESSION_PAGE_SIZE);
 const displayedGroups = computed(() => {
-  if (!paginated.value) return orderedGroups.value;
+  if (!paginated.value || browsingHistory.value) return orderedGroups.value;
   return orderedGroups.value.map((display) => ({
     ...display,
     rows: display.rows.slice(sessionPageStart.value, sessionPageStart.value + SESSION_PAGE_SIZE),
@@ -585,7 +611,58 @@ const pageContext = computed<string>((previous) => {
     sessionSort.value,
   ]);
 });
-watch(pageContext, () => (sessionPage.value = 1));
+watch(pageContext, () => (sessionPage.value = 1), { flush: 'sync' });
+
+const archiveRevision = ref(0);
+watch(
+  [
+    browsingHistory,
+    archiveMatchesFilters,
+    sessionPageStart,
+    creatorFilter,
+    sessionSort,
+    () => route.path === '/',
+    () => archivedCounts.value?.all,
+    archiveRevision,
+  ],
+  async ([browsing, allowed, offset, creator, sort, onWorkbench, count], previous, onCleanup) => {
+    if (!browsing || !allowed || !onWorkbench || count === 0) {
+      if (onWorkbench) historySessions.value = [];
+      historyError.value = '';
+      historyLoading.value = false;
+      return;
+    }
+    const controller = new AbortController();
+    onCleanup(() => controller.abort());
+    if (offset !== previous?.[2] || creator !== previous?.[3] || sort !== previous?.[4]) {
+      historySessions.value = [];
+    }
+    historyLoading.value = true;
+    historyError.value = '';
+    try {
+      const rows = await listArchivedSessionPage(
+        offset,
+        SESSION_PAGE_SIZE,
+        sort === 'manual' ? 'created' : sort,
+        creator || null,
+        controller.signal,
+      );
+      if (!controller.signal.aborted) historySessions.value = rows;
+    } catch (cause) {
+      if (!controller.signal.aborted) historyError.value = (cause as Error).message;
+    } finally {
+      if (!controller.signal.aborted) historyLoading.value = false;
+    }
+  },
+  { immediate: true },
+);
+async function refreshSessions() {
+  await refresh();
+  if (view.value === 'history') {
+    archiveRevision.value++;
+    queueSearch(false);
+  }
+}
 watch([sessionPageCount, searching], ([count, pending]) => {
   if (route.path === '/' && paginated.value && !pending) {
     sessionPage.value = Math.min(sessionPage.value, count);
@@ -637,7 +714,7 @@ function refreshActiveRuns() {
 }
 
 function refreshRunHistory() {
-  return Promise.all([refresh(), loadRunHistory()]);
+  return Promise.all([refreshSessions(), loadRunHistory()]);
 }
 
 async function clearLaunchAttempts() {
@@ -1479,7 +1556,7 @@ function scrollSpaces(direction: number) {
         >
           History
           <span class="font-mono text-2xs">{{
-            creatorScopedHistorySessions.length + visibleHistoricalRuns.length
+            creatorScopedArchiveCount + visibleHistoricalRuns.length
           }}</span>
         </router-link>
       </nav>
@@ -1883,7 +1960,7 @@ function scrollSpaces(direction: number) {
               @drop="
                 drop(display.group?.id ?? row.session.placement?.group_id ?? '', row.session.id)
               "
-              @changed="refresh"
+              @changed="refreshSessions"
               @error="error = $event"
               @clear-tag="clearTag(row.session.id, $event)"
               @record-open="recordSessionLinkOpen($event, row.session.id)"
@@ -1939,7 +2016,7 @@ function scrollSpaces(direction: number) {
           <p v-else class="text-sm text-muted">
             {{
               view === 'history'
-                ? historySessions.length
+                ? archivedCounts?.all
                   ? 'No archived sessions match this search or the current filters.'
                   : 'No archived sessions yet.'
                 : searchText

@@ -327,13 +327,29 @@ pub async fn list_for(db: &Db, subject: Option<&str>) -> Result<Vec<Run>> {
 }
 
 /// List the selected runs newest first. An omitted scope includes the entire history.
-pub async fn list_views(db: &Db, scope: Option<RunListScope>) -> Result<Vec<RunView>> {
+pub async fn list_views(
+    db: &Db,
+    scope: Option<RunListScope>,
+    unmatched: bool,
+) -> Result<Vec<RunView>> {
     // Keep the active predicate aligned with idx_automation_runs_active_created.
     const TERMINAL_STATUSES: &str = "('completed', 'cancelled')";
     let filter = match scope {
         Some(RunListScope::Active) => format!("WHERE status NOT IN {TERMINAL_STATUSES}"),
         Some(RunListScope::History) => format!("WHERE status IN {TERMINAL_STATUSES}"),
         None => String::new(),
+    };
+    let missing_session = if unmatched {
+        let conjunction = if scope.is_some() { "AND" } else { "WHERE" };
+        let visible_session = crate::session::VISIBLE_FLEET_SESSION;
+        format!(
+            "{conjunction} NOT EXISTS (
+                SELECT 1 FROM sessions
+                WHERE sessions.id = automation_runs.session_id AND {visible_session}
+            )"
+        )
+    } else {
+        String::new()
     };
     let query = format!(
         "SELECT id, actor_subject, source, service_tag, profile, idempotency_key,
@@ -342,7 +358,7 @@ pub async fn list_views(db: &Db, scope: Option<RunListScope>) -> Result<Vec<RunV
                     CASE WHEN json_type(request_json, '$.watch_id') = 'text'
                          THEN json_extract(request_json, '$.watch_id') END
                 END AS watch_id
-         FROM automation_runs {filter} ORDER BY created_at DESC"
+         FROM automation_runs {filter} {missing_session} ORDER BY created_at DESC"
     );
     Ok(sqlx::query(&query)
         .try_map(|row: sqlx::sqlite::SqliteRow| {
@@ -745,14 +761,18 @@ mod tests {
         .await
         .unwrap();
 
-        let active = list_views(&db, Some(RunListScope::Active)).await.unwrap();
+        let active = list_views(&db, Some(RunListScope::Active), false)
+            .await
+            .unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].watch_id.as_deref(), Some("daily"));
-        let history = list_views(&db, Some(RunListScope::History)).await.unwrap();
+        let history = list_views(&db, Some(RunListScope::History), false)
+            .await
+            .unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].status, "completed");
         assert_eq!(history[0].watch_id, None);
-        assert_eq!(list_views(&db, None).await.unwrap().len(), 2);
+        assert_eq!(list_views(&db, None, false).await.unwrap().len(), 2);
     }
 
     #[tokio::test]

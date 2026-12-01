@@ -830,6 +830,67 @@ pub async fn list_for_collection(
     Ok(sqlx::query_as(&query).fetch_all(db).await?)
 }
 
+pub(crate) const VISIBLE_FLEET_SESSION: &str = "managed_by IS NULL AND agent_kind != 'concierge'
+    AND id NOT IN (SELECT warm_session_id FROM watches WHERE warm_session_id IS NOT NULL)";
+
+pub async fn archived_counts(db: &Db, viewer: &str) -> Result<weaver_api::ArchivedSessionCounts> {
+    let (all, mine, ops, mine_and_ops, other_users) = sqlx::query_as(&format!(
+        "SELECT COUNT(*), COUNT(CASE WHEN created_by = ?1 THEN 1 END),
+                COUNT(CASE WHEN class = 'automation' THEN 1 END),
+                COUNT(CASE WHEN created_by = ?1 OR class = 'automation' THEN 1 END),
+                COUNT(CASE WHEN NULLIF(created_by, '') != ?1 AND class != 'automation' THEN 1 END)
+         FROM sessions WHERE status = 'archived' AND {VISIBLE_FLEET_SESSION}"
+    ))
+    .bind(viewer)
+    .fetch_one(db)
+    .await?;
+    Ok(weaver_api::ArchivedSessionCounts {
+        all,
+        mine,
+        ops,
+        mine_and_ops,
+        other_users,
+    })
+}
+
+pub async fn archived_page(
+    db: &Db,
+    viewer: &str,
+    creator: Option<weaver_api::SessionCreatorFilter>,
+    order: weaver_api::ArchivedSessionOrder,
+    offset: u32,
+    limit: u32,
+) -> Result<Vec<Session>> {
+    use weaver_api::{ArchivedSessionOrder, SessionCreatorFilter};
+
+    let filter = match creator {
+        None => "1 = 1",
+        Some(SessionCreatorFilter::Mine) => "created_by = ?1",
+        Some(SessionCreatorFilter::Ops) => "class = 'automation'",
+        Some(SessionCreatorFilter::MineAndOps) => "(created_by = ?1 OR class = 'automation')",
+        Some(SessionCreatorFilter::OtherUsers) => {
+            "NULLIF(created_by, '') != ?1 AND class != 'automation'"
+        }
+    };
+    let order_by = match order {
+        ArchivedSessionOrder::Created => "created_at DESC",
+        ArchivedSessionOrder::Activity => "COALESCE(last_activity_at, created_at) DESC",
+        ArchivedSessionOrder::Name => {
+            "(SELECT COALESCE(NULLIF(title, ''), branch)
+            FROM branches WHERE branches.id = sessions.branch_id) COLLATE NOCASE"
+        }
+    };
+    let query = select_sessions(&format!(
+        "WHERE status = 'archived' AND {VISIBLE_FLEET_SESSION} AND {filter} ORDER BY {order_by}, id DESC LIMIT ?2 OFFSET ?3"
+    ));
+    Ok(sqlx::query_as(&query)
+        .bind(viewer)
+        .bind(limit.min(100))
+        .bind(offset)
+        .fetch_all(db)
+        .await?)
+}
+
 /// Nonterminal fleet sessions eligible for GitHub polling.
 pub async fn list_active_visible(db: &Db) -> Result<Vec<Session>> {
     let query = select_sessions(&format!(

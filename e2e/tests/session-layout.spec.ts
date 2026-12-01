@@ -162,7 +162,7 @@ test.describe('durable session workbench', () => {
     try {
       const runsRequest = page.waitForRequest('**/api/runs/list');
       await page.goto(weaver.baseUrl);
-      expect((await runsRequest).postDataJSON()).toEqual({ scope: 'active' });
+      expect((await runsRequest).postDataJSON()).toEqual({ scope: 'active', unmatched: true });
       await expect(page.locator(`[data-session-id="${session.id}"]`)).toBeVisible();
     } finally {
       release();
@@ -181,7 +181,7 @@ test.describe('durable session workbench', () => {
 
     const historyRequest = page.waitForRequest('**/api/runs/list');
     await page.goto(`${weaver.baseUrl}/?history=true`);
-    expect((await historyRequest).postDataJSON()).toEqual({ scope: 'history' });
+    expect((await historyRequest).postDataJSON()).toEqual({ scope: 'history', unmatched: true });
   });
 
   test('creator scope keeps mine and Ops while hiding other users', async ({ page, weaver }) => {
@@ -701,7 +701,21 @@ test.describe('durable session workbench', () => {
   }) => {
     const archiveSize = 1_200;
     weaver.seedArchivedSessions(archiveSize);
-    await page.goto(`${weaver.baseUrl}/?history=true`);
+    const fullArchiveRequests: unknown[] = [];
+    page.on('request', (request) => {
+      if (!request.url().endsWith('/api/sessions/summary/list')) return;
+      const body = request.postDataJSON();
+      if (body.archived && !body.q) fullArchiveRequests.push(body);
+    });
+    await page.goto(weaver.baseUrl);
+    await expect(page.getByTestId('history-view')).toContainText(/\s1200\s*$/);
+    await expect(page.getByText('1200 archived', { exact: true })).toBeVisible();
+
+    const firstPage = page.waitForResponse('**/api/sessions/summary/archived_page');
+    await page.getByTestId('history-view').click();
+    const response = await firstPage;
+    expect((await response.json()).length).toBeLessThan(archiveSize / 4);
+    expect(fullArchiveRequests).toEqual([]);
 
     const pager = page.getByRole('navigation', { name: 'Session pages' });
     const previous = pager.getByRole('button', { name: 'Previous' });

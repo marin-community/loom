@@ -22,7 +22,7 @@ import KeyHint from './KeyHint.vue';
 // that every durable health signal (for example a PR conflict) has disappeared).
 // Right: connection dot +
 // a ticking clock — the "is this thing live?" glance.
-const { sessions, runs, online, focusedSessionId, sessionById } = useFleet();
+const { sessions, archivedCounts, runs, online, focusedSessionId, sessionById } = useFleet();
 const { chord: commandChord, hints: commandHints } = useCommandRegistry();
 const route = useRoute();
 const clock = ref('');
@@ -30,7 +30,7 @@ const clock = ref('');
 // Automation sessions are ordinary fleet sessions now. Only failed launch
 // attempts without a session are counted separately as typed interventions.
 const live = computed(() => sessions.value.filter((s) => s.status !== 'archived'));
-const history = computed(() => sessions.value.filter((s) => s.status === 'archived'));
+const archivedCount = computed(() => archivedCounts.value?.all ?? 0);
 const needsMe = computed(
   () =>
     live.value.filter((s) => effectiveAttention(s).level !== 'ok').length +
@@ -109,12 +109,12 @@ onUnmounted(() => clearInterval(clockTimer));
         {{ live.length }} active session{{ live.length === 1 ? '' : 's' }}
       </router-link>
       <router-link
-        v-if="history.length"
+        v-if="archivedCount"
         to="/?history=true"
         class="whitespace-nowrap text-faint hover:text-fg"
         data-testid="status-bar-history"
       >
-        {{ history.length }} archived
+        {{ archivedCount }} archived
       </router-link>
       <router-link
         v-if="needsMe"

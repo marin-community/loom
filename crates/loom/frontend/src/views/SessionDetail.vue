@@ -32,6 +32,7 @@ import { cancelSessionBacktrack, completeSessionOpen } from '../lib/workbenchMet
 import { openSessionEvents, type SessionEventsHandle } from '../lib/sessionEvents';
 import { useCommandScope, type Command } from '../lib/commands';
 import { signalChips } from '../lib/sessionState';
+import { useFleet } from '../lib/sessionsStore';
 import {
   clearMobileSessionNavigation,
   publishMobileSessionNavigation,
@@ -51,6 +52,10 @@ const router = useRouter();
 // The fleet cache is intentionally compact. A session page fetches the complete
 // resource on demand rather than pretending its summary is full detail.
 const ws = ref<Session | null>(null);
+const { rememberSessionDetail } = useFleet();
+watch([ws, () => route.params.id], ([session, id]) => {
+  if (session && session.id === id) rememberSessionDetail(session);
+});
 const events = ref<WeaverEvent[]>([]);
 const error = ref('');
 
