@@ -14,7 +14,7 @@ mod common;
 
 use std::time::Duration;
 
-use loom_agent::acp::probe::{LiveSession, ProbeSession};
+use loom_agent::acp::probe::LiveSession;
 use loom_agent::acp::{
     prompt_once, validate_launch, AcpLaunch, AcpPromptEffort, AcpPromptModel, NewOrLoad,
 };
@@ -109,5 +109,36 @@ async fn a_one_shot_prompt_round_trips_with_the_reference_agent() {
     assert!(
         output.text.contains("testy-conformance"),
         "the echoed prose arrived over the bridged connection: {output:?}"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_cancelled_permission_round_trips_the_schema_shaped_payload() {
+    let _home = isolated_home();
+    let db = loom_agent::db::connect_in_memory().await.unwrap();
+    let registry = TransientSessionRegistry::default();
+    let cwd = tempfile::tempdir().unwrap();
+    // The callbacks scenario raises `session/request_permission`, which the
+    // transient handler cancels. The reference agent strict-deserializes the
+    // response as RequestPermissionResponse — a flat, schema-less
+    // {"outcome": "cancelled"} would kill the connection at that step. The
+    // scenario then refuses at its elicitation stage (loom advertises no
+    // elicitation capability), which is exactly how far a correctly
+    // cancelled exchange gets.
+    let error = prompt_once(
+        &db,
+        &registry,
+        testy_launch(cwd.path().to_path_buf()),
+        "callbacks",
+        AcpPromptModel::Default,
+        AcpPromptEffort::Default,
+        Duration::from_secs(30),
+    )
+    .await
+    .expect_err("the callbacks scenario ends at the elicitation refusal");
+    assert!(
+        format!("{error:#}").contains("client does not support form elicitation"),
+        "the prompt must get past the cancelled permission exchange: {error:#}"
     );
 }

@@ -20,7 +20,6 @@ pub use codex::CODEX_AGENT_MODE;
 
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
 
 use serde_json::Value;
 
@@ -155,11 +154,6 @@ pub trait Harness: Sync {
     /// `None` sends none.
     fn initialize_meta(&self) -> Option<Value> {
         None
-    }
-
-    /// Pause between per-model option fetches, for adapters that rate-limit.
-    fn probe_pace(&self) -> Duration {
-        Duration::ZERO
     }
 
     /// Whether the adapter carries the primer inside `session/new` `_meta`

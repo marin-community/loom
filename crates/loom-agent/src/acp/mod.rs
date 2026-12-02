@@ -431,9 +431,11 @@ where
                         // A transient prompt surfaces permission requests to
                         // nobody: cancel rather than reply with a shapeless
                         // empty result, and name any other request
-                        // unsupported.
+                        // unsupported. The payload rides wire's pinned
+                        // nested shape: a strict adapter deserializes the
+                        // response as RequestPermissionResponse.
                         if request.method == method::SESSION_REQUEST_PERMISSION {
-                            responder.respond(serde_json::json!({ "outcome": "cancelled" }))
+                            responder.respond(wire::permission_cancelled())
                         } else {
                             responder.respond_with_error(
                                 agent_client_protocol::Error::method_not_found(),
@@ -4092,9 +4094,7 @@ impl Task {
             active_claim: Some(active_claim),
         });
         self.emit_queue().await;
-        if self.publish_request(id, prepared).is_err() {
-            tracing::warn!(session = %self.session_id, "input write unconfirmed; retaining pending delivery");
-        }
+        self.publish_request(id, prepared);
         Ok(true)
     }
 
@@ -4461,9 +4461,7 @@ impl Task {
         self.journal_block(opening_kind, opening_payload).await;
 
         self.inflight_prompt = Some((id.clone(), self.current_turn));
-        if self.publish_request(id, prepared).is_err() {
-            tracing::warn!(session = %self.session_id, "prompt write unconfirmed; turn stays open");
-        }
+        self.publish_request(id, prepared);
         // Turn start ⇒ the `working` lifecycle edge: status `running`, the calm
         // `idle` mark and the agent's `attention` tag cleared. Mirrors what the
         // terminal path's `UserPromptSubmit` hook does (see `crate::monitor`).
@@ -4841,7 +4839,7 @@ impl Task {
                 };
                 self.pending_mode
                     .insert(id.clone(), PendingMode { mode_id, by, reply });
-                let _ = self.publish_request(id, prepared);
+                self.publish_request(id, prepared);
             }
             Command::SetConfigOption {
                 config_id,
@@ -4859,7 +4857,7 @@ impl Task {
                     }
                 };
                 self.pending_config.insert(id.clone(), reply);
-                let _ = self.publish_request(id, prepared);
+                self.publish_request(id, prepared);
             }
             // The run loop intercepts this variant so it can acknowledge only
             // after registry removal. Keep the match exhaustive defensively.
@@ -5055,12 +5053,11 @@ impl Task {
 
     /// Publish a prepared request, holding its response awaiter so the peer
     /// never sees a spurious cancellation. The response arrives as a frame.
-    fn publish_request(&mut self, id: String, prepared: Prepared) -> Result<()> {
+    fn publish_request(&mut self, id: String, prepared: Prepared) {
         self.awaits
             .lock()
             .unwrap()
             .insert(id, Box::pin(prepared.block_task()));
-        Ok(())
     }
 }
 

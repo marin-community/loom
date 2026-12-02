@@ -97,10 +97,15 @@ impl LiveSession {
                             // A probe runs no prompts, so a permission request
                             // has no one to ask: cancel it rather than reply
                             // with a shapeless empty result, and name any
-                            // other request as unsupported.
+                            // other request as unsupported. The payload
+                            // rides wire's pinned nested shape: a strict
+                            // adapter deserializes the response as
+                            // RequestPermissionResponse.
                             Dispatch::Request(request, responder) => {
-                                if request.method == "session/request_permission" {
-                                    responder.respond(serde_json::json!({ "outcome": "cancelled" }))
+                                if request.method
+                                    == crate::acp::wire::method::SESSION_REQUEST_PERMISSION
+                                {
+                                    responder.respond(crate::acp::wire::permission_cancelled())
                                 } else {
                                     responder.respond_with_error(
                                         agent_client_protocol::Error::method_not_found(),
@@ -132,9 +137,16 @@ impl LiveSession {
             }));
         }));
 
-        let handshake = tokio::select! {
-            ready = ready_rx => ready.map_err(|_| anyhow!("catalogue probe task ended before the handshake"))??,
-            fallback = fallback_rx => fallback.map_err(|_| anyhow!("catalogue probe task ended before the handshake"))??,
+        // `ready_rx` resolves either with the handshake or by closing when
+        // the probe ends; in the closing case the fallback send — which runs
+        // right after the connection resolves — carries why. Awaiting them
+        // sequentially cannot mistake the close for a silent death; a select
+        // could, racing the two channels.
+        let handshake = match ready_rx.await {
+            Ok(handshake) => handshake?,
+            Err(_) => fallback_rx
+                .await
+                .map_err(|_| anyhow!("catalogue probe task ended before the handshake"))??,
         };
         Ok(Self {
             handshake,

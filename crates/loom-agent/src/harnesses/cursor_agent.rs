@@ -1,8 +1,6 @@
 //! The Cursor harness: availability, adapter command, launch stages, mode
 //! vocabulary, credentials, and the per-model picker opt-in its adapter needs.
 
-use std::time::Duration;
-
 use serde_json::Value;
 
 use super::{acp_cmd_override, binary_on_path, Harness};
@@ -118,12 +116,6 @@ impl Harness for CursorAgentHarness {
         // adapter bundles effort and fast into the model id and no selector
         // appears.
         Some(serde_json::json!({ "parameterizedModelPicker": true }))
-    }
-
-    fn probe_pace(&self) -> Duration {
-        // Cursor rate-limits config-option reads; pacing keeps a full pass
-        // under its limit.
-        Duration::from_millis(200)
     }
 
     fn acp_mode_for(&self, posture: &str) -> Option<&'static str> {
