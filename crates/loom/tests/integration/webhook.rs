@@ -550,6 +550,151 @@ async fn github_webhook_launches_the_configured_run_once_across_transports() {
     assert_eq!(session_count(&ts).await, 1);
 }
 
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_webhook_reviews_only_trusted_forks() {
+    let remotes = tempfile::tempdir().unwrap();
+    let url = make_bare_remote(remotes.path());
+    let base = weaver_core::git::resolve_commit(&remotes.path().join("work"), "HEAD")
+        .await
+        .unwrap();
+    let fork_head = "a".repeat(40);
+    let repo = json!({"id": 99, "full_name": "acme/widgets"});
+    let author = json!({"id": 281, "login": "writer", "type": "User"});
+    let other_user = json!({"id": 282, "login": "other", "type": "User"});
+    std::env::set_var("LOOM_GITHUB_WEBHOOK_SECRET", SECRET);
+
+    for (name, owner, permission, forks, expected) in [
+        ("rule must opt in", &author, "write", None, false),
+        ("committer owns fork", &author, "write", Some(vec![]), true),
+        (
+            "trusted user owns fork",
+            &author,
+            "read",
+            Some(vec![281]),
+            true,
+        ),
+        (
+            "untrusted user owns fork",
+            &author,
+            "read",
+            Some(vec![]),
+            false,
+        ),
+        (
+            "author alone is trusted",
+            &other_user,
+            "write",
+            Some(vec![281]),
+            false,
+        ),
+        (
+            "untrusted author",
+            &other_user,
+            "read",
+            Some(vec![282]),
+            false,
+        ),
+    ] {
+        let fork = json!({"id": 100, "full_name": "alice/widgets", "fork": true, "owner": owner});
+        let ts = TestServer::start_with_pull_request_app(json!({
+            "number": 42,
+            "state": "open",
+            "draft": false,
+            "user": author,
+            "base": {"sha": base, "repo": repo},
+            "head": {"sha": fork_head, "repo": fork},
+            "labels": [],
+            "fixture_user_permission": permission,
+        }))
+        .await;
+        ts.client
+            .post("/api/repos/register", json!({"repo": url}))
+            .await
+            .unwrap();
+        let mut profile = super::profiles::interactive_shell_profile("review");
+        profile["class"] = json!("automation");
+        profile["strict"] = json!(true);
+        profile["env_clear"] = json!(true);
+        profile["github_repositories"] = json!(["acme/widgets"]);
+        ts.client
+            .post("/api/profiles/create", profile)
+            .await
+            .unwrap();
+
+        let mut rule = json!({
+            "name": "review",
+            "repository_id": 99,
+            "target": {"profile": "review"},
+            "events": [{"actions": ["opened"]}],
+            "run": {
+                "title": "Review #{number}",
+                "goal": "Review {head}",
+                "idempotency_key": "review:{number}:{head}",
+            },
+        });
+        if let Some(ids) = &forks {
+            rule["forks"] = json!({"allowed_owner_ids": ids});
+        }
+        ts.client
+            .post(
+                "/api/deployment/reconcile",
+                json!({"settings": {"github.pull_request_rules": json!([rule]).to_string()}}),
+            )
+            .await
+            .unwrap();
+        let body = serde_json::to_vec(&json!({
+            "action": "opened",
+            "number": 42,
+            "repository": repo,
+            "pull_request": {"draft": false, "head": {"repo": {"id": 100, "owner": author}}},
+        }))
+        .unwrap();
+        let response = post_event(
+            &ts,
+            "pull_request",
+            "fork-review",
+            Some(sign(SECRET, &body)),
+            &body,
+        )
+        .await;
+        if forks.is_some() {
+            assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED, "{name}");
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    let pending: bool = sqlx::query_scalar(
+                        "SELECT rule_payload IS NOT NULL FROM processed_deliveries WHERE delivery_id = 'fork-review'",
+                    )
+                    .fetch_one(&ts.state.db)
+                    .await
+                    .unwrap();
+                    if !pending {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("dispatch did not finish for {name}"));
+        } else {
+            assert_eq!(response.status(), reqwest::StatusCode::OK, "{name}");
+        }
+        let runs = loom::runs::list_for(&ts.state.db, None).await.unwrap();
+        assert_eq!(runs.len(), usize::from(expected), "{name}");
+        if let Some(run) = runs.first() {
+            assert_eq!(run.status, "running", "{name}");
+            let request: serde_json::Value = serde_json::from_str(&run.request_json).unwrap();
+            assert_eq!(request["session"]["repo"], "acme/widgets");
+            assert_eq!(request["session"]["base"], base);
+            assert_eq!(request["idempotency_key"], format!("review:42:{fork_head}"));
+            assert!(request["session"]["goal"]
+                .as_str()
+                .unwrap()
+                .contains("git fetch origin refs/pull/42/head"));
+        }
+    }
+}
+
 /// How many sessions the fleet listing shows.
 async fn session_count(ts: &TestServer) -> usize {
     ts.client

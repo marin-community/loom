@@ -17,7 +17,15 @@ pub struct Rule {
     pub excluded_labels: Vec<String>,
     #[serde(default)]
     pub allowed_bots: Vec<String>,
+    pub forks: Option<Forks>,
     pub run: Run,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forks {
+    #[serde(default)]
+    pub allowed_owner_ids: Vec<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +95,16 @@ pub fn parse(value: &str) -> Result<Vec<Rule>, String> {
         {
             return Err(format!(
                 "rule '{}': each event must list an action",
+                rule.name
+            ));
+        }
+        if rule
+            .forks
+            .as_ref()
+            .is_some_and(|forks| forks.allowed_owner_ids.iter().any(|&id| id <= 0))
+        {
+            return Err(format!(
+                "rule '{}': fork owner IDs must be positive",
                 rule.name
             ));
         }

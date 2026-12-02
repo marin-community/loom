@@ -233,7 +233,7 @@ pub fn missing_revision_message(dir: &Path, rev: &str) -> String {
 /// been fetched. Tries, in order:
 ///   1. the revision as given — a local head, tag, SHA, or explicit `origin/…`,
 ///   2. the existing `origin/<name>` tracking ref (no network),
-///   3. `origin/<name>` after `git fetch origin <name>` (one round trip).
+///   3. the fetched SHA or `origin/<name>` after `git fetch origin <revision>`.
 ///
 /// Returns the ref that resolves (the input, or `origin/<name>`), or `None` when
 /// it resolves nowhere — including after asking `origin`. A failed fetch
@@ -241,6 +241,22 @@ pub fn missing_revision_message(dir: &Path, rev: &str) -> String {
 pub async fn resolve_base(dir: &Path, rev: &str) -> Option<String> {
     if rev.is_empty() {
         return None;
+    }
+    // A full object ID must resolve to itself even if origin has a branch with that name.
+    if rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if let Ok(commit) = resolve_commit(dir, rev).await {
+            if commit.eq_ignore_ascii_case(rev) {
+                return Some(commit);
+            }
+        }
+        if !has_remote(dir, "origin").await {
+            return None;
+        }
+        git(dir, &["fetch", "origin", rev]).await.ok()?;
+        return resolve_commit(dir, rev)
+            .await
+            .ok()
+            .filter(|commit| commit.eq_ignore_ascii_case(rev));
     }
     if revision_exists(dir, rev).await {
         return Some(rev.to_string());
@@ -923,6 +939,26 @@ mod tests {
             revision_exists(dir, "origin/feature/remote-only").await,
             "the fetch should have materialized the tracking ref"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_base_fetches_a_missing_commit_by_sha() {
+        let remote = tempfile::tempdir().unwrap();
+        run(remote.path(), &["init", "-q", "-b", "main"]).await;
+        run(remote.path(), &["config", "user.email", "t@t.t"]).await;
+        run(remote.path(), &["config", "user.name", "t"]).await;
+        commit(remote.path(), "initial").await;
+        let local = tempfile::tempdir().unwrap();
+        run(
+            local.path(),
+            &["clone", remote.path().to_str().unwrap(), "."],
+        )
+        .await;
+        commit(remote.path(), "new base").await;
+        let sha = resolve_commit(remote.path(), "HEAD").await.unwrap();
+
+        assert!(!revision_exists(local.path(), &sha).await);
+        assert_eq!(resolve_base(local.path(), &sha).await, Some(sha));
     }
 
     /// A local ref resolves to itself without a fetch; a name absent locally and

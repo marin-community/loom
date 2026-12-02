@@ -48,11 +48,21 @@ JSON string containing an array of rules. For example:
 
 The target names an automation profile. Loom checks the
 PR's current state and head using its GitHub App. The PR must be open and
-belong to the repository. Set `include_drafts` to `true` on a rule to allow
+target the configured repository. Set `include_drafts` to `true` on a rule to allow
 drafts. With the default of `false`, both the event and the current PR must
-indicate that the PR is ready for review. The author needs write access or must
-be a bot named by the rule. Event selectors match the delivery's action and
+indicate that the PR is ready for review. For heads in the base repository, the
+author needs write access or must be a bot named by the rule. Event selectors match the delivery's action and
 optional event label. Excluded labels apply to the current PR.
+
+A rule can opt into reviews of individual-owned forks with
+`"forks": {"allowed_owner_ids": [12345]}`. An empty `forks` object allows forks
+owned by users with write access to the base repository. The listed numeric
+GitHub user IDs also qualify. If someone other than the owner opens the PR,
+that author needs write access to the base repository. Loom verifies the fork
+and owner from the current GitHub PR, then launches in the base repository at
+the base commit. The session goal names the exact GitHub PR head and tells the
+reviewer to read that commit without checking it out or executing its code.
+Enable this option for profiles designed to review source through Git objects.
 
 Launch templates can use `{number}` and `{head}`. Loom uses the resolved commit
 as the session base. An optional channel routes subsequent runs to the same
