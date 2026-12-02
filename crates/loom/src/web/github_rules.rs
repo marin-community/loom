@@ -32,7 +32,7 @@ const MAX_ATTEMPTS: i64 = 5;
 // reclaimed delivery can resume a run interrupted by a daemon restart.
 const LEASE_SECONDS: i64 = 330;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Delivery {
     repository_id: i64,
     repository: String,
@@ -41,11 +41,14 @@ struct Delivery {
     label: Option<String>,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    cross_repo: bool,
 }
 
 impl Delivery {
     fn matches(&self, rule: &Rule) -> bool {
         rule.repository_id == self.repository_id
+            && (!self.cross_repo || rule.forks.is_some())
             && (!self.draft || rule.include_drafts)
             && rule.events.iter().any(|event| {
                 event.actions.contains(&self.action)
@@ -71,11 +74,17 @@ async fn rules(db: &Db) -> Result<Vec<Rule>> {
 // other fields in the envelope and can add more without a schema change here.
 #[derive(Deserialize)]
 struct PullRequestDelivery {
-    repository: PullRequestRepository,
+    repository: DeliveryRepository,
     number: i64,
     action: String,
     pull_request: PullRequestFields,
     label: Option<LabelFields>,
+}
+
+#[derive(Deserialize)]
+struct DeliveryRepository {
+    id: i64,
+    full_name: String,
 }
 
 #[derive(Deserialize)]
@@ -101,9 +110,10 @@ struct LabelFields {
 
 impl PullRequestDelivery {
     fn into_delivery(self) -> Option<Delivery> {
-        if self.number <= 0 || self.pull_request.head.repo?.id != self.repository.id {
+        if self.number <= 0 {
             return None;
         }
+        let cross_repo = self.pull_request.head.repo?.id != self.repository.id;
         Some(Delivery {
             repository_id: self.repository.id,
             repository: self.repository.full_name,
@@ -111,6 +121,7 @@ impl PullRequestDelivery {
             action: self.action,
             label: self.label.map(|label| label.name),
             draft: self.pull_request.draft,
+            cross_repo,
         })
     }
 }
@@ -220,21 +231,9 @@ async fn process(state: &AppState, pending: PendingDelivery) -> Result<()> {
     Ok(())
 }
 
-fn launchable(pull: &PullRequestSnapshot, delivery: &Delivery) -> bool {
-    let same_repo = |repo: &PullRequestRepository| {
-        repo.id == delivery.repository_id
-            && repo.full_name.eq_ignore_ascii_case(&delivery.repository)
-    };
-    pull.state == "open"
-        && pull.base.repo.as_ref().is_some_and(same_repo)
-        && pull.head.repo.as_ref().is_some_and(same_repo)
-        && pull.head.sha.len() == 40
-        && pull.head.sha.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 async fn dispatch(state: &AppState, payload: &str) -> Result<()> {
     let delivery: Delivery = serde_json::from_str(payload)?;
-    let rules: Vec<_> = rules(&state.db)
+    let mut rules: Vec<_> = rules(&state.db)
         .await?
         .into_iter()
         .filter(|rule| delivery.matches(rule))
@@ -245,28 +244,54 @@ async fn dispatch(state: &AppState, payload: &str) -> Result<()> {
     let slug = parse_slug(&delivery.repository).map_err(anyhow::Error::msg)?;
     let app = state.trigger.app().context("GitHub App is unavailable")?;
     let pull = app.pull_request_snapshot(&slug, delivery.number).await?;
-    if !launchable(&pull, &delivery) {
+    if !valid_snapshot(&pull, &delivery) {
         return Ok(());
     }
-    let is_bot = pull.user.kind == "Bot";
-    let rules: Vec<_> = rules
-        .into_iter()
-        .filter(|rule| {
-            (!pull.draft || rule.include_drafts)
-                && (!is_bot
-                    || rule
-                        .allowed_bots
-                        .iter()
-                        .any(|login| login.eq_ignore_ascii_case(&pull.user.login)))
-                && !pull
-                    .labels
-                    .iter()
-                    .any(|label| rule.excluded_labels.contains(&label.name))
-        })
-        .collect();
-    if rules.is_empty()
-        || (!is_bot && !app.pull_request_author_can_write(&slug, &pull.user).await?)
-    {
+    rules.retain(|rule| {
+        (!pull.draft || rule.include_drafts)
+            && !pull
+                .labels
+                .iter()
+                .any(|label| rule.excluded_labels.contains(&label.name))
+    });
+    if rules.is_empty() {
+        return Ok(());
+    }
+
+    if delivery.cross_repo {
+        let Some(owner) = pull
+            .head
+            .repo
+            .as_ref()
+            .filter(|repo| repo.fork)
+            .and_then(|repo| repo.owner.as_ref())
+            .filter(|owner| owner.kind == "User" && owner.id > 0)
+        else {
+            return Ok(());
+        };
+        if pull.user.kind != "User"
+            || (pull.user.id != owner.id
+                && !app.pull_request_user_can_write(&slug, &pull.user).await?)
+        {
+            return Ok(());
+        }
+        let explicitly_allowed = |rule: &Rule| {
+            rule.forks
+                .as_ref()
+                .is_some_and(|forks| forks.allowed_owner_ids.contains(&owner.id))
+        };
+        if !rules.iter().all(explicitly_allowed)
+            && !app.pull_request_user_can_write(&slug, owner).await?
+        {
+            rules.retain(explicitly_allowed);
+        }
+    } else if pull.user.kind == "Bot" {
+        rules.retain(|rule| {
+            rule.allowed_bots
+                .iter()
+                .any(|login| login.eq_ignore_ascii_case(&pull.user.login))
+        });
+    } else if !app.pull_request_user_can_write(&slug, &pull.user).await? {
         return Ok(());
     }
 
@@ -275,10 +300,15 @@ async fn dispatch(state: &AppState, payload: &str) -> Result<()> {
     let mut launches = JoinSet::new();
     for rule in rules {
         let state = state.clone();
-        let repository = delivery.repository.clone();
+        let delivery = delivery.clone();
         let head = pull.head.sha.clone();
+        let base = if delivery.cross_repo {
+            pull.base.sha.clone()
+        } else {
+            head.clone()
+        };
         launches.spawn(async move {
-            dispatch_rule(&state, &repository, delivery.number, &head, &rule)
+            dispatch_rule(&state, &delivery, &head, &base, &rule)
                 .await
                 .with_context(|| format!("pull request rule '{}'", rule.name))
         });
@@ -296,6 +326,25 @@ async fn dispatch(state: &AppState, payload: &str) -> Result<()> {
         bail!("{}", failures.join("; "));
     }
     Ok(())
+}
+
+fn valid_snapshot(pull: &PullRequestSnapshot, delivery: &Delivery) -> bool {
+    let same_repo = |repo: &PullRequestRepository| {
+        repo.id == delivery.repository_id
+            && repo.full_name.eq_ignore_ascii_case(&delivery.repository)
+    };
+    let full_sha = |sha: &str| sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit());
+    pull.state == "open"
+        && pull.base.repo.as_ref().is_some_and(same_repo)
+        && pull.head.repo.as_ref().is_some_and(|repo| {
+            if delivery.cross_repo {
+                repo.id != delivery.repository_id
+            } else {
+                same_repo(repo)
+            }
+        })
+        && full_sha(&pull.head.sha)
+        && (!delivery.cross_repo || full_sha(&pull.base.sha))
 }
 
 /// Resolve the existing workflow identity when a rule replaces an Actions launch.
@@ -331,11 +380,13 @@ async fn workflow_target(
 
 async fn dispatch_rule(
     state: &AppState,
-    repository: &str,
-    number: i64,
+    delivery: &Delivery,
     head: &str,
+    base: &str,
     rule: &Rule,
 ) -> Result<()> {
+    let repository = &delivery.repository;
+    let number = delivery.number;
     let repository_id = rule.repository_id.to_string();
     let (profile, service_tag, subject) = match &rule.target {
         Target::Profile(profile) => (
@@ -351,6 +402,15 @@ async fn dispatch_rule(
     let render = |template: &str| {
         github_rules::render(template, &number_text, head).map_err(anyhow::Error::msg)
     };
+    let mut goal = render(&rule.run.goal)?;
+    if delivery.cross_repo {
+        goal.push_str(&format!(
+            "\n\nThis PR comes from a fork. Keep the base repository checkout in place. \
+             Fetch it with `git fetch origin refs/pull/{number}/head` and confirm \
+             `FETCH_HEAD` matches {head} before inspecting the change. \
+             Use Git object reads to inspect the fork and keep its code out of execution."
+        ));
+    }
     let request = Input {
         profile: profile.clone(),
         idempotency_key: render(&rule.run.idempotency_key)?,
@@ -361,9 +421,9 @@ async fn dispatch_rule(
         session: serde_json::from_value(serde_json::json!({
             "title": render(&rule.run.title)?,
             "repo": repository,
-            "base": head,
+            "base": base,
             "github_issue": number,
-            "goal": render(&rule.run.goal)?,
+            "goal": goal,
         }))?,
     };
     let RunView { id, status, .. } = create_run_core(

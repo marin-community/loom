@@ -224,6 +224,9 @@ pub struct PullRequestRef {
 pub struct PullRequestRepository {
     pub id: i64,
     pub full_name: String,
+    #[serde(default)]
+    pub fork: bool,
+    pub owner: Option<PullRequestAuthor>,
 }
 
 #[derive(serde::Deserialize)]
@@ -373,7 +376,7 @@ impl GithubApp {
         .context("decoding the pull request")
     }
 
-    pub async fn pull_request_author_can_write(
+    pub async fn pull_request_user_can_write(
         &self,
         repo: &RepoSlug,
         user: &PullRequestAuthor,
@@ -383,7 +386,7 @@ impl GithubApp {
             permission: String,
             user: Option<GithubUserResponse>,
         }
-        let action = "checking the pull request author's repository access";
+        let action = "checking repository write access for a pull request user";
         let response = self
             .repo_response(
                 repo,
@@ -1419,7 +1422,11 @@ MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBALB1n9OQb2v0gQ0F0G0t0Q0G0t0Q0G0t
         let user = user
             .filter(|user| user["login"] == login)
             .ok_or(StatusCode::NOT_FOUND)?;
-        Ok(Json(json!({ "permission": "write", "user": user })))
+        let permission = pull
+            .as_ref()
+            .and_then(|pull| pull["fixture_user_permission"].as_str())
+            .unwrap_or("write");
+        Ok(Json(json!({ "permission": permission, "user": user })))
     }
 
     async fn mock_edit_thread(
