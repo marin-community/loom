@@ -175,6 +175,27 @@ pub async fn retract_input(
     Ok(text)
 }
 
+/// Clear the automatic interruption deadline on one queued input. The input
+/// stays queued and waits for the turn boundary instead of interrupting the
+/// running turn; anything already claimed for delivery, review feedback, or
+/// a stale key is rejected.
+pub async fn defer_input(db: &crate::db::Db, session: &str, delivery_key: &str) -> Result<()> {
+    let cleared = sqlx::query(
+        "UPDATE conversation_inbox SET interrupt_at = NULL
+          WHERE preferred_session_id = ? AND delivery_key = ? AND review_id IS NULL
+            AND state = 'queued'",
+    )
+    .bind(session)
+    .bind(delivery_key)
+    .execute(db)
+    .await?;
+    anyhow::ensure!(
+        cleared.rows_affected() == 1,
+        "this input is no longer queued"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum InboxLane<'a> {
     Review,
@@ -1103,6 +1124,119 @@ mod tests {
             .unwrap();
             assert_eq!(item.is_some(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn deferring_input_clears_its_deadline_until_the_turn_boundary() {
+        let (db, review) = claimed_inbox().await;
+        consume_conversation_inbox(&db, &review.delivery_key, &review.claim_token, "acp-review")
+            .await
+            .unwrap();
+        let key = enqueue_prompt(&db, "acp-review", "hold this", Some("manual"), &[], true)
+            .await
+            .unwrap();
+        let branch: String =
+            sqlx::query_scalar("SELECT branch_id FROM sessions WHERE id = 'acp-review'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        let deadline = chrono::DateTime::parse_from_rfc3339(
+            &pending_inputs(&db, "acp-review").await.unwrap()[0]
+                .interrupt_at
+                .clone()
+                .unwrap(),
+        )
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+
+        defer_input(&db, "acp-review", &key).await.unwrap();
+        assert_eq!(
+            pending_inputs(&db, "acp-review").await.unwrap()[0].interrupt_at,
+            None
+        );
+        assert!(!has_due_input(&db, "acp-review", None).await.unwrap());
+        // Even once the original deadline has passed, the interrupt-only path
+        // leaves the deferred input alone...
+        assert!(claim_at(
+            &db,
+            &branch,
+            "acp-review",
+            Some("owner"),
+            |_, _| false,
+            deadline + chrono::TimeDelta::minutes(5),
+            InboxLane::Session {
+                interrupt_only: true,
+                delivery_key: None,
+            },
+        )
+        .await
+        .unwrap()
+        .is_none());
+        // ...while an idle claim still takes it at the turn boundary.
+        let item = claim_input(
+            &db,
+            &branch,
+            "acp-review",
+            None,
+            |_, _| false,
+            false,
+            Some(&key),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(item.delivery_key, key);
+
+        // A claimed input can no longer defer.
+        enqueue_prompt(&db, "acp-review", "claimed", Some("manual"), &[], true)
+            .await
+            .unwrap();
+        let claimed = claim_input(&db, &branch, "acp-review", None, |_, _| false, false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(defer_input(&db, "acp-review", &claimed.delivery_key)
+            .await
+            .is_err());
+
+        // Review feedback shares the inbox but never carries an auto-send
+        // deadline, so deferring it is rejected rather than a no-op success.
+        sqlx::query(
+            "INSERT INTO conversation_inbox
+                (delivery_key, review_id, branch_id, preferred_session_id, payload)
+             VALUES ('review:queued', 1, ?, 'acp-review', 'review text')",
+        )
+        .bind(&branch)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(defer_input(&db, "acp-review", "review:queued")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn appending_to_a_deferred_draft_keeps_its_cancelled_deadline() {
+        let (db, review) = claimed_inbox().await;
+        consume_conversation_inbox(&db, &review.delivery_key, &review.claim_token, "acp-review")
+            .await
+            .unwrap();
+        let key = enqueue_prompt(&db, "acp-review", "hold this", Some("manual"), &[], true)
+            .await
+            .unwrap();
+        defer_input(&db, "acp-review", &key).await.unwrap();
+
+        let appended = enqueue_prompt(&db, "acp-review", "and this too", Some("manual"), &[], true)
+            .await
+            .unwrap();
+        assert_eq!(appended, key);
+        let pending = pending_inputs(&db, "acp-review").await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].text, "hold this\n\nand this too");
+        assert_eq!(
+            pending[0].interrupt_at, None,
+            "a draft keeps the deadline its author cancelled: {pending:?}"
+        );
     }
 
     #[tokio::test]

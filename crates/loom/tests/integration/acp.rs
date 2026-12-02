@@ -3401,6 +3401,91 @@ async fn overdue_queued_prompt_interrupts_ordinary_work() {
         .unwrap());
 }
 
+/// `sessions.prompt.defer` cancels a queued prompt's auto-send: the deadline
+/// clears, the running turn finishes on its own, and the input is delivered
+/// at that turn boundary without the interruption note a policy
+/// cancellation would add.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_queued_prompt_waits_for_the_turn_boundary() {
+    let ts = TestServer::start().await;
+    let id = "acp-deferred-prompt";
+    start_new(&ts, id, None, None).await;
+
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "wait:2500|say:stale-work", "session": id }),
+        )
+        .await
+        .unwrap();
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "say:queued-feedback", "session": id }),
+        )
+        .await
+        .unwrap();
+    let pending = loom::conversation_inbox::pending_inputs(&ts.state.db, id)
+        .await
+        .unwrap();
+    assert!(
+        pending[0].interrupt_at.is_some(),
+        "a queued prompt carries an interrupt deadline: {pending:?}"
+    );
+    let key = pending[0].delivery_key.clone();
+
+    let deferred = ts
+        .client
+        .post(
+            "/api/sessions/prompt/defer",
+            json!({ "delivery_key": key, "session": id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deferred["delivery_key"], key, "response: {deferred}");
+    let pending = loom::conversation_inbox::pending_inputs(&ts.state.db, id)
+        .await
+        .unwrap();
+    assert_eq!(pending[0].interrupt_at, None, "{pending:?}");
+    assert!(
+        !loom::conversation_inbox::has_due_input(&ts.state.db, id, None)
+            .await
+            .unwrap()
+    );
+    assert!(ts
+        .client
+        .post(
+            "/api/sessions/prompt/defer",
+            json!({ "delivery_key": format!("{key}:gone"), "session": id }),
+        )
+        .await
+        .is_err());
+
+    let chat = poll_chat(&ts, id, Duration::from_secs(10), |blocks| {
+        let finished_naturally = blocks.iter().any(|block| {
+            block["turn"] == 0
+                && block["kind"] == "turn_end"
+                && block["payload"]["stop_reason"] != "cancelled"
+        });
+        let delivered = blocks
+            .iter()
+            .any(|block| block["turn"] == 1 && block["kind"] == "user_message");
+        finished_naturally && delivered
+    })
+    .await;
+    let blocks = chat["blocks"].as_array().unwrap();
+    let delivered = blocks
+        .iter()
+        .find(|block| block["turn"] == 1 && block["kind"] == "user_message")
+        .unwrap_or_else(|| panic!("the queued prompt's turn: {chat}"));
+    let text = delivered["payload"]["text"].as_str().unwrap();
+    assert_eq!(
+        text, "say:queued-feedback",
+        "delivered at the boundary without an interruption note"
+    );
+}
+
 /// User-console feedback is immediate. Without steering support, that is one
 /// atomic stop-and-replace operation rather than a queue write followed by a
 /// second promotion request.

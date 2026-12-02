@@ -16,6 +16,7 @@ import {
   stopAndSendSession,
   forceQueuedSession,
   retractQueuedSession,
+  deferQueuedSession,
   interruptSession,
   answerPermission,
   setSessionMode,
@@ -553,6 +554,7 @@ const composerInput = ref<HTMLTextAreaElement | null>(null);
 const sending = ref(false);
 const sendingReplacement = ref(false);
 const editingQueued = ref(false);
+const cancellingAutoSend = ref(false);
 const sendError = ref('');
 const composerVisible = computed(() => canSend(props.session));
 const selectedFiles = ref<string[]>([]);
@@ -804,6 +806,26 @@ async function forceQueued(deliveryKey?: string) {
     sendError.value = (e as Error).message ?? 'Failed to send queued feedback';
   } finally {
     sending.value = false;
+  }
+}
+
+// Cancelling the deadline keeps the input queued; it just waits for the running
+// turn to end instead of interrupting it. The queue SSE carries the durable
+// view, so the local edit only bridges until it arrives.
+async function cancelAutoSend(deliveryKey: string) {
+  if (cancellingAutoSend.value) return;
+  cancellingAutoSend.value = true;
+  sendError.value = '';
+  try {
+    await deferQueuedSession(id.value, deliveryKey);
+    pendingInputs.value = pendingInputs.value.map((input) =>
+      input.delivery_key === deliveryKey ? { ...input, interrupt_at: null } : input,
+    );
+  } catch (e) {
+    sendError.value = (e as Error).message ?? 'Failed to cancel auto-send';
+    await load({ preserve: true });
+  } finally {
+    cancellingAutoSend.value = false;
   }
 }
 
@@ -2276,6 +2298,17 @@ async function goToActivity(target: {
                 <span class="acp-update-timeout" data-testid="acp-update-timeout">
                   {{ inputTimeoutLabel(input) }}
                 </span>
+                <button
+                  v-if="input.state === 'queued' && turnLive && input.interrupt_at"
+                  type="button"
+                  class="acp-prompt-action"
+                  data-testid="acp-cancel-auto-send"
+                  :disabled="cancellingAutoSend"
+                  title="Keep this queued until the running turn ends instead of interrupting it automatically"
+                  @click="cancelAutoSend(input.delivery_key)"
+                >
+                  {{ cancellingAutoSend ? 'Cancelling…' : 'Cancel auto-send' }}
+                </button>
                 <RouterLink
                   v-if="input.source_channel_id"
                   :to="`/channels/${input.source_channel_id}#${input.source_message_id}`"

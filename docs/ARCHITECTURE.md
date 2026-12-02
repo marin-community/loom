@@ -512,8 +512,8 @@ keeps the pending request so its response can still be replayed.
 A prompt response racing a steer response is held unacknowledged
 until the steer settles, preserving the original turn’s completion boundary.
 
-Session updates and queued prompts store an immutable `interrupt_at` deadline
-(null for debug updates and doc-edit notices).
+Session updates and queued prompts store an `interrupt_at` deadline (null
+for debug updates and doc-edit notices; `sessions.prompt.defer` clears one).
 The one-second ACP inbox tick also checks deadlines during active work; wakes
 are hints and retries never reset the clock. Migration gives the existing
 backlog a fresh 60-second grace while preserving publication timestamps. Later
@@ -529,6 +529,10 @@ the key sends the oldest queued input. This preserves source provenance and
 other queued messages, resumes after Stop, and waits for compaction to finish.
 Only editable user feedback can be retracted. Adjacent user messages coalesce
 into one draft without crossing an intervening agent message.
+`sessions.prompt.defer` cancels a queued input's auto-send deadline — the
+input stays queued but waits for the turn boundary like a doc-edit notice,
+and a 409 reports input that is no longer queued, typically because
+delivery has already claimed it.
 An agent read or wait consumes any corresponding queued notice, while a peek
 and a human read do not. Use `channels wait --after <last-seen-seq> --kind result`
 for results; lifecycle waiting does not imply a result was published.

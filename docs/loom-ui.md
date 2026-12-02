@@ -100,7 +100,8 @@ the composer for editing without rewriting already-dispatched history, or
 promoted with **Stop & send**. User feedback and agent updates share one queue
 and the same **Stop & send** / **Send now** action. Queued feedback and
 ordinary agent updates carry an automatic delivery deadline and show its
-countdown; debug updates and doc-edit notices wait for the next turn.
+countdown; **Cancel auto-send** drops the deadline so the input waits for the
+next turn. Debug updates and doc-edit notices wait for the next turn.
 Forcing an update preserves its sender and leaves other queued feedback intact.
 Permission requests and runtime controls stay in
 the conversation that produced them; elapsed quiet time is evidence, not an

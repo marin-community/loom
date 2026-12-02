@@ -818,6 +818,11 @@ export const forceQueuedSession = (id: string, deliveryKey?: string) =>
 export const retractQueuedSession = (id: string, deliveryKey?: string) =>
   invokeOperation('sessions.prompt.retract', { session: id, delivery_key: deliveryKey });
 
+/** Cancel a queued input's auto-send deadline: it waits for the running turn to
+ * end instead of interrupting it. A 409 means it is no longer queued. */
+export const deferQueuedSession = (id: string, deliveryKey: string) =>
+  invokeOperation('sessions.prompt.defer', { session: id, delivery_key: deliveryKey });
+
 /** Worktree-backed completion for `@file` mentions in the ACP composer. */
 export const listSessionFiles = (id: string, query: string) =>
   invokeOperation('sessions.files', { q: query, session: id });

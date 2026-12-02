@@ -1318,6 +1318,7 @@ pub(super) fn bound_operations() -> Vec<Bound> {
         register::<ops::handoff::resolve::Op, _, _>(op_handoff_resolve),
         register::<ops::prompt::create::Op, _, _>(op_prompt_create),
         register::<ops::prompt::retract::Op, _, _>(op_prompt_retract),
+        register::<ops::prompt::defer::Op, _, _>(op_prompt_defer),
         register::<ops::resumption_cue::get::Op, _, _>(op_resumption_cue_get),
         register::<ops::resumption_cue::ensure::Op, _, _>(op_resumption_cue_ensure),
         register::<ops::permissions::answer::Op, _, _>(op_permissions_answer),
@@ -2663,6 +2664,23 @@ async fn op_prompt_retract(
         .await
         .map_err(|e| AppError::conflict(e.to_string()))?;
     Ok(ops::prompt::retract::RetractResult { text })
+}
+
+async fn op_prompt_defer(
+    context: OperationContext,
+    input: ops::prompt::defer::Input,
+) -> ApiResult<ops::prompt::defer::DeferResult> {
+    let st = &context.state;
+    let (session, _) = require_session(&st.db, &input.session).await?;
+    require_acp(&session)?;
+    let handle = require_acp_task(st, &session)?;
+    handle
+        .defer_pending(input.delivery_key.clone())
+        .await
+        .map_err(|e| AppError::conflict(e.to_string()))?;
+    Ok(ops::prompt::defer::DeferResult {
+        delivery_key: input.delivery_key,
+    })
 }
 
 async fn op_resumption_cue_get(
