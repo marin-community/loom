@@ -48,6 +48,7 @@
 
 mod images;
 pub mod probe;
+pub(crate) mod relay;
 mod wire;
 
 use std::collections::{HashMap, HashSet};
@@ -59,8 +60,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::future::Future;
 use tapestry::RelayEvent;
 use tokio::sync::{broadcast, mpsc, oneshot};
+
+use agent_client_protocol::v1::{ConnectionTo, Dispatch};
+use agent_client_protocol::UntypedMessage;
 
 use crate::chat::{self, kind, ChatBlockView};
 use crate::db::{now_iso, Db};
@@ -98,10 +103,16 @@ const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const GOAL_TURN_GRACE: Duration = crate::conversation_inbox::NORMAL_INTERRUPT_DELAY;
 
 /// Whether an adapter's setup error is the transient "not ready yet" class.
-/// Whether an adapter's setup error is the transient "not ready yet" class,
-/// per the harness that reported it.
+/// Whether an adapter's setup error is the transient "not ready yet" class.
+/// A builtin consults its harness descriptor; a custom adapter command may
+/// still be the claude adapter under an operator's name, so its setup-error
+/// class applies as the fallback.
 fn retryable_setup_error(harness: &str, error_text: &str) -> bool {
-    crate::harnesses::for_kind_str(harness).is_some_and(|h| h.retryable_setup_error(error_text))
+    match crate::harnesses::for_kind_str(harness) {
+        Some(harness) => harness.retryable_setup_error(error_text),
+        None => crate::harnesses::for_kind(crate::agent_kind::BuiltinAgentKind::Claude)
+            .retryable_setup_error(error_text),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -285,7 +296,11 @@ pub async fn validate_launch(
 
     let operation = async {
         let stream = crate::backend::subscribe_relay(&relay_name, 0).await?;
-        AcpPromptClient::new(stream).validate(&launch).await
+        run_transient(stream, |cx, _output| {
+            let launch = launch.clone();
+            async move { validate_session(&cx, &launch).await }
+        })
+        .await
     };
     let result = match tokio::time::timeout(timeout, operation).await {
         Ok(result) => result,
@@ -341,9 +356,12 @@ pub async fn prompt_once(
 
     let operation = async {
         let stream = crate::backend::subscribe_relay(&relay_name, 0).await?;
-        AcpPromptClient::new(stream)
-            .run(&launch, prompt, model, effort)
-            .await
+        run_transient(stream, |cx, output| {
+            let launch = launch.clone();
+            let prompt = prompt.to_string();
+            async move { run_prompt(&cx, &launch, &prompt, model, effort, output).await }
+        })
+        .await
     };
     let result = match tokio::time::timeout(timeout, operation).await {
         Ok(result) => result,
@@ -362,14 +380,6 @@ pub async fn prompt_once(
     }
 }
 
-struct AcpPromptClient {
-    stream: tapestry::RelayStream,
-    next_id: u64,
-    session_id: String,
-    output: String,
-    output_oversized: bool,
-}
-
 fn validate_mcp_capabilities(
     launch: &AcpLaunch,
     capabilities: &wire::AgentCapabilities,
@@ -384,277 +394,402 @@ fn validate_mcp_capabilities(
     Ok(())
 }
 
-impl AcpPromptClient {
-    fn new(stream: tapestry::RelayStream) -> Self {
-        Self {
-            stream,
-            next_id: 0,
-            session_id: String::new(),
-            output: String::new(),
-            output_oversized: false,
-        }
-    }
+/// Agent prose a one-shot prompt has collected so far, filled by the
+/// connection's dispatch handler and read once the prompt settles.
+#[derive(Default)]
+struct TransientOutput {
+    text: String,
+    oversized: bool,
+}
 
-    async fn open_new_session(&mut self, launch: &AcpLaunch) -> Result<wire::NewSessionResult> {
-        let initialized = self
-            .request(method::INITIALIZE, wire::initialize_params(&launch.harness))
-            .await?;
-        let initialized: wire::InitializeResult =
-            serde_json::from_value(initialized).context("invalid ACP initialize response")?;
-        validate_mcp_capabilities(launch, &initialized.agent_capabilities)?;
-        let (cwd, meta) = match &launch.new_or_load {
-            NewOrLoad::New { cwd, meta } => (cwd, meta.as_ref()),
-            NewOrLoad::Load { .. } => bail!("transient ACP operation requires a fresh session"),
-        };
-        let opened = self
-            .request(
-                method::SESSION_NEW,
-                wire::new_session_params(
-                    &cwd.to_string_lossy(),
-                    &launch.mcp_servers,
-                    &launch.additional_directories,
-                    meta,
-                ),
-            )
-            .await?;
-        let opened: wire::NewSessionResult =
-            serde_json::from_value(opened).context("invalid ACP session/new response")?;
-        self.session_id.clone_from(&opened.session_id);
-        Ok(opened)
-    }
-
-    async fn validate(mut self, launch: &AcpLaunch) -> Result<()> {
-        let opened = self.open_new_session(launch).await?;
-        let mut options = opened.config_options.unwrap_or_default();
-
-        // `validate` only runs for a fresh session (asserted above).
-        for (kind, desired) in launch_config_steps(launch) {
-            let Some(selector) = launch_selector(kind) else {
-                continue;
-            };
-            let Some(desired) = launch_config_value(launch, &options, selector, desired) else {
-                continue;
-            };
-            let Some(matched) = crate::catalog::selectors::find(&options, selector) else {
-                // Some adapters apply launch selectors out of band and do not
-                // advertise a matching ACP control. session/new is authoritative
-                // for those runtimes, just as it is during the durable handshake.
-                continue;
-            };
-            if matched.current.as_deref() == Some(desired.as_str()) {
-                continue;
-            }
-            let Some(raw) = crate::catalog::selectors::raw_value(&options, selector, &desired)
-            else {
-                bail!(
-                    "launch {kind} '{desired}' is not an available value{}",
-                    advertised_suffix(&options, &matched.id, kind)
-                );
-            };
-            options = self
-                .set_config_option(&matched.id, raw)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to select launch {kind} '{desired}'{}",
-                        advertised_suffix(&options, &matched.id, kind)
-                    )
-                })?;
-        }
-
-        let available = opened
-            .modes
-            .as_ref()
-            .map(|modes| mode_ids(&modes.available_modes))
-            .unwrap_or_default();
-        if let Some(mode) = advertised_launch_mode(launch, &available) {
-            if !available.is_empty() && !available.iter().any(|candidate| candidate == mode) {
-                bail!(
-                    "launch mode '{mode}' is not available (available modes: {})",
-                    available.join(", ")
-                );
-            }
-            self.request(
-                method::SESSION_SET_MODE,
-                wire::set_mode_params(&self.session_id, mode),
-            )
-            .await
-            .with_context(|| format!("failed to select launch mode '{mode}'"))?;
-        }
-        Ok(())
-    }
-
-    async fn run(
-        mut self,
-        launch: &AcpLaunch,
-        prompt: &str,
-        model: AcpPromptModel<'_>,
-        effort: AcpPromptEffort<'_>,
-    ) -> Result<Option<AcpPromptOutput>> {
-        let opened = self.open_new_session(launch).await?;
-        let mut options = opened.config_options.unwrap_or_default();
-
-        let model = match model {
-            AcpPromptModel::Default => crate::catalog::selectors::current_model(&options),
-            AcpPromptModel::Exact(value) => {
-                let Some((model_config, model)) =
-                    preferred_config_value(&options, "model", &[value], false)
-                else {
-                    return Ok(None);
-                };
-                options = self
-                    .set_config_option(&model_config, Value::String(model.clone()))
-                    .await?;
-                Some(model)
-            }
-            AcpPromptModel::FirstContaining(preferences) => {
-                let Some((model_config, model)) =
-                    preferred_config_value(&options, "model", preferences, true)
-                else {
-                    return Ok(None);
-                };
-                options = self
-                    .set_config_option(&model_config, Value::String(model.clone()))
-                    .await?;
-                Some(model)
-            }
-        };
-        match effort {
-            AcpPromptEffort::Default => {}
-            AcpPromptEffort::Exact(value) => {
-                let Some((effort_config, effort)) =
-                    preferred_config_value(&options, "effort", &[value], false)
-                else {
-                    return Ok(None);
-                };
-                self.set_config_option(&effort_config, Value::String(effort))
-                    .await?;
-            }
-            AcpPromptEffort::Prefer(value) => {
-                if let Some((effort_config, effort)) =
-                    preferred_config_value(&options, "effort", &[value], false)
-                {
-                    self.set_config_option(&effort_config, Value::String(effort))
-                        .await?;
-                }
-            }
-        }
-        if let Some(mode) = opened
-            .modes
-            .as_ref()
-            .and_then(|modes| preferred_mode(&modes.available_modes))
-        {
-            self.request(
-                method::SESSION_SET_MODE,
-                wire::set_mode_params(&self.session_id, &mode),
-            )
-            .await?;
-        } else if let Some((mode_config, mode)) =
-            preferred_config_value(&options, "mode", &["plan", "read-only"], false)
-        {
-            self.set_config_option(&mode_config, Value::String(mode))
-                .await?;
-        }
-
-        self.output.clear();
-        self.output_oversized = false;
-        let result = self
-            .request(
-                method::SESSION_PROMPT,
-                wire::prompt_params(&self.session_id, prompt, &[]),
-            )
-            .await?;
-        let result: wire::PromptResult =
-            serde_json::from_value(result).context("invalid ACP session/prompt response")?;
-        if result.stop_reason == "cancelled" || self.output_oversized {
-            return Ok(None);
-        }
-        let text = self.output.trim();
-        if text.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(AcpPromptOutput {
-            text: text.to_string(),
-            model,
-        }))
-    }
-
-    async fn set_config_option(&mut self, id: &str, value: Value) -> Result<Vec<Value>> {
-        let result = self
-            .request(
-                method::SESSION_SET_CONFIG_OPTION,
-                wire::set_config_option_params(&self.session_id, id, value),
-            )
-            .await?;
-        let result: wire::SetConfigOptionResult = serde_json::from_value(result)
-            .context("invalid ACP session/set_config_option response")?;
-        Ok(result.config_options)
-    }
-
-    async fn request(&mut self, method_name: &str, params: Value) -> Result<Value> {
-        self.next_id += 1;
-        let request_id = self.next_id;
-        self.stream
-            .write(&wire::request_line(request_id, method_name, params))
-            .await?;
-        loop {
-            match self.stream.recv().await {
-                Some(RelayEvent::Frame { seq, payload }) => {
-                    let incoming: Incoming = serde_json::from_slice(&payload)
-                        .context("invalid JSON-RPC frame from ACP prompt adapter")?;
-                    if incoming.kind() == IncomingKind::Response
-                        && incoming.id.as_ref().and_then(Value::as_u64) == Some(request_id)
-                    {
-                        self.stream.ack(seq).await?;
-                        if let Some(error) = incoming.error {
-                            bail!("ACP {method_name} failed: {error}");
-                        }
-                        return incoming
-                            .result
-                            .ok_or_else(|| anyhow!("ACP {method_name} returned no result"));
-                    }
-                    self.handle_incoming(incoming).await?;
-                    self.stream.ack(seq).await?;
-                }
-                Some(RelayEvent::Exit { status }) => {
-                    bail!("ACP prompt adapter exited with status {status:?}")
-                }
-                None => bail!("ACP prompt relay closed"),
-            }
-        }
-    }
-
-    async fn handle_incoming(&mut self, incoming: Incoming) -> Result<()> {
-        match incoming.kind() {
-            IncomingKind::Notification
-                if incoming.method.as_deref() == Some(method::SESSION_UPDATE) =>
-            {
-                let notification: SessionNotification =
-                    serde_json::from_value(incoming.params.unwrap_or(Value::Null))?;
-                if let SessionUpdate::AgentMessageChunk { content } = notification.update {
-                    if let Some(text) = content.text() {
-                        if self.output.len() + text.len() <= ONE_SHOT_OUTPUT_MAX_BYTES {
-                            self.output.push_str(text);
+/// One transient relay session driven through the `agent-client-protocol`
+/// crate: [`relay::bridge`] maps the relay onto the crate's line transport,
+/// and the dispatch handler cancels permission requests, names other agent
+/// requests unsupported, and collects agent prose into the shared output.
+///
+/// Frames are acked as their handler completes: a transient session never
+/// re-attaches, so there is no journal to hold acks back for.
+async fn run_transient<T, F, Fut>(stream: tapestry::RelayStream, body: F) -> Result<T>
+where
+    F: FnOnce(
+        ConnectionTo<agent_client_protocol::Agent>,
+        Arc<Mutex<TransientOutput>>,
+    ) -> Fut,
+    Fut: Future<Output = Result<T>> + Send,
+    T: Send,
+{
+    let (bridge, transport, driver) = relay::bridge(stream);
+    let seqs = bridge.seqs.clone();
+    let output = Arc::new(Mutex::new(TransientOutput::default()));
+    let handler_output = output.clone();
+    weaver_core::spawn_boxed(Box::pin(driver.run()));
+    let (result_tx, result_rx) = oneshot::channel::<Result<T>>();
+    let connected = agent_client_protocol::Client
+        .v1()
+        .name("loom")
+        .on_receive_dispatch(
+            async move |dispatch: Dispatch<UntypedMessage, UntypedMessage>, _cx| {
+                let outcome: Result<(), agent_client_protocol::Error> = match dispatch {
+                    Dispatch::Request(request, responder) => {
+                        // A transient prompt surfaces permission requests to
+                        // nobody: cancel rather than reply with a shapeless
+                        // empty result, and name any other request
+                        // unsupported.
+                        if request.method == method::SESSION_REQUEST_PERMISSION {
+                            responder.respond(serde_json::json!({ "outcome": "cancelled" }))
                         } else {
-                            self.output_oversized = true;
+                            responder.respond_with_error(
+                                agent_client_protocol::Error::method_not_found(),
+                            )
                         }
                     }
+                    Dispatch::Notification(notification) => {
+                        collect_agent_text(&handler_output, notification);
+                        Ok(())
+                    }
+                    Dispatch::Response(result, router) => router.route_with_result(result),
+                };
+                if let Some(seq) = seqs.pop() {
+                    let _ = bridge.ack(seq);
                 }
+                outcome
+            },
+            agent_client_protocol::on_receive_dispatch!(),
+        )
+        .connect_with(transport, move |cx| {
+            let run = body(cx, output);
+            async move {
+                // The body's own error carries the anyhow context chain the
+                // caller reports; hand it out intact and let the connection
+                // wind down cleanly rather than routing it through the
+                // transport error type, which flattens it.
+                let _ = result_tx.send(run.await);
+                Ok::<(), agent_client_protocol::Error>(())
             }
-            IncomingKind::Request
-                if incoming.method.as_deref() == Some(method::SESSION_REQUEST_PERMISSION) =>
-            {
-                let id = incoming
-                    .id
-                    .ok_or_else(|| anyhow!("ACP permission request had no id"))?;
-                self.stream
-                    .write(&wire::response_line(&id, wire::permission_cancelled()))
-                    .await?;
-            }
-            _ => {}
-        }
-        Ok(())
+        })
+        .await;
+    match result_rx.await {
+        Ok(result) => result,
+        // The channel only drops without a result when the connection died
+        // before the body finished; surface the transport-level cause.
+        Err(_) => match connected {
+            Err(error) => Err(anyhow!("transient ACP session failed: {error}")),
+            Ok(()) => Err(anyhow!("transient ACP session ended before it finished")),
+        },
     }
+}
+
+/// Append one `session/update` notification's agent prose to the output.
+fn collect_agent_text(
+    output: &Mutex<TransientOutput>,
+    notification: agent_client_protocol::UntypedMessage,
+) {
+    if notification.method != method::SESSION_UPDATE {
+        return;
+    }
+    let Ok(update) =
+        serde_json::from_value::<wire::SessionNotification>(notification.params.clone())
+    else {
+        return;
+    };
+    if let wire::SessionUpdate::AgentMessageChunk { content } = update.update {
+        let Some(text) = content.text() else {
+            return;
+        };
+        let mut output = output.lock().unwrap();
+        if output.text.len() + text.len() <= ONE_SHOT_OUTPUT_MAX_BYTES {
+            output.text.push_str(text);
+        } else {
+            output.oversized = true;
+        }
+    }
+}
+
+/// Send one request and await its response. `timeout` bounds the wait; `None`
+/// defers to the caller's overall budget.
+async fn acp_request(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    method_name: &str,
+    params: Value,
+    timeout: Option<Duration>,
+) -> Result<Value> {
+    let sent = cx
+        .send_request::<UntypedMessage>(UntypedMessage::new(method_name, params)?)
+        .block_task();
+    let result = match timeout {
+        Some(timeout) => match tokio::time::timeout(timeout, sent).await {
+            Ok(result) => result,
+            Err(_) => bail!("timed out waiting for ACP {method_name} after {timeout:?}"),
+        },
+        None => sent.await,
+    };
+    result.with_context(|| format!("ACP {method_name} failed"))
+}
+
+/// Initialize the adapter and open a fresh session. `validate` only runs for a
+/// fresh session (asserted by its callers).
+async fn open_new_session(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    launch: &AcpLaunch,
+) -> Result<wire::NewSessionResult> {
+    let initialized = acp_request(
+        cx,
+        method::INITIALIZE,
+        wire::initialize_params(&launch.harness),
+        Some(launch.setup_timeout),
+    )
+    .await?;
+    let initialized: wire::InitializeResult = serde_json::from_value(initialized)
+        .context("invalid ACP initialize response")?;
+    validate_mcp_capabilities(launch, &initialized.agent_capabilities)?;
+    let (cwd, meta) = match &launch.new_or_load {
+        NewOrLoad::New { cwd, meta } => (cwd, meta.as_ref()),
+        NewOrLoad::Load { .. } => bail!("transient ACP operation requires a fresh session"),
+    };
+    let opened = acp_request(
+        cx,
+        method::SESSION_NEW,
+        wire::new_session_params(
+            &cwd.to_string_lossy(),
+            &launch.mcp_servers,
+            &launch.additional_directories,
+            meta,
+        ),
+        Some(launch.setup_timeout),
+    )
+    .await?;
+    let opened: wire::NewSessionResult =
+        serde_json::from_value(opened).context("invalid ACP session/new response")?;
+    Ok(opened)
+}
+
+async fn set_config_option(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    session_id: &str,
+    id: &str,
+    raw: Value,
+    timeout: Duration,
+) -> Result<Vec<Value>> {
+    let result = acp_request(
+        cx,
+        method::SESSION_SET_CONFIG_OPTION,
+        wire::set_config_option_params(session_id, id, raw),
+        Some(timeout),
+    )
+    .await?;
+    let result: wire::SetConfigOptionResult = serde_json::from_value(result)
+        .context("invalid ACP session/set_config_option response")?;
+    Ok(result.config_options)
+}
+
+/// Validate a launch's model/effort/mode selectors against the real adapter
+/// handshake, since entitlements aren't reliably known from static metadata.
+async fn validate_session(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    launch: &AcpLaunch,
+) -> Result<()> {
+    let opened = open_new_session(cx, launch).await?;
+    let mut options = opened.config_options.unwrap_or_default();
+    let session_id = opened.session_id.clone();
+
+    for (kind, desired) in launch_config_steps(launch) {
+        let Some(selector) = launch_selector(kind) else {
+            continue;
+        };
+        let Some(desired) = launch_config_value(launch, &options, selector, desired) else {
+            continue;
+        };
+        let Some(matched) = crate::catalog::selectors::find(&options, selector) else {
+            // Some adapters apply launch selectors out of band and do not
+            // advertise a matching ACP control. session/new is authoritative
+            // for those runtimes, just as it is during the durable handshake.
+            continue;
+        };
+        if matched.current.as_deref() == Some(desired.as_str()) {
+            continue;
+        }
+        let Some(raw) = crate::catalog::selectors::raw_value(&options, selector, &desired)
+        else {
+            bail!(
+                "launch {kind} '{desired}' is not an available value{}",
+                advertised_suffix(&options, &matched.id, kind)
+            );
+        };
+        options = set_config_option(
+            cx,
+            &session_id,
+            &matched.id,
+            raw,
+            launch.setup_timeout,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "failed to select launch {kind} '{desired}'{}",
+                advertised_suffix(&options, &matched.id, kind)
+            )
+        })?;
+    }
+
+    let available = opened
+        .modes
+        .as_ref()
+        .map(|modes| mode_ids(&modes.available_modes))
+        .unwrap_or_default();
+    if let Some(mode) = advertised_launch_mode(launch, &available) {
+        if !available.is_empty() && !available.iter().any(|candidate| candidate == mode) {
+            bail!(
+                "launch mode '{mode}' is not available (available modes: {})",
+                available.join(", ")
+            );
+        }
+        acp_request(
+            cx,
+            method::SESSION_SET_MODE,
+            wire::set_mode_params(&session_id, mode),
+            Some(launch.setup_timeout),
+        )
+        .await
+        .with_context(|| format!("failed to select launch mode '{mode}'"))?;
+    }
+    Ok(())
+}
+
+/// Run one isolated prompt to completion. Model and effort are selected
+/// through the adapter's live `configOptions`, never a provider CLI.
+async fn run_prompt(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    launch: &AcpLaunch,
+    prompt: &str,
+    model: AcpPromptModel<'_>,
+    effort: AcpPromptEffort<'_>,
+    output: Arc<Mutex<TransientOutput>>,
+) -> Result<Option<AcpPromptOutput>> {
+    let opened = open_new_session(cx, launch).await?;
+    let session_id = opened.session_id.clone();
+    let mut options = opened.config_options.unwrap_or_default();
+
+    let model = match model {
+        AcpPromptModel::Default => crate::catalog::selectors::current_model(&options),
+        AcpPromptModel::Exact(value) => {
+            let Some((model_config, model)) =
+                preferred_config_value(&options, "model", &[value], false)
+            else {
+                return Ok(None);
+            };
+            options = set_config_option(
+                cx,
+                &session_id,
+                &model_config,
+                Value::String(model.clone()),
+                launch.setup_timeout,
+            )
+            .await?;
+            Some(model)
+        }
+        AcpPromptModel::FirstContaining(preferences) => {
+            let Some((model_config, model)) =
+                preferred_config_value(&options, "model", preferences, true)
+            else {
+                return Ok(None);
+            };
+            options = set_config_option(
+                cx,
+                &session_id,
+                &model_config,
+                Value::String(model.clone()),
+                launch.setup_timeout,
+            )
+            .await?;
+            Some(model)
+        }
+    };
+    match effort {
+        AcpPromptEffort::Default => {}
+        AcpPromptEffort::Exact(value) => {
+            let Some((effort_config, effort)) =
+                preferred_config_value(&options, "effort", &[value], false)
+            else {
+                return Ok(None);
+            };
+            set_config_option(
+                cx,
+                &session_id,
+                &effort_config,
+                Value::String(effort),
+                launch.setup_timeout,
+            )
+            .await?;
+        }
+        AcpPromptEffort::Prefer(value) => {
+            if let Some((effort_config, effort)) =
+                preferred_config_value(&options, "effort", &[value], false)
+            {
+                set_config_option(
+                    cx,
+                    &session_id,
+                    &effort_config,
+                    Value::String(effort),
+                    launch.setup_timeout,
+                )
+                .await?;
+            }
+        }
+    }
+    if let Some(mode) = opened
+        .modes
+        .as_ref()
+        .and_then(|modes| preferred_mode(&modes.available_modes))
+    {
+        acp_request(
+            cx,
+            method::SESSION_SET_MODE,
+            wire::set_mode_params(&session_id, &mode),
+            Some(launch.setup_timeout),
+        )
+        .await?;
+    } else if let Some((mode_config, mode)) =
+        preferred_config_value(&options, "mode", &["plan", "read-only"], false)
+    {
+        set_config_option(
+            cx,
+            &session_id,
+            &mode_config,
+            Value::String(mode),
+            launch.setup_timeout,
+        )
+        .await?;
+    }
+
+    {
+        let mut buffer = output.lock().unwrap();
+        buffer.text.clear();
+        buffer.oversized = false;
+    }
+    let result = acp_request(
+        cx,
+        method::SESSION_PROMPT,
+        wire::prompt_params(&session_id, prompt, &[]),
+        None,
+    )
+    .await?;
+    let result: wire::PromptResult =
+        serde_json::from_value(result).context("invalid ACP session/prompt response")?;
+    let (text, oversized) = {
+        let buffer = output.lock().unwrap();
+        (buffer.text.clone(), buffer.oversized)
+    };
+    if result.stop_reason == "cancelled" || oversized {
+        return Ok(None);
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(AcpPromptOutput {
+        text: text.to_string(),
+        model,
+    }))
 }
 
 /// The parenthetical the launch error uses when the adapter listed choices.
@@ -718,18 +853,28 @@ fn launch_config_value(
     selector: crate::catalog::selectors::Selector,
     desired: String,
 ) -> Option<String> {
-    crate::harnesses::for_kind_str(&launch.harness)?.launch_config_value(
-        launch.initial_model.as_deref(),
-        launch.initial_effort.as_deref(),
-        selector,
-        &desired,
-        options,
-    )
+    match crate::harnesses::for_kind_str(&launch.harness) {
+        Some(harness) => harness.launch_config_value(
+            launch.initial_model.as_deref(),
+            launch.initial_effort.as_deref(),
+            selector,
+            &desired,
+            options,
+        ),
+        // A custom adapter takes launch selectors as written.
+        None => Some(desired),
+    }
 }
 
 fn advertised_launch_mode<'a>(launch: &'a AcpLaunch, available: &[String]) -> Option<&'a str> {
-    crate::harnesses::for_kind_str(&launch.harness)?
-        .advertised_launch_mode(launch.mode.as_deref().unwrap_or(""), available)
+    match crate::harnesses::for_kind_str(&launch.harness) {
+        Some(harness) => harness.advertised_launch_mode(launch.mode.as_deref()?, available),
+        // A custom adapter's mode namespace is its own: pass the id through.
+        None => {
+            let mode = launch.mode.as_deref()?.trim();
+            (!mode.is_empty()).then_some(mode)
+        }
+    }
 }
 
 fn mode_ids(modes: &[Value]) -> Vec<String> {
