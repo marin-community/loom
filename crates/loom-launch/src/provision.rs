@@ -393,11 +393,11 @@ async fn create_inner(
     // Acquire both the capacity gate and the template-lifetime gate. Profile
     // edits, retirement, recreation, clone, and environment mutation use the
     // same permit; holding it through session insertion prevents race windows.
-    let _profile_permit = st.launch_gate.acquire_profile(&selected_profile_name).await;
+    let profile_permit = st.launch_gate.acquire_profile(&selected_profile_name).await;
     // Custom-agent and custom-MCP mutations share this boundary. Keep the
     // exact registry generation accepted below through command construction
     // and runtime startup.
-    let _resolver_permit = st.launch_gate.acquire_resolver().await;
+    let _resolver_permit = st.launch_gate.read_resolver().await;
     let options = crate::launch::ResolveOptions {
         default_class: matches!(origin, "watch" | "actions" | "ops")
             .then(|| "automation".to_string()),
@@ -487,9 +487,7 @@ async fn create_inner(
         }
     }
     let managed_repo = req.repo.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    // Resolve the stable repository identity without mutating it, then hold its
-    // launch permit through clone/fetch, worktree setup, and agent startup. A
-    // different repository gets a different permit and remains independent.
+    // Resolve the stable identity before touching the shared checkout.
     let repo_key = match managed_repo {
         Some(input) => repo::registered_path(&st.db, input)
             .await
@@ -505,9 +503,6 @@ async fn create_inner(
         }
     };
     let repo_key = repo_key.canonicalize().unwrap_or(repo_key);
-    tracing::debug!(repo = %repo_key.display(), "waiting for repository launch gate");
-    let launch_permit = st.launch_gate.acquire(&repo_key).await;
-    tracing::debug!(repo = %repo_key.display(), "acquired repository launch gate");
 
     // Recheck capacity while holding the profile-wide admission gate. The
     // permit remains live through session insertion, so launches against
@@ -526,20 +521,23 @@ async fn create_inner(
         .with_preview(fresh.view));
     }
 
-    // Now acquire the managed clone (inside the gate), or reuse the local root
-    // resolved above. The traversal / allowlist boundary lives in `repo`.
+    // Serialize clone/fetch separately from worktree allocation so profile
+    // and adapter preparation leave the checkout available.
     let base_revision = if req.existing_branch.is_none() {
         req.base.as_deref()
     } else {
         None
     };
     let repo_root = match managed_repo {
-        Some(input) => repo::resolve_clone(&st.db, input, base_revision, st.trigger.app())
-            .await
-            .map_err(|e| match e {
-                repo::ResolveError::BadRequest(m) => ProvisionError::invalid(m),
-                repo::ResolveError::Clone(m) => ProvisionError::external_failure(m),
-            })?,
+        Some(input) => {
+            let _clone_permit = st.launch_gate.acquire(&repo_key).await;
+            repo::resolve_clone(&st.db, input, base_revision, st.trigger.app())
+                .await
+                .map_err(|e| match e {
+                    repo::ResolveError::BadRequest(m) => ProvisionError::invalid(m),
+                    repo::ResolveError::Clone(m) => ProvisionError::external_failure(m),
+                })?
+        }
         None => repo_key,
     };
     // Canonicalize so repo identity matches the `weaver` CLI's resolver — issues
@@ -784,12 +782,21 @@ async fn create_inner(
         ));
     }
 
+    let launch_permit = st.launch_gate.acquire(&repo_root).await;
+
     // Unless the caller pins a base, fork from a freshly-fetched `origin/<default
     // branch>` so new work starts from the latest mainline. `default_base`
     // degrades to the current branch on a remote-less repo.
     let mut base = match req.base.clone() {
         Some(b) => b,
-        None => git::default_base(&repo_root).await?,
+        None => {
+            let refresh = if managed_repo.is_some() {
+                git::DefaultBaseRefresh::AlreadyFetched
+            } else {
+                git::DefaultBaseRefresh::Fetch
+            };
+            git::default_base(&repo_root, refresh).await?
+        }
     };
     tracing::debug!(base = %base, "resolved base branch");
 
@@ -1087,16 +1094,19 @@ async fn create_inner(
     .await;
     set_env(&mut extra_env, "LOOM_TOKEN", session_token);
     set_env(&mut extra_env, "LOOM_SESSION_ID", session_id.clone());
-    let session = if protocol == "acp" {
-        // The ACP path inserts the row *first* — `acp::start` binds a relay to it
-        // and reads it back — then brings up the headless adapter over the relay.
+    // The row reserves the branch and counts against the profile before the
+    // child starts or presents its session-bound credential.
+    let session =
+        crate::session_layout::insert_session(&st.db, &st.bus, &new_session, &launch_policy)
+            .await?;
+    drop(launch_permit);
+    drop(profile_permit);
+
+    if protocol == "acp" {
         tracing::info!(
             session = %session_id, branch = %branch.id, runtime = %runtime,
             work_dir = %work_dir.display(), mode = %mode, "launching acp session"
         );
-        let session =
-            crate::session_layout::insert_session(&st.db, &st.bus, &new_session, &launch_policy)
-                .await?;
         // A custom ACP agent supplies the exact adapter command accepted by
         // canonical resolution; registry edits after preview cannot replace it.
         let launch = agent::build_acp_launch(
@@ -1173,7 +1183,6 @@ async fn create_inner(
             );
         }
         tracing::info!(session = %session.id, branch = %branch.id, "acp session launched");
-        session
     } else {
         tracing::info!(
             session = %session_id,
@@ -1183,13 +1192,6 @@ async fn create_inner(
             env_vars = extra_env.len(),
             "launching agent terminal"
         );
-        // Make the session-bound token resolvable before the child starts. A
-        // terminal agent may call back into loom as soon as its shell execs;
-        // inserting after `agent::launch` left a race where that first request
-        // saw a correctly minted token as unauthorized.
-        let session =
-            crate::session_layout::insert_session(&st.db, &st.bus, &new_session, &launch_policy)
-                .await?;
         if let Err(e) = agent::launch(
             &st.db,
             &agent::LaunchSpec {
@@ -1218,12 +1220,7 @@ async fn create_inner(
             return Err(ProvisionError::internal(e.to_string()));
         }
         tracing::info!(session = %session_id, branch = %branch.id, "agent terminal launched");
-        session
-    };
-    tracing::debug!(session = %session.id, status = %status, "inserted session row");
-    // The next launch may begin once this agent is live. The remaining writes
-    // are bookkeeping and do not touch repository or worktree state.
-    drop(launch_permit);
+    }
 
     if let Err(e) = repo::record_use(&st.db, &branch.repo_root).await {
         tracing::warn!(branch = %branch.id, error = %e, "failed to record recent repo");
