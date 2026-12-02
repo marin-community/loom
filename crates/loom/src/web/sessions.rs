@@ -2338,6 +2338,9 @@ async fn op_update(context: OperationContext, input: ops::update::Input) -> ApiR
     if let Some(description) = &input.description {
         branch_mod::set_description(&st.db, &branch.id, description).await?;
     }
+    if let Some(notes) = &input.notes {
+        session_mod::set_notes(&st.db, &session.id, notes).await?;
+    }
     if let Some(status) = &input.status {
         if !session_mod::STATUSES.contains(&status.as_str()) {
             return Err(AppError::bad_request(format!("invalid status '{status}'")));

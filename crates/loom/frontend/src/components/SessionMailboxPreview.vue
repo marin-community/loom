@@ -6,6 +6,7 @@ import { timeAgo } from '../lib/time';
 import AgentUsage from './AgentUsage.vue';
 import GithubStatus from './GithubStatus.vue';
 import KeyHint from './KeyHint.vue';
+import SessionNotesField from './SessionNotesField.vue';
 
 const props = defineProps<{
   session?: SessionSummary;
@@ -21,6 +22,7 @@ defineEmits<{
   open: [event: MouseEvent];
   toggleSelect: [];
   toggleDetails: [];
+  refresh: [];
 }>();
 
 const title = computed(
@@ -147,6 +149,22 @@ const repoName = computed(() => {
             <p v-else-if="error" class="mt-2 text-xs text-block">{{ error }}</p>
             <p v-else class="mt-2 text-xs text-faint">No task context available.</p>
           </details>
+        </section>
+
+        <!-- The user-authored notes memo: always present, edited in place.
+             The field mounts only once the detail is in hand — never from an
+             empty placeholder — so an edit can't blind-save over an unloaded
+             memo; saving refreshes the pane's cached detail. -->
+        <section class="terminal-preview-section">
+          <h3>NOTES</h3>
+          <SessionNotesField
+            v-if="detail"
+            :session-id="session.id"
+            :notes="detail.notes"
+            @saved="$emit('refresh')"
+          />
+          <p v-else-if="loading" class="terminal-loading">fetching session context<span>_</span></p>
+          <p v-else-if="error" class="text-xs text-block">{{ error }}</p>
         </section>
 
         <section class="terminal-preview-section">

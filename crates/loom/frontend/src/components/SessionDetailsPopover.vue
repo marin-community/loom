@@ -82,21 +82,21 @@ function onOutsidePointerDown(event: PointerEvent) {
   close('outside');
 }
 
-watch(
-  () => [props.open, props.ws.id] as const,
-  async ([open]) => {
-    document.removeEventListener('pointerdown', onOutsidePointerDown, true);
-    if (!open) return;
-    void loadGithubAccess();
-    await nextTick();
-    if (!props.open) return;
-    document.addEventListener('pointerdown', onOutsidePointerDown, true);
-    const first = panel.value?.querySelector<HTMLElement>(
-      'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled)',
-    );
-    (first ?? panel.value)?.focus();
-  },
-);
+// Watch the two values, not a getter building a fresh array: every reload
+// replaces `ws` with a new object, and a getter source would re-fire on it,
+// re-grabbing focus from whatever the operator is typing in (the notes box).
+watch([() => props.open, () => props.ws.id] as const, async ([open]) => {
+  document.removeEventListener('pointerdown', onOutsidePointerDown, true);
+  if (!open) return;
+  void loadGithubAccess();
+  await nextTick();
+  if (!props.open) return;
+  document.addEventListener('pointerdown', onOutsidePointerDown, true);
+  const first = panel.value?.querySelector<HTMLElement>(
+    'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled)',
+  );
+  (first ?? panel.value)?.focus();
+});
 onBeforeUnmount(() => document.removeEventListener('pointerdown', onOutsidePointerDown, true));
 </script>
 

@@ -28,6 +28,7 @@ import StatusBadge from './StatusBadge.vue';
 import SignalChip from './SignalChip.vue';
 import TagPill from './TagPill.vue';
 import SessionDetailsPopover from './SessionDetailsPopover.vue';
+import SessionNotesField from './SessionNotesField.vue';
 import SessionRemedyButton from './SessionRemedyButton.vue';
 import GithubAssociations from './GithubAssociations.vue';
 import LaunchOverrides from './LaunchOverrides.vue';
@@ -636,6 +637,19 @@ async function submitHandoff() {
               <div class="space-y-3">
                 <div class="sm:hidden">
                   <GithubAssociations :ws="ws" @reload="emit('reload')" />
+                </div>
+                <!-- The user-authored notes memo, edited in place; saving
+                     reloads the header's session snapshot. -->
+                <div
+                  class="rounded border border-line bg-input px-2 py-1.5"
+                  data-testid="session-notes-context"
+                >
+                  <p class="text-2xs font-semibold uppercase tracking-wider text-muted">Notes</p>
+                  <SessionNotesField
+                    :session-id="ws.id"
+                    :notes="ws.notes"
+                    @saved="emit('reload')"
+                  />
                 </div>
                 <nav class="flex flex-wrap gap-2 text-xs" aria-label="Session resources">
                   <router-link

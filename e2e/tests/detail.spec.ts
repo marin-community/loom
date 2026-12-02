@@ -361,6 +361,47 @@ test.describe('session detail view', () => {
     await expect(issuePill).toHaveText('Issue —');
   });
 
+  test('edits the notes memo inside the Details popover', async ({ page, weaver }) => {
+    const s = await weaver.seedSession({ goal: 'Keep a memo', name: 'notes-task' });
+    await page.goto(`${weaver.baseUrl}/s/${s.id}`);
+
+    // The memo is an inline text box in Details, above the Artifacts links.
+    await page.getByRole('button', { name: /Details/ }).click();
+    const details = page.getByTestId('details-popover');
+    const field = details.getByLabel('Session notes');
+    const artifacts = details.getByRole('link', { name: 'Artifacts' });
+    expect((await field.boundingBox())!.y).toBeLessThan((await artifacts.boundingBox())!.y);
+    await expect(field).toHaveValue('');
+
+    // Typing autosaves; the banner follows the save cycle — up with
+    // "Saving…" while the edit is unsaved, "Saved" once the write lands, then
+    // gone after a few seconds.
+    const reloaded = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'POST' &&
+        new URL(response.url()).pathname === '/api/sessions/get' &&
+        ((response.request().postDataJSON() ?? {}) as { session?: string }).session === s.id,
+    );
+    await field.fill('remember the staging deploy');
+    await expect(details.getByText('Saving…')).toBeVisible();
+    await expect
+      .poll(async () => (await weaver.getSession(s.id)).notes)
+      .toBe('remember the staging deploy');
+    await expect(details.getByText('Saved')).toBeVisible();
+    await reloaded;
+    await expect(field).toHaveValue('remember the staging deploy');
+    // The reload a save triggers must not steal focus from the box: the
+    // popover only re-arms focus when it opens or the session id changes.
+    await expect(field).toBeFocused();
+    await expect(details.getByText('Saved')).toHaveCount(0);
+
+    // The memo survives closing and reopening Details.
+    await page.keyboard.press('Escape');
+    await expect(details).toHaveCount(0);
+    await page.getByRole('button', { name: /Details/ }).click();
+    await expect(details.getByLabel('Session notes')).toHaveValue('remember the staging deploy');
+  });
+
   test('viewing a session acknowledges current attention and later signals can return', async ({
     page,
     weaver,
