@@ -4,6 +4,7 @@
 //! pass keeps its progress and the next boot's incremental scope finishes it.
 //! A failed probe leaves whatever rows already exist (stale-if-present).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -36,6 +37,76 @@ pub enum Trigger {
 const REFRESH_AGE: chrono::Duration = chrono::Duration::days(7);
 const BOOTSTRAP_INITIAL: Duration = Duration::from_secs(2);
 const BOOTSTRAP_CAP: Duration = Duration::from_secs(15 * 60);
+
+/// How long [`first_boot_gate`] waits for its parallel probes before the
+/// HTTP port opens anyway. The probes are not stopped on fall-through —
+/// they finish in the background.
+const GATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether [`first_boot_gate`] already ran this process's boot probes, so
+/// [`run`] skips its own boot pass.
+static FIRST_BOOT_PROBES_DONE: AtomicBool = AtomicBool::new(false);
+
+/// The first-boot catalogue gate, run before the HTTP port opens.
+///
+/// On a database with no catalogue rows at all (a fresh install), probe every
+/// installed harness in parallel so a first visit renders a populated picker
+/// instead of an empty one — builtins ship no static model lists. The overall
+/// wait is capped at [`GATE_TIMEOUT`]: on fall-through the port opens with a
+/// warning and the probes finish in the background, each harness's bootstrap
+/// retry loop still fetching whatever is missing.
+///
+/// Returns whether the probes ran; when they did, [`run`] skips its own boot
+/// pass. The Opencode credential payload is imported first so the probes see
+/// whatever the operator declared for this boot — and so a normal restart,
+/// which does not gate, still gets its import from the caller's perspective.
+pub async fn first_boot_gate(db: &Db, opencode_credentials: Option<String>) -> bool {
+    if disabled() {
+        return false;
+    }
+    // The switch gates provisioning too: a test server must not touch the
+    // host's real credential store.
+    super::provision::import_opencode_credentials(db, opencode_credentials.as_deref()).await;
+    let harnesses = installed_harnesses().await;
+    if harnesses.is_empty() {
+        return false;
+    }
+    for harness in &harnesses {
+        if !store::list(db, harness)
+            .await
+            .unwrap_or_default()
+            .is_empty()
+        {
+            // Some harness already has a catalogue: a normal restart, where
+            // the background boot pass refreshes as before.
+            return false;
+        }
+    }
+    let mut probes = tokio::task::JoinSet::new();
+    for harness in harnesses {
+        let db = db.clone();
+        probes.spawn(async move {
+            if let Err(error) =
+                reconcile_harness(&db, &harness, Some(Scope::Full), Trigger::Boot).await
+            {
+                tracing::warn!(harness = %harness, %error, "first-boot catalogue probe failed");
+            }
+        });
+    }
+    let drained = async { while probes.join_next().await.is_some() {} };
+    if tokio::time::timeout(GATE_TIMEOUT, drained).await.is_err() {
+        tracing::warn!(
+            timeout = ?GATE_TIMEOUT,
+            "first-boot catalogue probes still running; opening the port and letting them finish in the background"
+        );
+    } else {
+        tracing::info!("first-boot catalogue probes finished; opening the port");
+    }
+    // On fall-through the probes are detached, not stopped.
+    probes.detach_all();
+    FIRST_BOOT_PROBES_DONE.store(true, Ordering::Release);
+    true
+}
 
 pub fn scope_for(rows: &[CatalogRow], version: &str, fingerprint: &str, stale: bool) -> Scope {
     let fetched: Vec<_> = rows
@@ -229,7 +300,9 @@ pub async fn run(db: Db) {
     if disabled() {
         return;
     }
-    if let Err(error) = pass(&db, Trigger::Boot).await {
+    if FIRST_BOOT_PROBES_DONE.load(Ordering::Acquire) {
+        // The first-boot gate already ran this process's boot probes.
+    } else if let Err(error) = pass(&db, Trigger::Boot).await {
         tracing::warn!(%error, "catalogue boot reconcile failed");
     }
     loop {
@@ -451,6 +524,44 @@ mod tests {
     use crate::acp::probe::{Handshake, ListedModel, ScriptedSession};
     use serde_json::json;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_gate_stays_off_when_the_catalogue_is_disabled() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let previous = std::env::var_os("LOOM_CATALOG_DISABLED");
+        std::env::set_var("LOOM_CATALOG_DISABLED", "1");
+        assert!(!first_boot_gate(&db, None).await);
+        match previous {
+            Some(value) => std::env::set_var("LOOM_CATALOG_DISABLED", value),
+            None => std::env::remove_var("LOOM_CATALOG_DISABLED"),
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_gate_yields_to_an_existing_catalogue() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let previous = std::env::var_os("LOOM_CATALOG_DISABLED");
+        std::env::remove_var("LOOM_CATALOG_DISABLED");
+        // Any stored row means a normal restart, not a first boot: the gate
+        // must return without probing anything. Rows for every builtin cover
+        // whichever harnesses happen to be installed on the host.
+        for kind in crate::agent_kind::BuiltinAgentKind::ALL {
+            store::note_listed(&db, kind.as_str(), "some-model", "Some model")
+                .await
+                .unwrap();
+        }
+        assert!(!first_boot_gate(&db, None).await);
+        assert!(
+            !FIRST_BOOT_PROBES_DONE.load(Ordering::Acquire),
+            "the gate must not mark the boot pass done when it yielded"
+        );
+        match previous {
+            Some(value) => std::env::set_var("LOOM_CATALOG_DISABLED", value),
+            None => std::env::remove_var("LOOM_CATALOG_DISABLED"),
+        }
+    }
 
     fn fetched(version: &str) -> store::CatalogRow {
         store::CatalogRow {

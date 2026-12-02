@@ -16,18 +16,18 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use agent_client_protocol::v1::schema::SessionUpdate;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
-    Implementation, InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities, MessageId,
-    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionConfigId,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOption, SessionConfigValueId, SessionId, SessionMode, SessionModeId,
-    SessionModeState, SessionNotification, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TextContent,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Implementation,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    McpCapabilities, MessageId, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, SessionConfigId, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOption, SessionConfigValueId, SessionId,
+    SessionMode, SessionModeId, SessionModeState, SessionNotification,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse, StopReason, TextContent,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
-use agent_client_protocol::v1::schema::SessionUpdate;
 use agent_client_protocol::{Agent, Client, Error, Result, Stdio};
 
 /// One advertised model: the effort values and fast toggle it supports.
@@ -70,16 +70,22 @@ impl FixtureModel {
 fn default_models() -> Vec<FixtureModel> {
     [
         ("fixture-alpha", "Fixture Alpha", vec!["low", "high"]),
-        ("fixture-beta", "Fixture Beta", vec!["low", "medium", "high"]),
+        (
+            "fixture-beta",
+            "Fixture Beta",
+            vec!["low", "medium", "high"],
+        ),
         ("fixture-gamma", "Fixture Gamma", vec![]),
     ]
     .into_iter()
-    .map(|(id, label, efforts): (&str, &str, Vec<&str>)| FixtureModel {
-        id: id.to_string(),
-        label: label.to_string(),
-        efforts: efforts.into_iter().map(str::to_string).collect(),
-        fast: true,
-    })
+    .map(
+        |(id, label, efforts): (&str, &str, Vec<&str>)| FixtureModel {
+            id: id.to_string(),
+            label: label.to_string(),
+            efforts: efforts.into_iter().map(str::to_string).collect(),
+            fast: true,
+        },
+    )
     .collect()
 }
 
@@ -280,7 +286,7 @@ impl CatalogFixture {
         };
         match request.config_id.0.as_ref() {
             "model" => {
-                if self.fail_models.iter().any(|id| *id == requested) {
+                if self.fail_models.contains(&requested) {
                     return responder.respond_with_error(Error::internal_error());
                 }
                 if !self.models.iter().any(|model| model.id == requested) {
@@ -332,8 +338,9 @@ impl CatalogFixture {
         connection.send_notification(SessionNotification::new(
             request.session_id.clone(),
             SessionUpdate::AgentMessageChunk(
-                ContentChunk::new(ContentBlock::Text(TextContent::new(echo)))
-                    .message_id(MessageId::new(format!("fixture-echo-{}", std::process::id()))),
+                ContentChunk::new(ContentBlock::Text(TextContent::new(echo))).message_id(
+                    MessageId::new(format!("fixture-echo-{}", std::process::id())),
+                ),
             ),
         ))?;
         responder.respond(PromptResponse::new(StopReason::EndTurn))

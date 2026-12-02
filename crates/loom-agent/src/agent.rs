@@ -50,15 +50,6 @@ impl AgentChoice {
             fast: Vec::new(),
         }
     }
-
-    /// Materialize a builtin's static `(id, label)` table into the owned choices
-    /// the metadata carries.
-    pub(crate) fn list(pairs: &[(&str, &str)]) -> Vec<AgentChoice> {
-        pairs
-            .iter()
-            .map(|(id, label)| Self::leaf(*id, *label))
-            .collect()
-    }
 }
 
 /// What the agent picker and the settings validators need to know about one
@@ -253,35 +244,6 @@ pub fn validate_model(metadata: &AgentMetadata, model: &str) -> Result<(), Strin
         return Ok(());
     }
     if metadata.models.iter().any(|choice| choice.id == model) {
-        Ok(())
-    } else {
-        Err(format!("unknown model '{model}' for {}", metadata.kind))
-    }
-}
-
-/// [`validate_model`] against everything the picker offers, including the
-/// models a catalogue probe has stored for a builtin harness.
-///
-/// `metadata_for` deliberately leaves the stored catalogue out of the resolver
-/// snapshot, so a fixed-list harness has to consult the store here or an
-/// ACP-discovered model could be selected in the picker and then rejected on
-/// save and launch.
-pub async fn validate_model_of(
-    db: &Db,
-    metadata: &AgentMetadata,
-    model: &str,
-) -> Result<(), String> {
-    let model = model.trim();
-    if model.is_empty() || metadata.accepts_raw_model || !metadata.builtin {
-        return validate_model(metadata, model);
-    }
-    if validate_model(metadata, model).is_ok() {
-        return Ok(());
-    }
-    let Ok(rows) = crate::catalog::stored_models(db, &metadata.kind).await else {
-        return validate_model(metadata, model);
-    };
-    if rows.iter().any(|id| id == model) {
         Ok(())
     } else {
         Err(format!("unknown model '{model}' for {}", metadata.kind))
@@ -1832,12 +1794,12 @@ mod tests {
         model_args, CLAUDE_AGENT_TYPE,
     };
     use crate::harnesses::codex::{
-        acp_config as codex_acp_config, acp_mode as codex_acp_mode,
-        command as codex_command, configure_acp as configure_codex_acp, CODEX_AGENT_TYPE,
+        acp_config as codex_acp_config, acp_mode as codex_acp_mode, command as codex_command,
+        configure_acp as configure_codex_acp, CODEX_AGENT_TYPE,
     };
     use crate::harnesses::cursor_agent::{command as cursor_agent_command, CURSOR_AGENT_TYPE};
+    use crate::harnesses::is_executable_file;
     use crate::harnesses::opencode::{command as opencode_command, OPENCODE_AGENT_TYPE};
-    use crate::harnesses::{binary_on_path, is_executable_file};
 
     #[cfg(unix)]
     fn write_executable(path: &Path, source: &str) {
@@ -2014,32 +1976,20 @@ mod tests {
         assert!(validate_model(&metadata, "claude-opus-4-8").is_ok());
     }
 
-    #[tokio::test]
-    async fn a_stored_catalogue_model_saves_though_the_static_list_omits_it() {
-        let db = crate::db::connect_in_memory().await.unwrap();
-        let metadata = CODEX_AGENT_TYPE.metadata();
-        // Codex has a fixed list, so a model the probe discovered is not in it.
-        assert!(validate_model(&metadata, "gpt-7-nova").is_err());
-        sqlx::query(
-            "INSERT INTO harness_model_catalog (harness, model_id, label)
-             VALUES ('codex', 'gpt-7-nova', 'GPT-7 Nova')",
-        )
-        .execute(&db)
-        .await
-        .unwrap();
-        assert!(validate_model_of(&db, &metadata, "gpt-7-nova")
-            .await
-            .is_ok());
-        // The static list still governs models the store does not list.
-        assert!(validate_model_of(&db, &metadata, "gpt-99-imaginary")
-            .await
-            .is_err());
-        // A raw-model harness ignores both lists entirely.
-        assert!(
-            validate_model_of(&db, &CLAUDE_AGENT_TYPE.metadata(), "anything")
-                .await
-                .is_ok()
-        );
+    #[test]
+    fn builtin_harnesses_accept_raw_model_ids() {
+        // No builtin ships a static model list anymore: a probe populates the
+        // picker, and a typed id the probe has not listed still validates —
+        // the live session is the authority.
+        for metadata in [
+            CLAUDE_AGENT_TYPE.metadata(),
+            CODEX_AGENT_TYPE.metadata(),
+            ANTIGRAVITY_AGENT_TYPE.metadata(),
+        ] {
+            assert!(validate_model(&metadata, "any-typed-id").is_ok());
+            assert!(validate_model(&metadata, "").is_ok());
+            assert!(metadata.models.is_empty());
+        }
     }
 
     #[test]
@@ -2071,6 +2021,9 @@ mod tests {
         assert!(CURSOR_AGENT_TYPE.metadata().supports_acp);
         assert!(OPENCODE_AGENT_TYPE.metadata().models.is_empty());
         assert!(CURSOR_AGENT_TYPE.metadata().models.is_empty());
+        assert!(CLAUDE_AGENT_TYPE.metadata().models.is_empty());
+        assert!(CODEX_AGENT_TYPE.metadata().models.is_empty());
+        assert!(ANTIGRAVITY_AGENT_TYPE.metadata().models.is_empty());
     }
 
     #[test]
@@ -2876,7 +2829,12 @@ mod tests {
                 );
             }
         }
-        assert_eq!(crate::harnesses::for_kind(BuiltinAgentKind::Claude).acp_modes().len(), 5);
+        assert_eq!(
+            crate::harnesses::for_kind(BuiltinAgentKind::Claude)
+                .acp_modes()
+                .len(),
+            5
+        );
     }
 
     /// A respawn feeds `Session.current_mode` — the adapter's id, not a Loom

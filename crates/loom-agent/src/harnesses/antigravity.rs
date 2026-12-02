@@ -4,10 +4,8 @@
 
 use serde_json::Value;
 
-use super::{binary_on_path, acp_cmd_override, Harness};
-use crate::agent::{
-    AgentChoice, AgentLaunchContext, AgentMetadata, AgentType, AntigravityAgentType,
-};
+use super::{acp_cmd_override, binary_on_path, Harness};
+use crate::agent::{AgentLaunchContext, AgentMetadata, AgentType, AntigravityAgentType};
 use crate::agent_kind::BuiltinAgentKind;
 use crate::catalog::selectors::{self, Selector};
 use crate::db::Db;
@@ -27,8 +25,10 @@ impl AgentType for AntigravityAgentType {
         AgentMetadata {
             kind: "antigravity".to_string(),
             label: "Antigravity".to_string(),
-            models: AgentChoice::list(MODEL_CHOICES),
-            efforts: AgentChoice::list(EFFORT_CHOICES),
+            // No code-shipped model list: the picker renders whatever the
+            // catalogue probe stored, and a raw id passes validation.
+            models: Vec::new(),
+            efforts: Vec::new(),
             accepts_raw_model: true,
             supports_hooks: false,
             builtin: true,
@@ -51,22 +51,6 @@ impl AgentType for AntigravityAgentType {
         self.create(ctx)
     }
 }
-
-const MODEL_CHOICES: &[(&str, &str)] = &[
-    ("gemini-4-neon", "Gemini 4 Neon"),
-    ("gemini-4-carbon", "Gemini 4 Carbon"),
-    ("gemini-4-argon", "Gemini 4 Argon"),
-    ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
-    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-];
-
-const EFFORT_CHOICES: &[(&str, &str)] = &[
-    ("low", "Low"),
-    ("medium", "Medium"),
-    ("high", "High"),
-    ("xhigh", "X-High"),
-    ("max", "Max"),
-];
 
 pub(super) static HARNESS: AntigravityHarness = AntigravityHarness;
 
@@ -163,11 +147,7 @@ impl Harness for AntigravityHarness {
         Some(desired.to_string())
     }
 
-    fn advertised_launch_mode<'a>(
-        &self,
-        mode: &'a str,
-        available: &[String],
-    ) -> Option<&'a str> {
+    fn advertised_launch_mode<'a>(&self, mode: &'a str, available: &[String]) -> Option<&'a str> {
         let mode = mode.trim();
         if mode == "auto"
             && !available.iter().any(|mode| mode == "auto")

@@ -522,20 +522,31 @@ async fn launch_forks_from_fresh_origin_default() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Builtin harnesses carry no static model lists: a typed id the catalogue
+/// has not listed still saves (the live session is the authority), while a
+/// custom agent — which has no model surface at all — keeps rejecting one.
 async fn settings_validate_agent_model_effort_against_registry() {
     let ts = TestServer::start().await;
     let client = &ts.client;
 
-    let err = client
+    client
         .post(
             "/api/settings/patch",
             json!({ "changes": { "agent.default": "codex", "agent.model": "haiku" } }),
         )
         .await
+        .unwrap();
+
+    let err = client
+        .post(
+            "/api/settings/patch",
+            json!({ "changes": { "agent.default": "shell", "agent.model": "haiku" } }),
+        )
+        .await
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("unknown model 'haiku' for codex"),
+        err.contains("unknown model 'haiku' for shell"),
         "unexpected error: {err}"
     );
 }

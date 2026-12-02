@@ -7,23 +7,12 @@ mod store;
 mod succession;
 
 pub use provision::CREDENTIALS_ENV;
-pub use reconcile::{spawn_refresh, write_through, Trigger};
+pub use reconcile::{first_boot_gate, spawn_refresh, write_through, Trigger};
 pub use selectors::{normalize, NormalizedSelectors};
 pub(crate) use succession::successor;
 
 use crate::agent::AgentChoice;
 use crate::db::Db;
-use anyhow::Result;
-
-/// The model ids a probe has stored for `harness`. Empty when the harness has
-/// no catalogue yet — a static list still governs then.
-pub async fn stored_models(db: &Db, harness: &str) -> Result<Vec<String>> {
-    Ok(store::list(db, harness)
-        .await?
-        .into_iter()
-        .map(|row| row.model_id)
-        .collect())
-}
 
 /// The model a profile-saved id should launch as. When the catalogue lists
 /// this harness and that id is gone, this is the newest listed id in the same
@@ -43,11 +32,10 @@ pub async fn model_successor(db: &Db, harness: &str, model: &str) -> String {
     successor(model, &listed).unwrap_or_else(|| model.to_string())
 }
 
-/// Replace a builtin's code-shipped model list with the stored catalogue.
-///
-/// An empty or unreadable store leaves the code-shipped lists in place, so a
-/// harness that cannot accept a typed id still has its static choices until a
-/// reconcile lands. Stored rows replace both lists.
+/// Overlay a builtin's stored catalogue onto its (empty) shipped lists: the
+/// picker renders exactly what a probe has stored for the harness. Builtins
+/// carry no code-shipped model lists, so an empty store means no probe has
+/// landed yet and the picker is empty until one does.
 pub async fn apply_stored(
     db: &Db,
     kind: &str,
@@ -57,9 +45,6 @@ pub async fn apply_stored(
     let Ok(rows) = store::list(db, kind).await else {
         return;
     };
-    if rows.is_empty() {
-        return;
-    }
     efforts.clear();
     *models = rows
         .into_iter()
@@ -132,15 +117,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_store_keeps_the_static_choices() {
+    async fn an_empty_store_leaves_the_picker_empty() {
         let db = crate::db::connect_in_memory().await.unwrap();
         let mut models = vec![AgentChoice::leaf("gpt-5.5", "GPT-5.5")];
         let mut efforts = vec![AgentChoice::leaf("high", "High")];
         apply_stored(&db, "codex", &mut models, &mut efforts).await;
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "gpt-5.5");
-        assert_eq!(efforts.len(), 1);
-        assert_eq!(efforts[0].id, "high");
+        // Builtins ship no static lists; with no stored rows the picker is
+        // empty until a probe lands.
+        assert!(models.is_empty());
+        assert!(efforts.is_empty());
     }
 
     #[tokio::test]

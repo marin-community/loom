@@ -88,6 +88,23 @@ pub async fn run(addr: &str) -> Result<()> {
     let socket: SocketAddr = addr
         .parse()
         .with_context(|| format!("invalid bind address '{addr}'"))?;
+    let db = db::connect(&db::default_db_path()).await?;
+    ensure_bootstrap_operator(&db).await?;
+    runner::validate().await?;
+
+    // The Opencode credential payload is a boot input. Take it out of the
+    // process environment before any task or child process can inherit it;
+    // provisioning receives the value explicitly (and `serve`'s own read of
+    // the now-empty environment imports nothing — the gate already did).
+    let opencode_credentials = std::env::var(crate::catalog::CREDENTIALS_ENV).ok();
+    std::env::remove_var(crate::catalog::CREDENTIALS_ENV);
+
+    // First boot on an empty catalogue: probe every installed harness before
+    // the port opens, so a first visit renders a populated model picker. The
+    // bind below is deliberately delayed until this returns (or its 60s cap
+    // falls through with a warning; the probes finish in the background).
+    crate::catalog::first_boot_gate(&db, opencode_credentials).await;
+
     let listener = TcpListener::bind(socket).await.map_err(|e| {
         tracing::error!(addr = %socket, error = %e, "failed to bind listener");
         anyhow::Error::new(e).context(format!("binding {socket}"))
@@ -95,9 +112,6 @@ pub async fn run(addr: &str) -> Result<()> {
     let actual = listener.local_addr()?;
     tracing::debug!(addr = %actual, "listener bound");
 
-    let db = db::connect(&db::default_db_path()).await?;
-    ensure_bootstrap_operator(&db).await?;
-    runner::validate().await?;
     let trigger = crate::github_trigger::GithubTrigger::production(db.clone());
     let state = AppState {
         ctx: Ctx {

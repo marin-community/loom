@@ -571,13 +571,18 @@ claude.ai and Claude Code steps and token lifetimes.
 
 ## Model catalogue
 
-Claude, Codex, Opencode, and Cursor advertise their models over ACP. Loom asks
-each installed harness and caches the list in its database. Settings and launch
-read that cache, so starting a session does not wait on a probe.
+Claude, Codex, Opencode, Antigravity, and Cursor advertise their models over
+ACP. Loom asks each installed harness and caches the list in its database.
+Settings and launch read that cache, so starting a session does not wait on a
+probe.
 
-The first boot after this change finds an empty cache and fetches the full
-list. Later boots refresh it incrementally. A periodic pass refreshes the cache
-again. A failed probe leaves the last stored list in place.
+A first boot with an empty cache probes every installed harness in parallel
+before the HTTP port opens, so a first visit already lists real models; the
+wait is capped at a minute, after which the port opens and the probes finish
+in the background. Later boots refresh the cache incrementally, a periodic
+pass refreshes it again, and a failed probe leaves the last stored list in
+place. Builtin harnesses carry no static model lists — the picker renders
+exactly what a probe stored, and a typed id no probe listed still validates.
 
 ## Configuration
 
@@ -609,8 +614,9 @@ Select **Antigravity** in the launch picker or create a profile.
 loom profile add neon --agent antigravity --model gemini-4-neon --effort high
 ```
 
-The launch picker offers Gemini 4 Neon, Carbon, Argon, Hydrogen, and Gemini 3.8
-Flash. The signed-in account determines the available models and thinking levels.
+The launch picker lists whatever the signed-in account advertises — Loom
+discovers the models through the ACP catalogue probe rather than a static
+list. The account determines the available models and thinking levels.
 Antigravity uses ACP and supports Default, Accept Edits, Plan, and Auto where
 the account offers it. Loom uses Default when Antigravity does not offer Auto.
 

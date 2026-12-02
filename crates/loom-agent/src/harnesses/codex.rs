@@ -7,10 +7,9 @@ use std::path::Path;
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
 
-use super::{binary_on_path, acp_cmd_override, npm_adapter_cmd, Harness};
+use super::{acp_cmd_override, binary_on_path, npm_adapter_cmd, Harness};
 use crate::agent::{
-    join_args, start_terminal, AgentChoice, AgentLaunchContext, AgentMetadata, AgentType,
-    CodexAgentType,
+    join_args, start_terminal, AgentLaunchContext, AgentMetadata, AgentType, CodexAgentType,
 };
 use crate::agent_kind::BuiltinAgentKind;
 use crate::db::Db;
@@ -19,30 +18,6 @@ pub(crate) static CODEX_AGENT_TYPE: CodexAgentType = CodexAgentType;
 
 /// Codex's workspace-write mode, with approvals owned by Loom.
 pub const CODEX_AGENT_MODE: &str = "agent";
-
-const MODEL_CHOICES: &[(&str, &str)] = &[
-    ("gpt-6.2-astra", "GPT-6.2 Astra"),
-    ("gpt-6.2-sol", "GPT-6.2 Sol"),
-    ("gpt-6.1-sol", "GPT-6.1 Sol"),
-    ("gpt-6.1-terra", "GPT-6.1 Terra"),
-    ("gpt-6-astra", "GPT-6 Astra"),
-    ("gpt-6-sol", "GPT-6 Sol"),
-    ("gpt-6-luna", "GPT-6 Luna"),
-    ("gpt-5.6-sol", "GPT-5.6 Sol"),
-    ("gpt-5.6-terra", "GPT-5.6 Terra"),
-    ("gpt-5.6-luna", "GPT-5.6 Luna"),
-    ("gpt-5.5", "GPT-5.5"),
-    ("gpt-5.4", "GPT-5.4"),
-    ("gpt-5.4-mini", "GPT-5.4 Mini"),
-    ("gpt-5.3-codex-spark", "GPT-5.3 Codex Spark"),
-];
-
-const EFFORT_CHOICES: &[(&str, &str)] = &[
-    ("low", "Low"),
-    ("medium", "Medium"),
-    ("high", "High"),
-    ("xhigh", "X-High"),
-];
 
 /// The `codex-acp` adapter command: `WEAVER_CODEX_ACP_CMD` (env) wins, then the
 /// `acp.codex_cmd` setting, else the npm default (the package bundles a
@@ -59,9 +34,11 @@ impl AgentType for CodexAgentType {
         AgentMetadata {
             kind: "codex".to_string(),
             label: "Codex".to_string(),
-            models: AgentChoice::list(MODEL_CHOICES),
-            efforts: AgentChoice::list(EFFORT_CHOICES),
-            accepts_raw_model: false,
+            // No code-shipped model list: the picker renders whatever the
+            // catalogue probe stored, and a raw id passes validation.
+            models: Vec::new(),
+            efforts: Vec::new(),
+            accepts_raw_model: true,
             supports_hooks: false,
             builtin: true,
             supports_acp: true,

@@ -22,12 +22,8 @@ async fn env_vars(db: &Db) -> ApiResult<Vec<AgentEnvVarView>> {
 /// The names come from the harness registry, so a harness's credentials and
 /// its invalidation rule can never drift apart.
 pub(super) fn invalidate_catalog_if_credential(db: &crate::db::Db, name: &str) {
-    let harness = crate::agent::harnesses::all().find(|harness| {
-        harness
-            .credentials()
-            .iter()
-            .any(|credential| *credential == name)
-    });
+    let harness =
+        crate::agent::harnesses::all().find(|harness| harness.credentials().contains(&name));
     let Some(harness) = harness else {
         return;
     };

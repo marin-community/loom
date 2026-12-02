@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{binary_on_path, acp_cmd_override, Harness};
+use super::{acp_cmd_override, binary_on_path, Harness};
 use crate::agent::{
     join_args, sh_single_quote, spaced, start_terminal, AgentLaunchContext, AgentMetadata,
     AgentType, CursorAgentType, LaunchMode,
@@ -78,11 +78,8 @@ impl AgentType for CursorAgentType {
 /// takes the goal positionally. `--model` is passed through verbatim (Cursor
 /// scopes effort inside the model id / bracket parameters).
 pub fn command(bin: &str, ctx: &AgentLaunchContext<'_>, mode: LaunchMode) -> String {
-    let args = spaced(join_args(
-        [(!ctx.model.trim().is_empty()).then(|| {
-            format!("--model {}", sh_single_quote(ctx.model.trim()))
-        })],
-    ));
+    let args = spaced(join_args([(!ctx.model.trim().is_empty())
+        .then(|| format!("--model {}", sh_single_quote(ctx.model.trim())))]));
     match (mode, ctx.goal_file.or(ctx.primer_file)) {
         (LaunchMode::Adopt, _) => format!("{bin} --continue{args}"),
         (LaunchMode::Fresh, Some(f)) => {

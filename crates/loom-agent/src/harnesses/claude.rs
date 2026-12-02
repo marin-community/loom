@@ -3,10 +3,10 @@
 
 use serde_json::{json, Map, Value};
 
-use super::{binary_on_path, acp_cmd_override, npm_adapter_cmd, Harness};
+use super::{acp_cmd_override, binary_on_path, npm_adapter_cmd, Harness};
 use crate::agent::{
-    join_args, seed_claude_launch_gates, start_terminal, AgentChoice, AgentLaunchContext,
-    AgentMetadata, AgentType, ClaudeAgentType, LaunchMode,
+    join_args, seed_claude_launch_gates, start_terminal, AgentLaunchContext, AgentMetadata,
+    AgentType, ClaudeAgentType, LaunchMode,
 };
 use crate::agent_kind::BuiltinAgentKind;
 use crate::db::Db;
@@ -28,9 +28,12 @@ pub async fn prepare(ctx: &AgentLaunchContext<'_>) {
     let loom_bin = crate::agent::loom_bin_path();
 
     if ctx.prelude == "weaver" {
-        if let Err(e) =
-            crate::agent::install_hooks(ctx.work_dir, &loom_bin, weaver_core::agent::HookMode::Terminal)
-                .await
+        if let Err(e) = crate::agent::install_hooks(
+            ctx.work_dir,
+            &loom_bin,
+            weaver_core::agent::HookMode::Terminal,
+        )
+        .await
         {
             tracing::warn!(work_dir = %ctx.work_dir.display(), error = %e,
                 "agent hook setup failed; launching without lifecycle hooks");
@@ -47,8 +50,10 @@ impl AgentType for ClaudeAgentType {
         AgentMetadata {
             kind: "claude".to_string(),
             label: "Claude".to_string(),
-            models: AgentChoice::list(MODEL_CHOICES),
-            efforts: AgentChoice::list(EFFORT_CHOICES),
+            // No code-shipped model list: the picker renders whatever the
+            // catalogue probe stored, and a raw id passes validation.
+            models: Vec::new(),
+            efforts: Vec::new(),
             accepts_raw_model: true,
             supports_hooks: true,
             builtin: true,
@@ -78,29 +83,18 @@ impl AgentType for ClaudeAgentType {
     }
 }
 
-const MODEL_CHOICES: &[(&str, &str)] = &[
-    ("haiku", "Haiku"),
-    ("sonnet", "Sonnet"),
-    ("opus", "Opus"),
-    ("fable", "Fable"),
-];
-
-const EFFORT_CHOICES: &[(&str, &str)] = &[
-    ("low", "Low"),
-    ("medium", "Medium"),
-    ("high", "High"),
-    ("xhigh", "X-High"),
-    ("max", "Max"),
-];
-
 /// `--model <tier>` for a chosen model, else empty.
 pub fn model_args(model: &str) -> String {
-    model_arg(model).map(|m| format!("--model {m}")).unwrap_or_default()
+    model_arg(model)
+        .map(|m| format!("--model {m}"))
+        .unwrap_or_default()
 }
 
 /// `--effort <level>` for a known level, else empty.
 pub fn effort_args(effort: &str) -> String {
-    effort_arg(effort).map(|e| format!("--effort {e}")).unwrap_or_default()
+    effort_arg(effort)
+        .map(|e| format!("--effort {e}"))
+        .unwrap_or_default()
 }
 
 /// Combine per-session model and effort selections for the Claude protocol.
@@ -144,7 +138,10 @@ pub fn command(ctx: &AgentLaunchContext<'_>, mode: LaunchMode) -> String {
         }
         (LaunchMode::Adopt, None) => format!("claude --continue{args}"),
         (LaunchMode::Fresh, None) => match ctx.goal_file {
-            Some(f) => format!("claude{args} \"$(cat {})\"", crate::agent::sh_single_quote_path(f)),
+            Some(f) => format!(
+                "claude{args} \"$(cat {})\"",
+                crate::agent::sh_single_quote_path(f)
+            ),
             None => format!("claude{args}"),
         },
     }

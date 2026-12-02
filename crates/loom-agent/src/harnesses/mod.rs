@@ -113,11 +113,7 @@ pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
 
 /// An operator override for an ACP adapter command: an env var wins, then a
 /// config setting.
-pub(super) async fn acp_cmd_override(
-    db: &Db,
-    env_var: &str,
-    setting: &str,
-) -> Option<String> {
+pub(super) async fn acp_cmd_override(db: &Db, env_var: &str, setting: &str) -> Option<String> {
     if let Ok(cmd) = std::env::var(env_var) {
         let cmd = cmd.trim();
         if !cmd.is_empty() {
@@ -223,11 +219,7 @@ pub trait Harness: Sync {
 
     /// The mode id to advertise to `session/set_mode` for this launch, given
     /// the adapter's live list. `None` leaves the adapter's default mode.
-    fn advertised_launch_mode<'a>(
-        &self,
-        mode: &'a str,
-        _available: &[String],
-    ) -> Option<&'a str> {
+    fn advertised_launch_mode<'a>(&self, mode: &'a str, _available: &[String]) -> Option<&'a str> {
         let mode = mode.trim();
         (!mode.is_empty()).then_some(mode)
     }
@@ -281,9 +273,9 @@ pub fn acp_mode_for(kind: BuiltinAgentKind, mode: &str) -> Option<&'static str> 
 /// silently substitute one.
 pub fn loom_mode_for(kind: BuiltinAgentKind, mode: &str) -> Option<&'static str> {
     let mode = mode.trim();
-    LOOM_POSTURES.into_iter().find(|posture| {
-        *posture == mode || for_kind(kind).acp_mode_for(posture) == Some(mode)
-    })
+    LOOM_POSTURES
+        .into_iter()
+        .find(|posture| *posture == mode || for_kind(kind).acp_mode_for(posture) == Some(mode))
 }
 
 /// Whether an ACP mode asks Loom to auto-answer one-shot permission requests,
@@ -348,10 +340,7 @@ mod tests {
 
     #[test]
     fn a_posture_a_harness_cannot_express_is_still_rejected() {
-        for kind in [
-            BuiltinAgentKind::OpenCode,
-            BuiltinAgentKind::CursorAgent,
-        ] {
+        for kind in [BuiltinAgentKind::OpenCode, BuiltinAgentKind::CursorAgent] {
             assert_eq!(acp_mode_for(kind, "bypassPermissions"), None);
             assert_eq!(acp_mode_for(kind, "acceptEdits"), None);
             assert_eq!(acp_mode_for(kind, "not-a-mode"), None);
@@ -363,7 +352,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for harness in all() {
             assert!(seen.insert(harness.kind().as_str()));
-            assert_eq!(harness.label().is_empty(), false);
+            assert!(!harness.label().is_empty());
         }
         assert_eq!(seen.len(), BuiltinAgentKind::ALL.len());
     }
