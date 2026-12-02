@@ -1794,7 +1794,7 @@ async fn slack_launch_effort(db: &Db, profile_name: &str) -> Result<Option<Strin
         );
         return Ok(None);
     };
-    if metadata.efforts.iter().any(|choice| choice.id == effort) {
+    if crate::agent::validate_effort(&metadata, &profile.model, &effort).is_ok() {
         Ok(Some(effort))
     } else {
         tracing::warn!(

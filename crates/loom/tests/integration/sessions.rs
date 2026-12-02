@@ -526,6 +526,22 @@ async fn settings_validate_agent_model_effort_against_registry() {
     let ts = TestServer::start().await;
     let client = &ts.client;
 
+    client
+        .post(
+            "/api/settings/patch",
+            json!({ "changes": { "agent.default": "codex", "agent.model": "haiku" } }),
+        )
+        .await
+        .expect("an unprobed harness defers model validation to the live adapter");
+
+    sqlx::query(
+        "INSERT INTO harness_model_catalog (harness, model_id, label)
+         VALUES ('codex', 'gpt-7-nova', 'GPT-7 Nova')",
+    )
+    .execute(&ts.state.db)
+    .await
+    .unwrap();
+
     let err = client
         .post(
             "/api/settings/patch",

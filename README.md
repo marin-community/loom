@@ -573,13 +573,15 @@ claude.ai and Claude Code steps and token lifetimes.
 
 ## Model catalogue
 
-Claude, Codex, Opencode, and Cursor advertise their models over ACP. Loom asks
+Claude, Codex, Opencode, Cursor, and Antigravity advertise their models over ACP. Loom asks
 each installed harness and caches the list in its database. Settings and launch
 read that cache, so starting a session does not wait on a probe.
 
-The first boot after this change finds an empty cache and fetches the full
-list. Later boots refresh it incrementally. A periodic pass refreshes the cache
-again. A failed probe leaves the last stored list in place.
+On first boot, Loom waits up to 60 seconds overall for each installed harness
+to fetch options for every advertised model before opening its HTTP port.
+Probes continue if that deadline passes. Later boots refresh incrementally,
+and a periodic pass refreshes again. A failed probe leaves the last stored
+list in place.
 
 ## Configuration
 
@@ -608,11 +610,10 @@ Select **Antigravity** in the launch picker or create a profile.
 [Authentication](https://antigravity.google/docs/ide/extensions/acp#authentication)
 
 ```sh
-loom profile add neon --agent antigravity --model gemini-4-neon --effort high
+loom profile add neon --agent antigravity
 ```
 
-The launch picker offers Gemini 4 Neon, Carbon, Argon, Hydrogen, and Gemini 3.8
-Flash. The signed-in account determines the available models and thinking levels.
+The launch picker shows the signed-in account's available models and thinking levels.
 Antigravity uses ACP and supports Default, Accept Edits, Plan, and Auto where
 the account offers it. Loom uses Default when Antigravity does not offer Auto.
 

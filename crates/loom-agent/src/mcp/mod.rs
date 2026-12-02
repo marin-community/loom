@@ -541,12 +541,29 @@ fn capability_set_digest(adapter: &Adapter, set: &CapabilitySet, advertised: &Va
         {
             hasher.update([0]);
             hasher.update(
-                serde_json::to_vec(definition)
+                serde_json::to_vec(&canonical_json(definition))
                     .expect("builtin MCP tool definitions must serialize"),
             );
         }
     }
     format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let mut names: Vec<_> = fields.keys().collect();
+            names.sort_unstable();
+            Value::Object(
+                names
+                    .into_iter()
+                    .map(|name| (name.clone(), canonical_json(&fields[name])))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        _ => value.clone(),
+    }
 }
 
 /// Expand profile-facing capability sets into the exact rules persisted on a

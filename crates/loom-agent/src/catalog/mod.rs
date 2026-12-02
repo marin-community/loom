@@ -14,9 +14,36 @@ pub(crate) use succession::successor;
 use crate::agent::AgentChoice;
 use crate::db::Db;
 use anyhow::Result;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+/// Tracks finished boot probes because options may be stored before the pass returns.
+#[derive(Default)]
+pub struct InitialProbeReadiness {
+    completed: Mutex<HashSet<String>>,
+}
+
+impl InitialProbeReadiness {
+    fn mark_complete(&self, harness: &str) {
+        self.completed.lock().unwrap().insert(harness.to_string());
+    }
+
+    fn is_complete(&self, harness: &str) -> bool {
+        self.completed.lock().unwrap().contains(harness)
+    }
+
+    pub fn remaining(&self, pending: &[String]) -> Vec<String> {
+        let completed = self.completed.lock().unwrap();
+        pending
+            .iter()
+            .filter(|harness| !completed.contains(*harness))
+            .cloned()
+            .collect()
+    }
+}
 
 /// The model ids a probe has stored for `harness`. Empty when the harness has
-/// no catalogue yet — a static list still governs then.
+/// no catalogue yet.
 pub async fn stored_models(db: &Db, harness: &str) -> Result<Vec<String>> {
     Ok(store::list(db, harness)
         .await?
@@ -43,11 +70,7 @@ pub async fn model_successor(db: &Db, harness: &str, model: &str) -> String {
     successor(model, &listed).unwrap_or_else(|| model.to_string())
 }
 
-/// Replace a builtin's code-shipped model list with the stored catalogue.
-///
-/// An empty or unreadable store leaves the code-shipped lists in place, so a
-/// harness that cannot accept a typed id still has its static choices until a
-/// reconcile lands. Stored rows replace both lists.
+/// Materialize a builtin's stored catalogue into picker choices.
 pub async fn apply_stored(
     db: &Db,
     kind: &str,
@@ -57,9 +80,6 @@ pub async fn apply_stored(
     let Ok(rows) = store::list(db, kind).await else {
         return;
     };
-    if rows.is_empty() {
-        return;
-    }
     efforts.clear();
     *models = rows
         .into_iter()
@@ -91,20 +111,82 @@ pub async fn apply_stored(
         .collect();
 }
 
-pub async fn run(db: Db, opencode_credentials: Option<String>) {
-    // Credentials first: the boot pass below probes Opencode, and the probe
-    // must see whatever the operator declared for this boot. The catalogue
-    // switch also gates provisioning, so a test server never reaches a
-    // developer's real harness state — including its credential store.
-    if !reconcile::disabled() {
-        provision::import_opencode_credentials(&db, opencode_credentials.as_deref()).await;
+pub async fn run(
+    db: Db,
+    opencode_credentials: Option<String>,
+    readiness: Option<Arc<InitialProbeReadiness>>,
+) {
+    reconcile::run(db, opencode_credentials, readiness).await;
+}
+
+/// Installed harnesses without options for every listed model need an initial
+/// probe before the HTTP server starts serving model pickers.
+pub async fn first_boot_pending(db: &Db) -> Vec<String> {
+    if reconcile::disabled() {
+        return Vec::new();
     }
-    reconcile::run(db).await;
+    let mut pending = Vec::new();
+    for harness in reconcile::installed_harnesses().await {
+        match store::has_complete_options(db, &harness).await {
+            Ok(true) => {}
+            Ok(false) => pending.push(harness),
+            Err(error) => {
+                tracing::warn!(%harness, %error, "catalogue readiness check failed");
+                pending.push(harness);
+            }
+        }
+    }
+    pending
+}
+
+/// Wait for all initial harnesses to finish a probe with every model option set.
+/// A caller may stop waiting while the independently spawned task keeps probing.
+pub async fn wait_for_initial_catalogue(readiness: &InitialProbeReadiness, pending: &[String]) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
+    while !readiness.remaining(pending).is_empty() {
+        tick.tick().await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn initial_gate_waits_for_the_probe_pass_after_options_are_stored() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        store::note_listed(&db, "codex", "fast", "Fast")
+            .await
+            .unwrap();
+        store::write_options(
+            &db,
+            "codex",
+            "fast",
+            "Fast",
+            &[serde_json::json!({ "id": "model" })],
+            "1",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(store::has_complete_options(&db, "codex").await.unwrap());
+
+        let readiness = InitialProbeReadiness::default();
+        let pending = vec!["codex".to_string()];
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            wait_for_initial_catalogue(&readiness, &pending),
+        )
+        .await
+        .is_err());
+        readiness.mark_complete("codex");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            wait_for_initial_catalogue(&readiness, &pending),
+        )
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn a_saved_model_follows_a_listed_sibling() {
@@ -132,15 +214,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_store_keeps_the_static_choices() {
+    async fn an_empty_store_has_no_picker_choices() {
         let db = crate::db::connect_in_memory().await.unwrap();
-        let mut models = vec![AgentChoice::leaf("gpt-5.5", "GPT-5.5")];
-        let mut efforts = vec![AgentChoice::leaf("high", "High")];
+        let mut models = Vec::new();
+        let mut efforts = Vec::new();
         apply_stored(&db, "codex", &mut models, &mut efforts).await;
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "gpt-5.5");
-        assert_eq!(efforts.len(), 1);
-        assert_eq!(efforts[0].id, "high");
+        assert!(models.is_empty());
+        assert!(efforts.is_empty());
     }
 
     #[tokio::test]
@@ -161,7 +241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_probed_catalogue_takes_over_the_static_choices() {
+    async fn a_probed_catalogue_supplies_picker_choices() {
         let db = crate::db::connect_in_memory().await.unwrap();
         sqlx::query(
             "INSERT INTO harness_model_catalog
@@ -183,13 +263,13 @@ mod tests {
         .await
         .unwrap();
 
-        let mut models = vec![AgentChoice::leaf("gpt-5.5", "GPT-5.5")];
-        let mut efforts = vec![AgentChoice::leaf("low", "Low")];
+        let mut models = Vec::new();
+        let mut efforts = Vec::new();
         apply_stored(&db, "codex", &mut models, &mut efforts).await;
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "gpt-5.6");
         assert_eq!(models[0].efforts[0].id, "high");
-        // The stored per-model efforts replace the global list.
+        // The stored per-model efforts do not create a global effort list.
         assert!(efforts.is_empty());
 
         write_through(

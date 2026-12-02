@@ -2,17 +2,13 @@
 //! plus minimal serde structs for the Agent Client Protocol messages loom
 //! consumes and produces.
 //!
-//! These are hand-rolled rather than pulled from the `agent-client-protocol`
-//! crate: that crate is a full builder/runtime SDK (its own transport,
-//! `Client.builder()`, session runners) and its schema types are `#[non_exhaustive]`
-//! builder structs that fight direct serde use. The field names and serde
-//! conventions here are copied verbatim from that crate's `schema` module (v1),
-//! and pinned by the serialization tests below against the exact wire shapes the
-//! real adapters emit — so a captured `claude-agent-acp` / `codex-acp` message
-//! deserializes here unchanged. Unknown update/content variants degrade rather
-//! than fail (`#[serde(other)]`), keeping loom resilient to adapter additions.
+//! The SDK builds new requests. The durable session driver still pairs inbound
+//! messages with spool sequence numbers for replay and acknowledgement. Unknown
+//! update/content variants degrade rather than fail (`#[serde(other)]`), keeping
+//! Loom resilient to adapter additions.
 
-use serde::Deserialize;
+use agent_client_protocol::{RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcResponse};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 /// A parsed inbound JSON-RPC message (one relay frame = one newline-delimited
@@ -20,20 +16,50 @@ use serde_json::Value;
 /// - `method` + `id`  → an agent→client **request** (only `session/request_permission`).
 /// - `method`, no `id` → an agent→client **notification** (`session/update`, …).
 /// - `id`, no `method` → a **response** to one of loom's requests.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Incoming {
     /// Request/response id (number or string). Echoed verbatim when we answer an
     /// agent request, so it is carried as a raw [`Value`].
-    #[serde(default)]
     pub id: Option<Value>,
-    #[serde(default)]
     pub method: Option<String>,
-    #[serde(default)]
     pub params: Option<Value>,
-    #[serde(default)]
     pub result: Option<Value>,
-    #[serde(default)]
     pub error: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for Incoming {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let message = RawJsonRpcMessage::deserialize(deserializer)?;
+        let mut incoming = Self {
+            id: None,
+            method: None,
+            params: None,
+            result: None,
+            error: None,
+        };
+        match message {
+            RawJsonRpcMessage::Request(request) => {
+                incoming.id =
+                    Some(serde_json::to_value(request.id).map_err(serde::de::Error::custom)?);
+                incoming.method = Some(request.method.to_string());
+                incoming.params = request.params.map(|params| params.into_value());
+            }
+            RawJsonRpcMessage::Notification(notification) => {
+                incoming.method = Some(notification.method.to_string());
+                incoming.params = notification.params.map(|params| params.into_value());
+            }
+            RawJsonRpcMessage::Response(RawJsonRpcResponse::Result { id, result }) => {
+                incoming.id = Some(serde_json::to_value(id).map_err(serde::de::Error::custom)?);
+                incoming.result = Some(result);
+            }
+            RawJsonRpcMessage::Response(RawJsonRpcResponse::Error { id, error }) => {
+                incoming.id = Some(serde_json::to_value(id).map_err(serde::de::Error::custom)?);
+                incoming.error =
+                    Some(serde_json::to_value(error).map_err(serde::de::Error::custom)?);
+            }
+        }
+        Ok(incoming)
+    }
 }
 
 impl Incoming {
@@ -70,53 +96,23 @@ pub mod method {
     pub const SESSION_REQUEST_PERMISSION: &str = "session/request_permission";
 }
 
-/// Serialize a client→agent request line (`{jsonrpc, id, method, params}` + `\n`).
-pub fn request_line(id: u64, method: &str, params: Value) -> Vec<u8> {
-    let msg = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": params,
-    });
-    line(&msg)
-}
-
 /// Serialize a client→agent notification line (no id).
 pub fn notification_line(method: &str, params: Value) -> Vec<u8> {
-    let msg = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": method,
-        "params": params,
-    });
+    let msg = RawJsonRpcMessage::notification(method.to_string(), params)
+        .expect("ACP notification params are structured JSON");
     line(&msg)
 }
 
 /// Serialize a client→agent response line answering an agent request `id` (echoed
 /// verbatim) with `result`.
 pub fn response_line(id: &Value, result: Value) -> Vec<u8> {
-    let msg = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result,
-    });
+    let id: RawJsonRpcId = serde_json::from_value(id.clone()).expect("ACP request id is valid");
+    let msg = RawJsonRpcMessage::response(id, Ok(result));
     line(&msg)
 }
 
-/// Serialize a client→agent error response answering an agent request `id`.
-pub fn error_line(id: &Value, code: i64, message: &str) -> Vec<u8> {
-    let msg = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": { "code": code, "message": message },
-    });
-    line(&msg)
-}
-
-/// JSON-RPC `METHOD_NOT_FOUND`.
-pub const METHOD_NOT_FOUND: i64 = -32601;
-
-fn line(v: &Value) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec(v).unwrap_or_default();
+fn line(v: &impl Serialize) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(v).expect("ACP wire message serializes");
     bytes.push(b'\n');
     bytes
 }
@@ -906,19 +902,14 @@ mod tests {
     }
 
     #[test]
-    fn builds_request_and_response_lines() {
-        let line = request_line(1, method::INITIALIZE, initialize_params("claude"));
-        assert!(line.ends_with(b"\n"));
-        let v: Value = serde_json::from_slice(&line[..line.len() - 1]).unwrap();
-        assert_eq!(v["method"], "initialize");
-        assert_eq!(v["id"], 1);
-        assert_eq!(v["params"]["protocolVersion"], 1);
-        assert!(v["params"]["clientCapabilities"].get("_meta").is_none());
+    fn builds_initialize_and_response_lines() {
+        let params = initialize_params("claude");
+        assert_eq!(params["protocolVersion"], 1);
+        assert!(params["clientCapabilities"].get("_meta").is_none());
 
-        let cursor = request_line(1, method::INITIALIZE, initialize_params("cursor-agent"));
-        let cursor: Value = serde_json::from_slice(&cursor[..cursor.len() - 1]).unwrap();
+        let cursor = initialize_params("cursor-agent");
         assert_eq!(
-            cursor["params"]["clientCapabilities"]["_meta"]["parameterizedModelPicker"],
+            cursor["clientCapabilities"]["_meta"]["parameterizedModelPicker"],
             true
         );
 

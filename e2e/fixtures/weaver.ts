@@ -1,6 +1,6 @@
 import { test as base, expect } from '@playwright/test';
 import { type ChildProcess, execFileSync, spawn } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 
@@ -384,9 +384,11 @@ interface ServerHandle {
 
 interface WorkerFixtures {
   server: ServerHandle;
+  catalogProbe: boolean;
 }
 
 export const test = base.extend<{ weaver: WeaverFixture }, WorkerFixtures>({
+  catalogProbe: [false, { scope: 'worker', option: true }],
   // One loom server per worker, reused across all of that worker's tests. Booting
   // a server (build a throwaway repo, spawn `loom server run`) is the expensive part;
   // the per-test `weaver` fixture below just wipes sessions between tests so each
@@ -394,7 +396,7 @@ export const test = base.extend<{ weaver: WeaverFixture }, WorkerFixtures>({
   // port — the home also scopes the tapestry terminal sockets), so they run in
   // parallel safely — see playwright.config.ts.
   server: [
-    async ({}, use, workerInfo) => {
+    async ({ catalogProbe }, use, workerInfo) => {
       const tmpDir = mkdtempSync(join(tmpdir(), 'weaver-e2e-'));
       const weaverHome = join(tmpDir, 'home');
       const dbPath = join(tmpDir, 'db.sqlite');
@@ -420,13 +422,28 @@ export const test = base.extend<{ weaver: WeaverFixture }, WorkerFixtures>({
         // Keep the model lists deterministic: a background probe landing
         // mid-test would swap the catalogue a spec just read. The catalogue has
         // its own Rust coverage.
-        LOOM_CATALOG_DISABLED: '1',
+        LOOM_CATALOG_DISABLED: catalogProbe ? '' : '1',
         RUST_LOG: 'loom=warn,weaver_core=warn',
         // Seed an operator: loom refuses to boot with no owner configured, and
         // loopback trust authenticates every test request as this primary user
         // (so the page is signed in without an OAuth round-trip).
         LOOM_OWNER_GITHUB: 'loom-e2e-owner',
       };
+      if (catalogProbe) {
+        delete childEnv.OPENCODE_CREDENTIALS_JSON;
+        const binDir = join(tmpDir, 'bin');
+        mkdirSync(binDir);
+        for (const bin of ['claude', 'opencode']) {
+          const shim = join(binDir, bin);
+          writeFileSync(shim, '#!/bin/sh\nexit 0\n');
+          chmodSync(shim, 0o755);
+        }
+        childEnv.PATH = `${binDir}:${childEnv.PATH ?? ''}`;
+        const adapter = join(WEAVER_ROOT, 'crates', 'loom', 'tests', 'fixtures', 'fake-acp-agent.mjs');
+        for (const name of ['CLAUDE', 'CODEX', 'OPENCODE', 'CURSOR', 'ANTIGRAVITY']) {
+          childEnv[`WEAVER_${name}_ACP_CMD`] = `${process.execPath} ${adapter}`;
+        }
+      }
       // A suite launched from inside a real Loom session inherits that
       // session's scoped bearer. It belongs to another database and explicit
       // invalid credentials correctly cannot fall through to loopback trust.

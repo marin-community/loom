@@ -4,13 +4,17 @@
 //! `session/set_config_option` for the models this reconcile still needs.
 //! Per-model failures are recorded and the loop continues.
 
-use std::process::Stdio;
 use std::time::Duration;
 
+use agent_client_protocol::v1::schema::{
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+};
+use agent_client_protocol::v1::Responder;
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ConnectTo, JsonRpcRequest};
 use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use super::wire;
@@ -47,95 +51,107 @@ pub trait ProbeSession {
 
 pub struct LiveSession {
     handshake: Handshake,
-    child: Child,
-    stdin: ChildStdin,
-    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    next_id: u64,
-    session_id: String,
+    requests: mpsc::Sender<(String, oneshot::Sender<Result<Vec<Value>>>)>,
+    connection: tokio::task::JoinHandle<()>,
     pace: Duration,
 }
 
 impl LiveSession {
     pub async fn open(command: &str, harness: &str, env: &[(String, String)]) -> Result<Self> {
-        let mut child = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .envs(
-                env.iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str())),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("spawning {harness} catalogue probe"))?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("catalogue probe has no stdin"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("catalogue probe has no stdout"))?;
-        let mut lines = BufReader::new(stdout).lines();
+        let agent = AcpAgent::new(
+            AcpAgentConfig::new("sh")
+                .args(["-c", command])
+                .envs(env.iter().cloned()),
+        );
+        Self::open_with(agent, command, harness).await
+    }
 
-        let init_id = 1u64;
-        write_frame(
-            &mut stdin,
-            &wire::request_line(
-                init_id,
-                wire::method::INITIALIZE,
-                wire::initialize_params(harness),
-            ),
-        )
-        .await?;
-        let initialized = read_response(&mut lines, &mut stdin, init_id).await?;
-        let version = initialized
-            .get("agentInfo")
-            .and_then(|info| info.get("version"))
-            .and_then(Value::as_str)
-            .filter(|version| !version.is_empty())
-            .unwrap_or(command)
-            .to_string();
-
-        let new_id = 2u64;
-        let cwd = std::env::temp_dir();
-        write_frame(
-            &mut stdin,
-            &wire::request_line(
-                new_id,
-                wire::method::SESSION_NEW,
-                wire::new_session_params(&cwd.to_string_lossy(), &[], &[], None),
-            ),
-        )
-        .await?;
-        let created = read_response(&mut lines, &mut stdin, new_id).await?;
-        let session_id = created
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("session/new returned no sessionId"))?
-            .to_string();
-        let config_options = config_options_of(&created);
-        let models = listed_models(&created, &config_options);
-        if models.is_empty() {
-            anyhow::bail!("session/new advertised no models");
+    async fn open_with(
+        agent: impl ConnectTo<Client>,
+        command: &str,
+        harness: &str,
+    ) -> Result<Self> {
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (requests, mut requested) =
+            mpsc::channel::<(String, oneshot::Sender<Result<Vec<Value>>>)>(1);
+        let command_owned = command.to_string();
+        let harness_owned = harness.to_string();
+        let harness_log = harness_owned.clone();
+        let connection = tokio::spawn(async move {
+            let result = agent_client_protocol::Client
+                .v1()
+                .on_receive_request(
+                    |_request: RequestPermissionRequest,
+                     responder: Responder<RequestPermissionResponse>,
+                     _cx| async move {
+                        responder.respond(RequestPermissionResponse::new(
+                            RequestPermissionOutcome::Cancelled,
+                        ))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_with(
+                    agent,
+                    move |cx: agent_client_protocol::v1::ConnectionTo<Agent>| async move {
+                        let opened = open_probe(&cx, &command_owned, &harness_owned).await;
+                        let (handshake, session_id) = match opened {
+                            Ok(opened) => opened,
+                            Err(error) => {
+                                let _ = ready_tx.send(Err(error));
+                                return Ok(());
+                            }
+                        };
+                        let model_config_id = handshake.model_config_id.clone();
+                        let _ = ready_tx.send(Ok(handshake));
+                        while let Some((model_id, reply)) = requested.recv().await {
+                            let request = SetConfigOptionRequest(wire::set_config_option_params(
+                                &session_id,
+                                &model_config_id,
+                                Value::String(model_id),
+                            ));
+                            let result =
+                                timeout(REQUEST_TIMEOUT, cx.send_request(request).block_task())
+                                    .await
+                                    .map_err(|_| anyhow!("timed out fetching ACP model options"))
+                                    .and_then(|result| result.map_err(Into::into))
+                                    .and_then(|value| {
+                                        let options = config_options_of(&value);
+                                        if options.is_empty() {
+                                            Err(anyhow!(
+                                        "session/set_config_option returned no configOptions"
+                                    ))
+                                        } else {
+                                            Ok(options)
+                                        }
+                                    });
+                            let _ = reply.send(result);
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            if let Err(error) = result {
+                tracing::warn!(harness = %harness_log, %error, "catalogue ACP connection ended");
+            }
+        });
+        let opened = async {
+            timeout(REQUEST_TIMEOUT * 2, ready_rx)
+                .await
+                .context("timed out opening catalogue ACP connection")??
+                .with_context(|| format!("opening {harness} catalogue probe"))
         }
+        .await;
+        let handshake = match opened {
+            Ok(handshake) => handshake,
+            Err(error) => {
+                connection.abort();
+                return Err(error);
+            }
+        };
         Ok(Self {
-            handshake: Handshake {
-                version,
-                models,
-                default_model: current_model(&config_options),
-                model_config_id: model_option_id(&config_options)
-                    .unwrap_or("model")
-                    .to_string(),
-                default_options: config_options,
-            },
-            child,
-            stdin,
-            lines,
-            next_id: new_id,
-            session_id,
+            handshake,
+            requests,
+            connection,
             pace: pace_for(harness),
         })
     }
@@ -150,42 +166,96 @@ impl ProbeSession for LiveSession {
         if !self.pace.is_zero() {
             tokio::time::sleep(self.pace).await;
         }
-        self.next_id += 1;
-        let id = self.next_id;
-        write_frame(
-            &mut self.stdin,
-            &wire::request_line(
-                id,
-                wire::method::SESSION_SET_CONFIG_OPTION,
-                wire::set_config_option_params(
-                    &self.session_id,
-                    &self.handshake.model_config_id,
-                    Value::String(model_id.to_string()),
-                ),
-            ),
-        )
-        .await?;
-        let response = read_response(&mut self.lines, &mut self.stdin, id).await?;
-        let options = config_options_of(&response);
-        if options.is_empty() {
-            anyhow::bail!("session/set_config_option returned no configOptions");
-        }
-        Ok(options)
+        let (reply, received) = oneshot::channel();
+        self.requests
+            .send((model_id.to_string(), reply))
+            .await
+            .context("catalogue ACP connection closed")?;
+        received.await.context("catalogue ACP connection closed")?
     }
 }
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        self.connection.abort();
     }
 }
 
-pub fn pace_for(harness: &str) -> Duration {
-    if harness == "cursor-agent" {
-        Duration::from_millis(200)
-    } else {
-        Duration::ZERO
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "initialize", response = serde_json::Value)]
+#[serde(transparent)]
+struct InitializeRequest(Value);
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "session/new", response = serde_json::Value)]
+#[serde(transparent)]
+struct NewSessionRequest(Value);
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "session/set_config_option", response = serde_json::Value)]
+#[serde(transparent)]
+struct SetConfigOptionRequest(Value);
+
+async fn open_probe(
+    cx: &agent_client_protocol::v1::ConnectionTo<Agent>,
+    command: &str,
+    harness: &str,
+) -> Result<(Handshake, String)> {
+    let initialized = timeout(
+        REQUEST_TIMEOUT,
+        cx.send_request(InitializeRequest(wire::initialize_params(harness)))
+            .block_task(),
+    )
+    .await
+    .context("timed out initializing ACP catalogue probe")??;
+    let version = initialized
+        .get("agentInfo")
+        .and_then(|info| info.get("version"))
+        .and_then(Value::as_str)
+        .filter(|version| !version.is_empty())
+        .unwrap_or(command)
+        .to_string();
+    let cwd = std::env::temp_dir();
+    let created = timeout(
+        REQUEST_TIMEOUT,
+        cx.send_request(NewSessionRequest(wire::new_session_params(
+            &cwd.to_string_lossy(),
+            &[],
+            &[],
+            None,
+        )))
+        .block_task(),
+    )
+    .await
+    .context("timed out creating ACP catalogue session")??;
+    let session_id = created
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("session/new returned no sessionId"))?
+        .to_string();
+    let config_options = config_options_of(&created);
+    let models = listed_models(&created, &config_options);
+    if models.is_empty() {
+        anyhow::bail!("session/new advertised no models");
     }
+    Ok((
+        Handshake {
+            version,
+            models,
+            default_model: current_model(&config_options),
+            model_config_id: model_option_id(&config_options)
+                .unwrap_or("model")
+                .to_string(),
+            default_options: config_options,
+        },
+        session_id,
+    ))
+}
+
+pub fn pace_for(harness: &str) -> Duration {
+    crate::agent_kind::BuiltinAgentKind::parse(harness)
+        .map(crate::agent::probe_pace)
+        .unwrap_or(Duration::ZERO)
 }
 
 pub(crate) fn client_capabilities(harness: &str) -> Value {
@@ -232,61 +302,6 @@ fn listed_models(result: &Value, config_options: &[Value]) -> Vec<ListedModel> {
         .collect()
 }
 
-/// Write one ACP line (already newline-terminated) and flush it.
-async fn write_frame(stdin: &mut ChildStdin, line: &[u8]) -> Result<()> {
-    stdin.write_all(line).await.context("writing ACP frame")?;
-    stdin.flush().await.ok();
-    Ok(())
-}
-
-async fn read_response(
-    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    stdin: &mut ChildStdin,
-    id: u64,
-) -> Result<Value> {
-    let wait = async {
-        loop {
-            let Some(line) = lines.next_line().await? else {
-                anyhow::bail!("catalogue probe closed its stdout");
-            };
-            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if frame.get("method").is_some() {
-                if let Some(request_id) = frame.get("id").cloned() {
-                    // A probe runs no prompts, so a permission request has no
-                    // one to ask. Cancel it rather than reply with a shapeless
-                    // empty result, and name any other request as unsupported.
-                    let reply = if frame.get("method").and_then(Value::as_str)
-                        == Some(wire::method::SESSION_REQUEST_PERMISSION)
-                    {
-                        wire::response_line(&request_id, wire::permission_cancelled())
-                    } else {
-                        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
-                        wire::error_line(
-                            &request_id,
-                            wire::METHOD_NOT_FOUND,
-                            &format!("{method} is not supported by a catalogue probe"),
-                        )
-                    };
-                    stdin.write_all(&reply).await.context("writing ACP reply")?;
-                    stdin.flush().await.ok();
-                }
-                continue;
-            }
-            if frame.get("id").and_then(Value::as_u64) == Some(id) {
-                if let Some(error) = frame.get("error") {
-                    anyhow::bail!("ACP request {id} failed: {error}");
-                }
-                return Ok(frame.get("result").cloned().unwrap_or(Value::Null));
-            }
-        }
-    };
-    timeout(REQUEST_TIMEOUT, wait)
-        .await
-        .map_err(|_| anyhow!("timed out waiting for ACP response {id}"))?
-}
-
 /// A probe whose handshake and per-model results are fixed. `Err` entries are
 /// per-model failures; a missing id is also a failure.
 #[cfg(test)]
@@ -307,5 +322,33 @@ impl ProbeSession for ScriptedSession {
             Some(Err(error)) => Err(anyhow!(error.clone())),
             None => Err(anyhow!("no scripted options for {model_id}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol_test::testy::v1::Testy;
+
+    #[tokio::test]
+    async fn testy_handshake_reports_the_missing_model_catalogue() {
+        let error = LiveSession::open_with(Testy::new(), "testy", "claude")
+            .await
+            .err()
+            .expect("Testy does not advertise a model picker");
+        assert!(format!("{error:#}").contains("advertised no models"));
+    }
+
+    #[tokio::test]
+    async fn fake_adapter_fetches_model_options_through_the_sdk() {
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../loom/tests/fixtures/fake-acp-agent.mjs"
+        );
+        let command = format!("node {fixture}");
+        let mut session = LiveSession::open(&command, "claude", &[]).await.unwrap();
+        assert_eq!(session.handshake().models.len(), 2);
+        let options = session.fetch_model("fake-deep").await.unwrap();
+        assert_eq!(current_model(&options).as_deref(), Some("fake-deep"));
     }
 }

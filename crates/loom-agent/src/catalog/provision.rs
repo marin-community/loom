@@ -38,19 +38,19 @@ const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// the declared set imported. Anything that goes wrong — a malformed payload,
 /// a failing CLI, an import that silently takes no effect — warns and leaves
 /// the pre-change store in place rather than a half-provisioned one.
-pub async fn import_opencode_credentials(db: &Db, configured: Option<&str>) {
+pub async fn import_opencode_credentials(db: &Db, configured: Option<&str>) -> bool {
     let Some(configured) = configured else {
-        return;
+        return false;
     };
     if configured.trim().is_empty() {
-        return;
+        return false;
     }
     if !crate::agent::is_opencode_available().await {
         tracing::warn!(
             "{CREDENTIALS_ENV} is set but the opencode CLI is not installed; \
              credentials not imported"
         );
-        return;
+        return false;
     }
     let env = crate::agent_env::pairs(db).await.unwrap_or_default();
     let exported = match run_opencode(&["auth", "export", "--standalone"], None, &env).await {
@@ -59,7 +59,7 @@ pub async fn import_opencode_credentials(db: &Db, configured: Option<&str>) {
             tracing::warn!(
                 "Opencode credentials not checked in: could not read the current store: {error:#}"
             );
-            return;
+            return false;
         }
     };
     if !exported.trim().is_empty() && serde_json::from_str::<Vec<Value>>(&exported).is_err() {
@@ -68,18 +68,18 @@ pub async fn import_opencode_credentials(db: &Db, configured: Option<&str>) {
         tracing::warn!(
             "Opencode credentials not checked in: the current store export could not be parsed"
         );
-        return;
+        return false;
     }
     let plan = match import_plan(configured, &exported) {
         Ok(plan) => plan,
         Err(error) => {
             tracing::warn!("Opencode credentials not imported: {error:#}");
-            return;
+            return false;
         }
     };
     if plan.current {
         tracing::info!("Opencode credentials already current; store left untouched");
-        return;
+        return false;
     }
     for (integration, id) in &plan.logouts {
         if let Err(error) = run_opencode(
@@ -99,7 +99,7 @@ pub async fn import_opencode_credentials(db: &Db, configured: Option<&str>) {
             Err(error) => {
                 tracing::warn!("Opencode credentials not imported: {error:#}");
                 restore(&plan.restore, &plan.declared_integrations, &env).await;
-                return;
+                return false;
             }
         };
     // `auth import` can exit successfully while storing nothing (the CLI
@@ -110,7 +110,7 @@ pub async fn import_opencode_credentials(db: &Db, configured: Option<&str>) {
         Err(error) => {
             tracing::warn!("Opencode credentials not verified: {error:#}");
             restore(&plan.restore, &plan.declared_integrations, &env).await;
-            return;
+            return false;
         }
     };
     if !declared_is_current(configured, &after) {
@@ -119,13 +119,14 @@ pub async fn import_opencode_credentials(db: &Db, configured: Option<&str>) {
              restoring the previous store"
         );
         restore(&plan.restore, &plan.declared_integrations, &env).await;
-        return;
+        return false;
     }
     tracing::info!(
         superseded = plan.logouts.len(),
         %summary,
         "provisioned Opencode credentials"
     );
+    true
 }
 
 /// Which existing credentials stand in the declared set's way, or that the
@@ -538,7 +539,7 @@ mod tests {
         let fake = FakeCli::new(&stored("cred_old", "lr_new", true));
         let _env = fake.activate();
         let db = crate::db::connect_in_memory().await.unwrap();
-        import_opencode_credentials(&db, Some(DECLARED)).await;
+        assert!(!import_opencode_credentials(&db, Some(DECLARED)).await);
         let calls = fake.calls();
         assert!(calls.contains("auth export"), "{calls}");
         assert!(
@@ -553,7 +554,7 @@ mod tests {
         let fake = FakeCli::new(&stored("cred_old", "lr_old", true));
         let _env = fake.activate();
         let db = crate::db::connect_in_memory().await.unwrap();
-        import_opencode_credentials(&db, Some(DECLARED)).await;
+        assert!(import_opencode_credentials(&db, Some(DECLARED)).await);
         let calls = fake.calls();
         assert!(
             calls.contains("auth logout lunaroute cred_old --standalone"),
@@ -590,7 +591,7 @@ mod tests {
         }
         let _env = fake.activate();
         let db = crate::db::connect_in_memory().await.unwrap();
-        import_opencode_credentials(&db, Some(DECLARED)).await;
+        assert!(!import_opencode_credentials(&db, Some(DECLARED)).await);
         let calls = fake.calls();
         assert!(
             calls.matches("auth import --standalone").count() >= 2,

@@ -5,15 +5,16 @@ edition = "2021"
 description = "Loom's agent runtimes, ACP client, and trusted MCP mechanisms."
 
 [dependencies]
+agent-client-protocol = { git = "https://github.com/agentclientprotocol/rust-sdk", rev = "4656755a625c6747ecde84b3358a0a9e8af9f9b0", features = ["stdio", "process"] }
 loom-ctx = { path = "../loom-ctx" }
 loom-store = { path = "../loom-store" }
 weaver-core = { path = "../weaver-core" }
 weaver-api = { path = "../weaver-api" }
 tapestry = { path = "../tapestry" }
 anyhow = "1"
-axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures = "0.3"
 hex = "0.4"
 percent-encoding = "2"
 rand = "0.9"
@@ -27,4 +28,6 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 
 [dev-dependencies]
+agent-client-protocol-test = { git = "https://github.com/agentclientprotocol/rust-sdk", rev = "4656755a625c6747ecde84b3358a0a9e8af9f9b0" }
+axum = { version = "0.8", features = ["ws"] }
 serial_test = "3"
