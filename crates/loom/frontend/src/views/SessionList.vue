@@ -751,12 +751,20 @@ const expandedRows = ref(new Set<string>());
 const rowDetails = ref<Record<string, Session>>({});
 const rowDetailLoading = ref(new Set<string>());
 const rowDetailErrors = ref<Record<string, string>>({});
+// A reload requested while a fetch was already in flight; re-run once that
+// fetch lands so a write (notes saved from the side pane) never leaves the
+// cache holding the pre-write snapshot.
+const rowDetailStale = ref(new Set<string>());
 function rowExpanded(id: string) {
   return expandedRows.value.has(id);
 }
 
-async function loadRowDetail(id: string) {
-  if (rowDetails.value[id] || rowDetailLoading.value.has(id)) return;
+async function loadRowDetail(id: string, force = false) {
+  if (rowDetailLoading.value.has(id)) {
+    if (force) rowDetailStale.value = new Set(rowDetailStale.value).add(id);
+    return;
+  }
+  if (!force && rowDetails.value[id]) return;
   rowDetailLoading.value = new Set(rowDetailLoading.value).add(id);
   const errors = { ...rowDetailErrors.value };
   delete errors[id];
@@ -769,7 +777,18 @@ async function loadRowDetail(id: string) {
     const loading = new Set(rowDetailLoading.value);
     loading.delete(id);
     rowDetailLoading.value = loading;
+    if (rowDetailStale.value.has(id)) {
+      const stale = new Set(rowDetailStale.value);
+      stale.delete(id);
+      rowDetailStale.value = stale;
+      void loadRowDetail(id, true);
+    }
   }
+}
+
+/** Re-fetch a detail whose cached copy exists but a write has invalidated. */
+function reloadRowDetail(id: string) {
+  return loadRowDetail(id, true);
 }
 
 const mailboxPreviewVisible = ref(false);
@@ -2039,6 +2058,7 @@ function scrollSpaces(direction: number) {
         @open="cursorSession && recordSessionLinkOpen($event, cursorSession.id)"
         @toggle-select="toggleCursorSelection"
         @toggle-details="toggleCursorDetails"
+        @refresh="cursorSession && reloadRowDetail(cursorSession.id)"
       />
     </div>
 

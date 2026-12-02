@@ -1163,6 +1163,10 @@ pub(crate) fn print_session(ws: &SessionView) {
         "  goal:     {}",
         if goal.is_empty() { "(none)" } else { goal }
     );
+    // The user-authored memo, when one exists; continuation lines align under it.
+    if !ws.notes.is_empty() {
+        println!("  notes:    {}", ws.notes.replace('\n', "\n            "));
+    }
     println!("  agent:    {}", ws.agent_kind);
     if !ws.model.is_empty() {
         println!("  model:    {}", ws.model);

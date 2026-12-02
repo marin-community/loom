@@ -168,6 +168,12 @@ a linked GitHub issue or pull request opens directly from its labelled pill;
 reassociation is an adjacent secondary action, and an empty pill remains a
 discoverable setup action.
 
+The session's **notes** — a user-owned free-form memo, edited from the
+dashboard and not part of the agent's prompt or runtime context — is one
+always-visible editable text box: in the Sessions side pane, under TASK, and
+in the session page's Details popover, just above the Artifacts links. Edits
+autosave, with only an all-blank box clearing the memo.
+
 **Details** is a popover, not a work tab. It owns task and launch metadata,
 status history, lifecycle actions, handoff, and auto-archive policy. The
 embedded editor is an optional **Advanced → Open editor** escape hatch. The

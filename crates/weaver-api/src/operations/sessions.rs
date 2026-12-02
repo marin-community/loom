@@ -1441,9 +1441,9 @@ pub mod title {
 pub mod update {
     use super::prelude::*;
 
-    /// Update a session's branch-level fields (title, goal, description) and its
-    /// durable status. Attention level is managed via tags operations
-    /// (`sessions.tags.set`/`sessions.tags.delete`).
+    /// Update a session's branch-level fields (title, goal, description), its
+    /// user-owned notes memo, and its durable status. Attention level is
+    /// managed via tags operations (`sessions.tags.set`/`sessions.tags.delete`).
     #[operation(id = "sessions.update", actor = SessionSelf, scope = Session, risk = Write,
                 grants = ["loom/sessions/write@v1"])]
     pub struct Input {
@@ -1462,6 +1462,8 @@ pub mod update {
         /// The agent's current-state message — the prose shown beside the
         /// attention level.
         pub description: Option<String>,
+        /// New text for the session's user-authored notes memo. Empty clears it.
+        pub notes: Option<String>,
         #[operand(context)]
         pub session: String,
     }

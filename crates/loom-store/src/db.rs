@@ -231,6 +231,11 @@ const LOOM_MIGRATIONS: &[(i64, &str, &str)] = &[
         "archived-session-index",
         include_str!("../migrations/0045_archived_session_index.sql"),
     ),
+    (
+        46,
+        "session-notes",
+        include_str!("../migrations/0046_session_notes.sql"),
+    ),
 ];
 
 const LOOM_STREAM: Stream = Stream::new("loom_schema_migrations", LOOM_MIGRATIONS);

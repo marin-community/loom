@@ -300,6 +300,10 @@ pub struct SessionView {
     /// Completed agent turns on this session.
     #[serde(default)]
     pub turn_count: i64,
+    /// A user-authored free-form memo, edited from the dashboard. Not part of
+    /// the agent's prompt or runtime context.
+    #[serde(default)]
+    pub notes: String,
     /// An explicit claimed/imported compatibility work item. Ordinary sessions
     /// coordinate through their same-id channel and leave this `null`.
     pub tracking_issue: Option<i64>,
