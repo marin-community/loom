@@ -10,13 +10,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 enum LaunchGateKey {
     Repo(PathBuf),
     Profile(String),
-    Resolver,
     Session(String),
     Managed(String),
     Scratch(PathBuf),
@@ -25,6 +24,7 @@ enum LaunchGateKey {
 #[derive(Clone, Default)]
 pub struct RepoLaunchGate {
     locks: Arc<Mutex<HashMap<LaunchGateKey, Weak<Mutex<()>>>>>,
+    resolver: Arc<RwLock<()>>,
 }
 
 pub struct RepoLaunchPermit {
@@ -50,11 +50,10 @@ impl RepoLaunchGate {
         }
     }
 
-    /// Wait until no other new session is being provisioned for `repo`.
+    /// Serialize shared Git operations and branch slot selection for `repo`.
     ///
-    /// The caller keeps the returned permit until the agent has started (or
-    /// provisioning fails). Weak entries make the registry self-pruning once a
-    /// repository has no active or waiting launches.
+    /// Weak entries make the registry self-pruning once a repository has no
+    /// active or waiting operations.
     pub async fn acquire(&self, repo: &Path) -> RepoLaunchPermit {
         self.acquire_key(LaunchGateKey::Repo(repo.to_path_buf()))
             .await
@@ -83,10 +82,14 @@ impl RepoLaunchGate {
         permits
     }
 
-    /// Serialize registry mutations with profile proposals whose accepted
-    /// resolver revision must remain valid through commit.
-    pub async fn acquire_resolver(&self) -> RepoLaunchPermit {
-        self.acquire_key(LaunchGateKey::Resolver).await
+    /// Keep the accepted registry generation stable while resolving or starting a launch.
+    pub async fn read_resolver(&self) -> OwnedRwLockReadGuard<()> {
+        self.resolver.clone().read_owned().await
+    }
+
+    /// Wait for launches using the current registry generation before mutating it.
+    pub async fn write_resolver(&self) -> OwnedRwLockWriteGuard<()> {
+        self.resolver.clone().write_owned().await
     }
 
     /// Serialize destructive runtime replacement for one source session.

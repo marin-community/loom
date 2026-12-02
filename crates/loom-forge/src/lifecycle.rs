@@ -1570,8 +1570,8 @@ pub async fn create_warm_session(
         "" => crate::profile::DEFAULT_PROFILE,
         name => name,
     };
-    let _profile_permit = st.launch_gate.acquire_profile(selected_profile).await;
-    let _resolver_permit = st.launch_gate.acquire_resolver().await;
+    let profile_permit = st.launch_gate.acquire_profile(selected_profile).await;
+    let _resolver_permit = st.launch_gate.read_resolver().await;
     let selection = LaunchSelection {
         profile: selected_profile.to_string(),
         overrides: LaunchOverrides {
@@ -1636,7 +1636,7 @@ pub async fn create_warm_session(
 
     let launch_permit = st.launch_gate.acquire(&repo_root).await;
     let repo_root_str = repo_root.display().to_string();
-    let base = git::default_base(&repo_root).await?;
+    let base = git::default_base(&repo_root, git::DefaultBaseRefresh::Fetch).await?;
 
     // A stable, collision-resistant branch slug per watch; if an old warm
     // branch lingers (a prior warm session was archived), suffix to a fresh one.
@@ -1756,6 +1756,8 @@ pub async fn create_warm_session(
         },
     )
     .await?;
+    drop(launch_permit);
+    drop(profile_permit);
     let session_token =
         crate::auth::create_session_token(&st.db, None, &session_id, &branch.id).await?;
     let github_app = crate::runtime::app_for_allowlist(&github_repositories, st.trigger.app());
@@ -1826,7 +1828,6 @@ pub async fn create_warm_session(
         return Err(anyhow!(Refusal::Invalid(error.to_string(),)));
     }
     tracing::info!(watch = %watch.id, session = %session_id, "warm session agent launched");
-    drop(launch_permit);
 
     repo::record_use(&st.db, &repo_root_str).await.ok();
     tracing::info!(
