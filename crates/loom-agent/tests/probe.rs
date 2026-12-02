@@ -8,27 +8,11 @@
 use loom_agent::acp::probe::{LiveSession, ProbeSession};
 use loom_agent::catalog::selectors::{self, Selector};
 
-/// Locate a built fixture binary in the workspace target directory.
-fn fixture_bin(name: &str) -> String {
-    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-    let path = match std::env::var("CARGO_TARGET_DIR") {
-        Ok(dir) => std::path::PathBuf::from(dir).join(profile).join(name),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(profile)
-            .join(name),
-    };
-    assert!(
-        path.exists(),
-        "fixture binary {} not built; run `cargo build -p acp-fixtures`",
-        path.display()
-    );
-    path.display().to_string()
-}
+mod common;
 
 #[tokio::test]
 async fn a_probe_lists_models_and_reads_each_models_options() {
-    let command = fixture_bin("acp-catalog-fixture");
+    let command = common::fixture_bin("acp-catalog-fixture");
     let mut session = LiveSession::open(&command, "claude", &[])
         .await
         .expect("probe opens the fixture adapter");
@@ -68,7 +52,7 @@ async fn a_probe_lists_models_and_reads_each_models_options() {
 
 #[tokio::test]
 async fn a_probe_reports_a_failing_model_without_dying() {
-    let command = fixture_bin("acp-catalog-fixture");
+    let command = common::fixture_bin("acp-catalog-fixture");
     let mut session = LiveSession::open(
         &format!("ACP_FIXTURE_FAIL_MODELS=fixture-beta {command}"),
         "claude",
@@ -90,7 +74,7 @@ async fn a_probe_reports_a_failing_model_without_dying() {
 #[tokio::test]
 async fn a_hanging_adapter_hits_the_request_timeout() {
     std::env::set_var("LOOM_ACP_REQUEST_TIMEOUT_MS", "200");
-    let command = fixture_bin("acp-catalog-fixture");
+    let command = common::fixture_bin("acp-catalog-fixture");
     let start = std::time::Instant::now();
     let result = LiveSession::open(
         &format!("ACP_FIXTURE_HANG_METHOD=session/new {command}"),
@@ -109,12 +93,16 @@ async fn a_hanging_adapter_hits_the_request_timeout() {
 #[tokio::test]
 #[ignore = "live harness probe — set LOOM_LIVE_PROBE_CMD to an installed adapter command and run with --ignored"]
 async fn a_live_harness_probe_lists_models() {
-    let command = std::env::var("LOOM_LIVE_PROBE_CMD").expect("LOOM_LIVE_PROBE_CMD names the adapter command");
+    let command = std::env::var("LOOM_LIVE_PROBE_CMD")
+        .expect("LOOM_LIVE_PROBE_CMD names the adapter command");
     let mut session = LiveSession::open(&command, "opencode", &[])
         .await
         .expect("probe opens the live adapter");
     let handshake = session.handshake().clone();
-    assert!(!handshake.models.is_empty(), "a signed-in harness lists models");
+    assert!(
+        !handshake.models.is_empty(),
+        "a signed-in harness lists models"
+    );
     let first = &handshake.models[0];
     let options = session
         .fetch_model(&first.id)
