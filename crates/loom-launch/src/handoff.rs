@@ -342,9 +342,7 @@ async fn legacy_handoff_plan(
         .map(str::trim)
         .unwrap_or_default()
         .to_string();
-    crate::agent::validate_model_of(&st.db, &metadata, &model)
-        .await
-        .map_err(HandoffError::bad_request)?;
+    crate::agent::validate_model(&metadata, &model).map_err(HandoffError::bad_request)?;
     crate::agent::validate_effort(&metadata, &model, &effort).map_err(HandoffError::bad_request)?;
     let protocol =
         crate::agent::resolve_protocol(&metadata, None).map_err(HandoffError::bad_request)?;

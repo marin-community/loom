@@ -221,6 +221,11 @@ const LOOM_MIGRATIONS: &[(i64, &str, &str)] = &[
         "unarchived-sessions",
         include_str!("../migrations/0043_unarchived_sessions.sql"),
     ),
+    (
+        44,
+        "inbox-request-id-text",
+        include_str!("../migrations/0044_inbox_request_id_text.sql"),
+    ),
 ];
 
 const LOOM_STREAM: Stream = Stream::new("loom_schema_migrations", LOOM_MIGRATIONS);

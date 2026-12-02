@@ -100,8 +100,7 @@ impl LiveSession {
                             // other request as unsupported.
                             Dispatch::Request(request, responder) => {
                                 if request.method == "session/request_permission" {
-                                    responder
-                                        .respond(serde_json::json!({ "outcome": "cancelled" }))
+                                    responder.respond(serde_json::json!({ "outcome": "cancelled" }))
                                 } else {
                                     responder.respond_with_error(
                                         agent_client_protocol::Error::method_not_found(),
@@ -110,18 +109,19 @@ impl LiveSession {
                             }
                             // The probe journals nothing; updates are noise.
                             Dispatch::Notification(_) => Ok(()),
-                            Dispatch::Response(result, router) => {
-                                router.route_with_result(result)
-                            }
+                            Dispatch::Response(result, router) => router.route_with_result(result),
                         }
                     },
                     agent_client_protocol::on_receive_dispatch!(),
                 )
-                .connect_with(agent, |cx: ConnectionTo<agent_client_protocol::Agent>| async move {
-                    probe_session(&cx, &harness, &command, ready_tx, fetch_rx)
-                        .await
-                        .map_err(agent_client_protocol::Error::from)
-                })
+                .connect_with(
+                    agent,
+                    |cx: ConnectionTo<agent_client_protocol::Agent>| async move {
+                        probe_session(&cx, &harness, &command, ready_tx, fetch_rx)
+                            .await
+                            .map_err(agent_client_protocol::Error::from)
+                    },
+                )
                 .await;
             // The handshake channel is one-shot: a probe that got as far as
             // `session/new` already reported success, and this fallback lands
@@ -136,7 +136,10 @@ impl LiveSession {
             ready = ready_rx => ready.map_err(|_| anyhow!("catalogue probe task ended before the handshake"))??,
             fallback = fallback_rx => fallback.map_err(|_| anyhow!("catalogue probe task ended before the handshake"))??,
         };
-        Ok(Self { handshake, fetch_tx })
+        Ok(Self {
+            handshake,
+            fetch_tx,
+        })
     }
 }
 
@@ -199,8 +202,7 @@ async fn probe_session(
     let model_config_id = handshake.model_config_id.clone();
     let _ = ready_tx.send(Ok(handshake));
     while let Some((model_id, reply)) = fetch_rx.recv().await {
-        let _ =
-            reply.send(set_model_options(cx, &session_id, &model_config_id, &model_id).await);
+        let _ = reply.send(set_model_options(cx, &session_id, &model_config_id, &model_id).await);
     }
     Ok(())
 }

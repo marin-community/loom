@@ -230,9 +230,7 @@ async fn validate_input(
     let meta = crate::agent::metadata_for(db, agent_kind)
         .await?
         .ok_or_else(|| anyhow!("unknown agent '{agent_kind}'"))?;
-    crate::agent::validate_model_of(db, &meta, input.model.trim())
-        .await
-        .map_err(|e| anyhow!(e))?;
+    crate::agent::validate_model(&meta, input.model.trim()).map_err(|e| anyhow!(e))?;
     crate::agent::validate_effort(&meta, input.model.trim(), input.effort.trim())
         .map_err(|e| anyhow!(e))?;
     crate::agent::validate_fast(input.fast.trim()).map_err(|e| anyhow!(e))?;
@@ -260,7 +258,9 @@ async fn validate_input(
                 bail!(
                     "{} has no '{mode}' mode (accepted: {})",
                     kind.as_str(),
-                    crate::agent::harnesses::for_kind(kind).acp_modes().join(", ")
+                    crate::agent::harnesses::for_kind(kind)
+                        .acp_modes()
+                        .join(", ")
                 );
             }
         }
