@@ -11,12 +11,10 @@ interface ExistingAttachment {
 const props = withDefaults(
   defineProps<{
     existing: ExistingAttachment[];
-    compact?: boolean;
     disabled?: boolean;
     testId?: string;
   }>(),
   {
-    compact: false,
     disabled: false,
     testId: 'attachment-dropzone',
   },
@@ -155,9 +153,8 @@ defineExpose({ resetTransient });
   <div class="min-w-0">
     <div
       :data-testid="testId"
-      class="cursor-pointer rounded border border-dashed transition-colors"
+      class="cursor-pointer rounded border border-dashed px-3 py-5 text-center transition-colors"
       :class="[
-        compact ? 'px-2 py-1' : 'px-3 py-5 text-center',
         dragging
           ? 'border-accent bg-accent/10 text-fg'
           : 'border-line text-muted hover:border-accent hover:text-fg',
@@ -176,7 +173,7 @@ defineExpose({ resetTransient });
     >
       <slot :dragging="dragging">
         <span class="text-sm">Drop reference files here, or click to browse</span>
-        <span v-if="!compact" class="mt-1 block text-xs text-faint">{{ limitHint }}</span>
+        <span class="mt-1 block text-xs text-faint">{{ limitHint }}</span>
       </slot>
       <input
         ref="fileInput"
