@@ -5389,6 +5389,83 @@ async fn handoff_replaces_provider_and_continues_the_journal() {
     }));
 }
 
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_to_antigravity_uses_hydrogen_for_the_summary() {
+    use base64::Engine as _;
+
+    let ts = TestServer::start().await;
+    seed_acp_agent(&ts, "handoff-source").await;
+    let summary = "Continue with the changes already in the worktree.";
+    let encoded = base64::engine::general_purpose::STANDARD.encode(summary);
+    for (models, expected_summary_model) in [
+        (
+            "gemini-4-carbon,gemini-4-hydrogen",
+            Some("gemini-4-hydrogen"),
+        ),
+        (
+            "gemini-4-carbon,gemini-4-hydrogen-high,gemini-4-hydrogen-low",
+            Some("gemini-4-hydrogen-low"),
+        ),
+        ("gemini-4-carbon,gemini-3.8-flash", None),
+    ] {
+        weaver_core::config::apply(
+            &ts.state.db,
+            &[(
+                "acp.antigravity_cmd".to_string(),
+                Some(format!(
+                    "FAKE_ACP_MODES=default,accept-edits,plan FAKE_ACP_MODELS={models} FAKE_ACP_SUMMARY_OUTPUT_B64={encoded} {}",
+                    agent_cmd()
+                )),
+            )],
+        )
+        .await
+        .unwrap();
+
+        let created = rest_create(&ts, "handoff-source", &format!("say:{models}")).await;
+        let id = created["id"].as_str().unwrap();
+        poll_chat(&ts, id, Duration::from_secs(15), |blocks| {
+            blocks.iter().any(|block| block["kind"] == "turn_end")
+        })
+        .await;
+        poll_view(&ts, id, Duration::from_secs(10), |view| {
+            branch_tag_value(view, "idle") == "idle"
+        })
+        .await;
+
+        ts.client
+            .post(
+                "/api/sessions/handoff",
+                json!({ "session": id, "agent": "antigravity", "model": "gemini-4-carbon", "mode": "auto" }),
+            )
+            .await
+            .expect("handoff to Antigravity succeeds");
+        let chat = poll_chat(&ts, id, Duration::from_secs(15), |blocks| {
+            count_kind(blocks, "turn_end") >= 2
+        })
+        .await;
+        let boundary = chat["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| block["kind"] == "handoff")
+            .unwrap();
+        assert_eq!(
+            boundary["payload"]["summary_model"].as_str(),
+            expected_summary_model
+        );
+        assert_eq!(
+            boundary["payload"]["summary"].as_str(),
+            expected_summary_model.map(|_| summary)
+        );
+        assert!(chat["metadata"]["config_options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| option["id"] == "model" && option["currentValue"] == "gemini-4-carbon"));
+    }
+}
+
 /// The no-profile handoff still used by the CLI must select the same Claude
 /// default as a new launch, while passing an explicit model through unchanged.
 #[serial]

@@ -800,6 +800,8 @@ impl AgentType for CursorAgentType {
     }
 }
 
+const ANTIGRAVITY_HYDROGEN_MODEL: &str = "gemini-4-hydrogen";
+
 impl AgentType for AntigravityAgentType {
     fn metadata(&self) -> AgentMetadata {
         let kind = BuiltinAgentKind::Antigravity;
@@ -810,7 +812,7 @@ impl AgentType for AntigravityAgentType {
                 ("gemini-4-neon", "Gemini 4 Neon"),
                 ("gemini-4-carbon", "Gemini 4 Carbon"),
                 ("gemini-4-argon", "Gemini 4 Argon"),
-                ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+                (ANTIGRAVITY_HYDROGEN_MODEL, "Gemini 4 Hydrogen"),
                 ("gemini-3.8-flash", "Gemini 3.8 Flash"),
             ]),
             efforts: AgentChoice::list(EFFORT_CHOICES),
@@ -2131,6 +2133,16 @@ pub struct HandoffSummary {
     pub status: &'static str,
 }
 
+impl HandoffSummary {
+    pub fn unavailable() -> Self {
+        Self {
+            text: None,
+            model: None,
+            status: "unavailable",
+        }
+    }
+}
+
 enum OneShotPolicy<'a> {
     Profile {
         model: &'a str,
@@ -2165,11 +2177,9 @@ impl<'a> AgentManager<'a> {
         Self { db, acp }
     }
 
-    /// Ask the incoming runtime's advertised Haiku/Luna-class model for a
-    /// digest over a transient ACP session. The actual incoming launch is
-    /// cloned for adapter/config parity, then given the existing history MCP
-    /// tools with a read-only scoped credential. Adapter, model-selection,
-    /// timeout, and output failures degrade to the handoff fallback.
+    /// Summarize the journal with an economy model advertised by the incoming
+    /// runtime, using read-only history access. The handoff can proceed without
+    /// a digest when the model or summary is unavailable.
     pub async fn summarize_handoff(
         &self,
         runtime: &str,
@@ -2180,20 +2190,10 @@ impl<'a> AgentManager<'a> {
     ) -> HandoffSummary {
         let metadata = match metadata_for(self.db, runtime).await {
             Ok(Some(metadata)) if metadata.supports_acp => metadata,
-            Ok(_) => {
-                return HandoffSummary {
-                    text: None,
-                    model: None,
-                    status: "unavailable",
-                };
-            }
+            Ok(_) => return HandoffSummary::unavailable(),
             Err(error) => {
                 tracing::warn!(runtime, %error, "failed to resolve handoff summarizer");
-                return HandoffSummary {
-                    text: None,
-                    model: None,
-                    status: "unavailable",
-                };
+                return HandoffSummary::unavailable();
             }
         };
         let allowed_tools = vec![
@@ -2208,20 +2208,22 @@ impl<'a> AgentManager<'a> {
                 Ok(servers) => servers,
                 Err(error) => {
                     tracing::warn!(%error, "handoff history tools unavailable");
-                    return HandoffSummary {
-                        text: None,
-                        model: None,
-                        status: "unavailable",
-                    };
+                    return HandoffSummary::unavailable();
                 }
             };
+        let models: &[&str] = if metadata.kind == BuiltinAgentKind::Antigravity.as_str() {
+            // Some accounts encode reasoning effort in the model id.
+            &["gemini-4-hydrogen-low", ANTIGRAVITY_HYDROGEN_MODEL]
+        } else {
+            &["haiku", "luna"]
+        };
         let launch = transient_prompt_launch(incoming, mcp_servers, &allowed_tools);
         match crate::acp::prompt_once(
             self.db,
             self.acp.transient_sessions(),
             launch,
             prompt,
-            crate::acp::AcpPromptModel::FirstContaining(&["haiku", "luna"]),
+            crate::acp::AcpPromptModel::FirstContaining(models),
             crate::acp::AcpPromptEffort::Prefer("low"),
             timeout,
         )
@@ -2232,22 +2234,14 @@ impl<'a> AgentManager<'a> {
                 model: output.model,
                 status: "generated",
             },
-            Ok(None) => HandoffSummary {
-                text: None,
-                model: None,
-                status: "unavailable",
-            },
+            Ok(None) => HandoffSummary::unavailable(),
             Err(error) => {
                 tracing::warn!(
                     runtime = %metadata.kind,
                     %error,
                     "incoming ACP handoff summary unavailable"
                 );
-                HandoffSummary {
-                    text: None,
-                    model: None,
-                    status: "unavailable",
-                }
+                HandoffSummary::unavailable()
             }
         }
     }
