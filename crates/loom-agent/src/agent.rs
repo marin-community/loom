@@ -43,15 +43,6 @@ impl AgentChoice {
             fast: Vec::new(),
         }
     }
-
-    /// Materialize a builtin's static `(id, label)` table into the owned choices
-    /// the metadata carries.
-    fn list(pairs: &[(&str, &str)]) -> Vec<AgentChoice> {
-        pairs
-            .iter()
-            .map(|(id, label)| Self::leaf(*id, *label))
-            .collect()
-    }
 }
 
 /// What the agent picker and the settings validators need to know about one
@@ -100,11 +91,16 @@ pub trait AgentType: Sync {
     fn adopt<'a>(&'a self, ctx: AgentLaunchContext<'a>) -> AgentFuture<'a>;
 }
 
-pub struct ClaudeAgentType;
-pub struct CodexAgentType;
-pub struct OpenCodeAgentType;
-pub struct CursorAgentType;
-pub struct AntigravityAgentType;
+mod harnesses;
+use harnesses::{
+    antigravity_acp_cmd, claude_acp_cmd, claude_acp_meta, codex_acp_cmd, codex_acp_mode,
+    configure_codex_acp, cursor_agent_acp_cmd, opencode_acp_cmd, AntigravityAgentType,
+    ClaudeAgentType, CodexAgentType, CursorAgentType, OpenCodeAgentType,
+};
+#[cfg(test)]
+use harnesses::{
+    claude_command, codex_acp_config, codex_command, cursor_agent_command, opencode_command,
+};
 
 /// A [`CustomAgent`] row wrapped as an [`AgentType`]: its stages drive the launch
 /// script, and its metadata is derived from the stored fields.
@@ -126,48 +122,9 @@ pub fn custom_metadata(agent: &CustomAgent) -> AgentMetadata {
     CustomAgentType::new(agent.clone()).metadata()
 }
 
-const MODEL_CHOICES: &[(&str, &str)] = &[
-    ("haiku", "Haiku"),
-    ("sonnet", "Sonnet"),
-    ("opus", "Opus"),
-    ("fable", "Fable"),
-];
-
-const CODEX_MODEL_CHOICES: &[(&str, &str)] = &[
-    ("gpt-6.2-astra", "GPT-6.2 Astra"),
-    ("gpt-6.2-sol", "GPT-6.2 Sol"),
-    ("gpt-6.1-sol", "GPT-6.1 Sol"),
-    ("gpt-6.1-terra", "GPT-6.1 Terra"),
-    ("gpt-6-astra", "GPT-6 Astra"),
-    ("gpt-6-sol", "GPT-6 Sol"),
-    ("gpt-6-luna", "GPT-6 Luna"),
-    ("gpt-5.6-sol", "GPT-5.6 Sol"),
-    ("gpt-5.6-terra", "GPT-5.6 Terra"),
-    ("gpt-5.6-luna", "GPT-5.6 Luna"),
-    ("gpt-5.5", "GPT-5.5"),
-    ("gpt-5.4", "GPT-5.4"),
-    ("gpt-5.4-mini", "GPT-5.4 Mini"),
-    ("gpt-5.3-codex-spark", "GPT-5.3 Codex Spark"),
-];
-
 pub use crate::agent_kind::{
     acp_mode_for, auto_approves_permissions, BuiltinAgentKind, CODEX_AGENT_MODE, DEFAULT_ACP_MODE,
 };
-
-const EFFORT_CHOICES: &[(&str, &str)] = &[
-    ("low", "Low"),
-    ("medium", "Medium"),
-    ("high", "High"),
-    ("xhigh", "X-High"),
-    ("max", "Max"),
-];
-
-const CODEX_EFFORT_CHOICES: &[(&str, &str)] = &[
-    ("low", "Low"),
-    ("medium", "Medium"),
-    ("high", "High"),
-    ("xhigh", "X-High"),
-];
 
 static CLAUDE_AGENT_TYPE: ClaudeAgentType = ClaudeAgentType;
 static CODEX_AGENT_TYPE: CodexAgentType = CodexAgentType;
@@ -178,13 +135,7 @@ static ANTIGRAVITY_AGENT_TYPE: AntigravityAgentType = AntigravityAgentType;
 /// The `AgentType` for a builtin kind. Exhaustive, so a new [`BuiltinAgentKind`]
 /// variant forces an arm here.
 fn builtin_agent_type_for(kind: BuiltinAgentKind) -> &'static dyn AgentType {
-    match kind {
-        BuiltinAgentKind::Claude => &CLAUDE_AGENT_TYPE,
-        BuiltinAgentKind::Codex => &CODEX_AGENT_TYPE,
-        BuiltinAgentKind::OpenCode => &OPENCODE_AGENT_TYPE,
-        BuiltinAgentKind::CursorAgent => &CURSOR_AGENT_TYPE,
-        BuiltinAgentKind::Antigravity => &ANTIGRAVITY_AGENT_TYPE,
-    }
+    harnesses::get(kind).agent_type()
 }
 
 /// The builtin agent for `kind`, if it names one. Custom agents live in the
@@ -203,32 +154,21 @@ pub fn builtin_metadata() -> Vec<AgentMetadata> {
 }
 
 pub async fn is_claude_available() -> bool {
-    binary_on_path("claude").await
+    harnesses::get(BuiltinAgentKind::Claude).available().await
 }
 
 pub async fn is_codex_available() -> bool {
-    binary_on_path("codex").await
+    harnesses::get(BuiltinAgentKind::Codex).available().await
 }
 
 pub async fn is_opencode_available() -> bool {
-    binary_on_path("opencode").await
+    harnesses::get(BuiltinAgentKind::OpenCode).available().await
 }
 
 pub async fn is_cursor_agent_available() -> bool {
-    cursor_agent_bin().await.is_some()
-}
-
-/// How to invoke Cursor's CLI agent: the Homebrew `cursor-agent` binary when
-/// present, else the `cursor agent` subcommand. `None` when neither is on
-/// `PATH`.
-async fn cursor_agent_bin() -> Option<&'static str> {
-    if binary_on_path("cursor-agent").await {
-        Some("cursor-agent")
-    } else if binary_on_path("cursor").await {
-        Some("cursor agent")
-    } else {
-        None
-    }
+    harnesses::get(BuiltinAgentKind::CursorAgent)
+        .available()
+        .await
 }
 
 /// Whether `bin` resolves to an executable file on `PATH`.
@@ -333,25 +273,35 @@ pub async fn agent_metadata(db: &Db) -> Result<Vec<AgentMetadata>> {
 
 /// Whether a code-shipped harness binary is on `PATH`.
 pub async fn builtin_available_kind(kind: BuiltinAgentKind) -> bool {
-    match kind {
-        BuiltinAgentKind::Claude => is_claude_available().await,
-        BuiltinAgentKind::Codex => is_codex_available().await,
-        BuiltinAgentKind::OpenCode => is_opencode_available().await,
-        BuiltinAgentKind::CursorAgent => is_cursor_agent_available().await,
-        BuiltinAgentKind::Antigravity => binary_on_path("agy").await,
-    }
+    harnesses::get(kind).available().await
 }
 
 /// The ACP adapter command for a builtin harness, using the same override
 /// precedence as a live launch.
 pub async fn acp_command_for(db: &Db, kind: &str) -> Option<String> {
-    match BuiltinAgentKind::parse(kind)? {
-        BuiltinAgentKind::Claude => Some(claude_acp_cmd(db).await),
-        BuiltinAgentKind::Codex => Some(codex_acp_cmd(db).await),
-        BuiltinAgentKind::OpenCode => Some(opencode_acp_cmd(db).await),
-        BuiltinAgentKind::CursorAgent => Some(cursor_agent_acp_cmd(db).await),
-        BuiltinAgentKind::Antigravity => Some(antigravity_acp_cmd(db).await),
-    }
+    Some(
+        harnesses::get(BuiltinAgentKind::parse(kind)?)
+            .acp_command(db)
+            .await,
+    )
+}
+
+pub fn credential_harness(name: &str) -> Option<BuiltinAgentKind> {
+    BuiltinAgentKind::ALL
+        .into_iter()
+        .find(|kind| harnesses::get(*kind).credential_names().contains(&name))
+}
+
+pub fn credential_names(kind: BuiltinAgentKind) -> &'static [&'static str] {
+    harnesses::get(kind).credential_names()
+}
+
+pub fn initialize_meta(kind: BuiltinAgentKind) -> Option<Value> {
+    harnesses::get(kind).initialize_meta()
+}
+
+pub fn probe_pace(kind: BuiltinAgentKind) -> Duration {
+    harnesses::get(kind).probe_pace()
 }
 /// The metadata for one agent kind, or `None` when it names no agent.
 pub async fn metadata_for(db: &Db, kind: &str) -> Result<Option<AgentMetadata>> {
@@ -379,8 +329,7 @@ pub async fn initial_status(_db: &Db, _runtime: &str) -> &'static str {
 
 /// Blank always means the agent's own default. A harness that accepts a raw
 /// model id skips the list; the live session is the authority for those.
-/// Everyone else, including a builtin with a fixed list, has to name a choice
-/// the picker currently offers.
+/// Other agents have to name a choice the picker currently offers.
 pub fn validate_model(metadata: &AgentMetadata, model: &str) -> Result<(), String> {
     let model = model.trim();
     if model.is_empty() || metadata.accepts_raw_model {
@@ -397,9 +346,8 @@ pub fn validate_model(metadata: &AgentMetadata, model: &str) -> Result<(), Strin
 /// models a catalogue probe has stored for a builtin harness.
 ///
 /// `metadata_for` deliberately leaves the stored catalogue out of the resolver
-/// snapshot, so a fixed-list harness has to consult the store here or an
-/// ACP-discovered model could be selected in the picker and then rejected on
-/// save and launch.
+/// snapshot, so a builtin has to consult the store here to accept a model
+/// selected from its ACP catalogue.
 pub async fn validate_model_of(
     db: &Db,
     metadata: &AgentMetadata,
@@ -415,7 +363,9 @@ pub async fn validate_model_of(
     let Ok(rows) = crate::catalog::stored_models(db, &metadata.kind).await else {
         return validate_model(metadata, model);
     };
-    if rows.iter().any(|id| id == model) {
+    // Stock profiles are seeded before the first probe. Until a harness has
+    // advertised choices, its live ACP session validates the selected model.
+    if rows.is_empty() || rows.iter().any(|id| id == model) {
         Ok(())
     } else {
         Err(format!("unknown model '{model}' for {}", metadata.kind))
@@ -496,90 +446,11 @@ pub fn combine_args(model: &str, effort: &str) -> String {
     join_args([claude_model_arg(model), claude_effort_arg(effort)])
 }
 
-fn claude_command(ctx: &AgentLaunchContext<'_>, mode: LaunchMode) -> String {
-    let args = join_args([claude_model_arg(ctx.model), claude_effort_arg(ctx.effort)]);
-    let args = if args.is_empty() {
-        String::new()
-    } else {
-        format!(" {args}")
-    };
-    match (mode, ctx.primer_file) {
-        (LaunchMode::Adopt, Some(p)) => {
-            format!(
-                "claude --continue{args} --append-system-prompt-file {}",
-                sh_single_quote_path(p)
-            )
-        }
-        (LaunchMode::Fresh, Some(p)) => {
-            format!(
-                "claude{args} --append-system-prompt-file {}",
-                sh_single_quote_path(p)
-            )
-        }
-        (LaunchMode::Adopt, None) => format!("claude --continue{args}"),
-        (LaunchMode::Fresh, None) => match ctx.goal_file {
-            Some(f) => format!("claude{args} \"$(cat {})\"", sh_single_quote_path(f)),
-            None => format!("claude{args}"),
-        },
-    }
-}
-
-fn codex_command(ctx: &AgentLaunchContext<'_>) -> String {
-    let args = join_args([codex_model_arg(ctx.model), codex_effort_arg(ctx.effort)]);
-    let args = if args.is_empty() {
-        String::new()
-    } else {
-        format!(" {args}")
-    };
-    match ctx.goal_file.or(ctx.primer_file) {
-        Some(f) => format!(
-            "codex --disable apps{args} \"$(cat {})\"",
-            sh_single_quote_path(f)
-        ),
-        None => format!("codex --disable apps{args}"),
-    }
-}
-
 fn spaced(args: String) -> String {
     if args.is_empty() {
         String::new()
     } else {
         format!(" {args}")
-    }
-}
-
-/// The Opencode TUI is the terminal fallback for the ACP builtin: `--continue`
-/// resumes in an existing worktree, a fresh run preloads the goal via
-/// `--prompt`.
-fn opencode_command(ctx: &AgentLaunchContext<'_>, mode: LaunchMode) -> String {
-    let args = spaced(join_args([
-        model_flag(ctx.model).map(|m| format!("--model {}", sh_single_quote(m)))
-    ]));
-    match (mode, ctx.goal_file.or(ctx.primer_file)) {
-        (LaunchMode::Adopt, _) => format!("opencode --continue{args}"),
-        (LaunchMode::Fresh, Some(f)) => {
-            format!(
-                "opencode{args} --prompt \"$(cat {})\"",
-                sh_single_quote_path(f)
-            )
-        }
-        (LaunchMode::Fresh, None) => format!("opencode{args}"),
-    }
-}
-
-/// Cursor's CLI as the terminal fallback: `--continue` resumes, a fresh run
-/// takes the goal positionally. `--model` is passed through verbatim (Cursor
-/// scopes effort inside the model id / bracket parameters).
-fn cursor_agent_command(bin: &str, ctx: &AgentLaunchContext<'_>, mode: LaunchMode) -> String {
-    let args = spaced(join_args([
-        model_flag(ctx.model).map(|m| format!("--model {}", sh_single_quote(m)))
-    ]));
-    match (mode, ctx.goal_file.or(ctx.primer_file)) {
-        (LaunchMode::Adopt, _) => format!("{bin} --continue{args}"),
-        (LaunchMode::Fresh, Some(f)) => {
-            format!("{bin}{args} \"$(cat {})\"", sh_single_quote_path(f))
-        }
-        (LaunchMode::Fresh, None) => format!("{bin}{args}"),
     }
 }
 
@@ -650,187 +521,6 @@ pub struct AgentLaunchContext<'a> {
     /// Per-session memory ceiling in GiB (0 = unlimited), resolved from the
     /// `session.memory_max_gb` setting by [`launch`].
     pub memory_max_gb: u64,
-}
-
-impl AgentType for ClaudeAgentType {
-    fn metadata(&self) -> AgentMetadata {
-        AgentMetadata {
-            kind: "claude".to_string(),
-            label: "Claude".to_string(),
-            models: AgentChoice::list(MODEL_CHOICES),
-            efforts: AgentChoice::list(EFFORT_CHOICES),
-            accepts_raw_model: true,
-            supports_hooks: true,
-            builtin: true,
-            supports_acp: true,
-            protocol: "acp".to_string(),
-            available: None,
-            modes: BuiltinAgentKind::Claude
-                .acp_modes()
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-        }
-    }
-
-    fn create<'a>(&'a self, ctx: AgentLaunchContext<'a>) -> AgentFuture<'a> {
-        Box::pin(async move {
-            prepare_claude(&ctx).await;
-            start_terminal(&ctx, "claude", &claude_command(&ctx, LaunchMode::Fresh)).await
-        })
-    }
-
-    fn adopt<'a>(&'a self, ctx: AgentLaunchContext<'a>) -> AgentFuture<'a> {
-        Box::pin(async move {
-            prepare_claude(&ctx).await;
-            start_terminal(&ctx, "claude", &claude_command(&ctx, LaunchMode::Adopt)).await
-        })
-    }
-}
-
-impl AgentType for CodexAgentType {
-    fn metadata(&self) -> AgentMetadata {
-        AgentMetadata {
-            kind: "codex".to_string(),
-            label: "Codex".to_string(),
-            models: AgentChoice::list(CODEX_MODEL_CHOICES),
-            efforts: AgentChoice::list(CODEX_EFFORT_CHOICES),
-            accepts_raw_model: false,
-            supports_hooks: false,
-            builtin: true,
-            supports_acp: true,
-            protocol: "acp".to_string(),
-            available: None,
-            modes: BuiltinAgentKind::Codex
-                .acp_modes()
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-        }
-    }
-
-    fn create<'a>(&'a self, ctx: AgentLaunchContext<'a>) -> AgentFuture<'a> {
-        Box::pin(async move { start_terminal(&ctx, "codex", &codex_command(&ctx)).await })
-    }
-
-    fn adopt<'a>(&'a self, ctx: AgentLaunchContext<'a>) -> AgentFuture<'a> {
-        Box::pin(async move { start_terminal(&ctx, "codex", &codex_command(&ctx)).await })
-    }
-}
-
-impl AgentType for OpenCodeAgentType {
-    fn metadata(&self) -> AgentMetadata {
-        AgentMetadata {
-            kind: "opencode".to_string(),
-            label: "Opencode".to_string(),
-            // The picker reads models from the stored catalogue.
-            models: Vec::new(),
-            efforts: Vec::new(),
-            accepts_raw_model: true,
-            supports_hooks: false,
-            builtin: true,
-            supports_acp: true,
-            protocol: "acp".to_string(),
-            available: None,
-            modes: BuiltinAgentKind::OpenCode
-                .acp_modes()
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-        }
-    }
-
-    fn create<'a>(&'a self, ctx: AgentLaunchContext<'a>) -> AgentFuture<'a> {
-        Box::pin(async move {
-            start_terminal(&ctx, "opencode", &opencode_command(&ctx, LaunchMode::Fresh)).await
-        })
-    }
-
-    fn adopt<'a>(&'a self, ctx: AgentLaunchContext<'a>) -> AgentFuture<'a> {
-        Box::pin(async move {
-            start_terminal(&ctx, "opencode", &opencode_command(&ctx, LaunchMode::Adopt)).await
-        })
-    }
-}
-
-impl AgentType for CursorAgentType {
-    fn metadata(&self) -> AgentMetadata {
-        AgentMetadata {
-            kind: "cursor-agent".to_string(),
-            label: "Cursor".to_string(),
-            // The picker reads models from the stored catalogue.
-            models: Vec::new(),
-            efforts: Vec::new(),
-            accepts_raw_model: true,
-            supports_hooks: false,
-            builtin: true,
-            supports_acp: true,
-            protocol: "acp".to_string(),
-            available: None,
-            modes: BuiltinAgentKind::CursorAgent
-                .acp_modes()
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-        }
-    }
-
-    fn create<'a>(&'a self, ctx: AgentLaunchContext<'a>) -> AgentFuture<'a> {
-        Box::pin(async move {
-            let bin = cursor_agent_bin().await.unwrap_or("cursor-agent");
-            start_terminal(
-                &ctx,
-                "cursor-agent",
-                &cursor_agent_command(bin, &ctx, LaunchMode::Fresh),
-            )
-            .await
-        })
-    }
-
-    fn adopt<'a>(&'a self, ctx: AgentLaunchContext<'a>) -> AgentFuture<'a> {
-        Box::pin(async move {
-            let bin = cursor_agent_bin().await.unwrap_or("cursor-agent");
-            start_terminal(
-                &ctx,
-                "cursor-agent",
-                &cursor_agent_command(bin, &ctx, LaunchMode::Adopt),
-            )
-            .await
-        })
-    }
-}
-
-impl AgentType for AntigravityAgentType {
-    fn metadata(&self) -> AgentMetadata {
-        let kind = BuiltinAgentKind::Antigravity;
-        AgentMetadata {
-            kind: kind.as_str().to_string(),
-            label: "Antigravity".to_string(),
-            models: AgentChoice::list(&[
-                ("gemini-4-neon", "Gemini 4 Neon"),
-                ("gemini-4-carbon", "Gemini 4 Carbon"),
-                ("gemini-4-argon", "Gemini 4 Argon"),
-                ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
-                ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-            ]),
-            efforts: AgentChoice::list(EFFORT_CHOICES),
-            accepts_raw_model: true,
-            supports_hooks: false,
-            builtin: true,
-            supports_acp: true,
-            protocol: "acp".to_string(),
-            available: None,
-            modes: kind.acp_modes().into_iter().map(str::to_string).collect(),
-        }
-    }
-
-    fn create<'a>(&'a self, _ctx: AgentLaunchContext<'a>) -> AgentFuture<'a> {
-        Box::pin(async { anyhow::bail!("Antigravity requires the ACP protocol") })
-    }
-
-    fn adopt<'a>(&'a self, ctx: AgentLaunchContext<'a>) -> AgentFuture<'a> {
-        self.create(ctx)
-    }
 }
 
 impl AgentType for CustomAgentType {
@@ -1615,45 +1305,6 @@ fn npm_adapter_cmd(bin: &str, package: &str) -> String {
     format!("command -v {bin} >/dev/null 2>&1 && exec {bin}; exec npx --yes {package}")
 }
 
-/// The `claude-agent-acp` adapter command: `WEAVER_CLAUDE_ACP_CMD` (env) wins,
-/// then the `acp.claude_cmd` setting, else the npm default.
-async fn claude_acp_cmd(db: &Db) -> String {
-    if let Ok(cmd) = std::env::var("WEAVER_CLAUDE_ACP_CMD") {
-        let cmd = cmd.trim();
-        if !cmd.is_empty() {
-            return cmd.to_string();
-        }
-    }
-    if let Some(cmd) = weaver_core::config::get(db, "acp.claude_cmd")
-        .await
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return cmd;
-    }
-    npm_adapter_cmd("claude-agent-acp", "@agentclientprotocol/claude-agent-acp")
-}
-
-/// The `codex-acp` adapter command: `WEAVER_CODEX_ACP_CMD` (env) wins, then the
-/// `acp.codex_cmd` setting, else the npm default (the package bundles a
-/// compatible `@openai/codex`).
-async fn codex_acp_cmd(db: &Db) -> String {
-    if let Ok(cmd) = std::env::var("WEAVER_CODEX_ACP_CMD") {
-        let cmd = cmd.trim();
-        if !cmd.is_empty() {
-            return cmd.to_string();
-        }
-    }
-    if let Some(cmd) = weaver_core::config::get(db, "acp.codex_cmd")
-        .await
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return cmd;
-    }
-    npm_adapter_cmd("codex-acp", "@agentclientprotocol/codex-acp")
-}
-
 /// An operator override for an ACP adapter command: an env var wins, then a
 /// config setting.
 async fn acp_cmd_override(db: &Db, env_var: &str, setting: &str) -> Option<String> {
@@ -1667,157 +1318,6 @@ async fn acp_cmd_override(db: &Db, env_var: &str, setting: &str) -> Option<Strin
         .await
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-/// Opencode's built-in ACP server (`opencode acp`); `WEAVER_OPENCODE_ACP_CMD`
-/// or the `acp.opencode_cmd` setting override it.
-async fn opencode_acp_cmd(db: &Db) -> String {
-    acp_cmd_override(db, "WEAVER_OPENCODE_ACP_CMD", "acp.opencode_cmd")
-        .await
-        .unwrap_or_else(|| "opencode acp".to_string())
-}
-
-/// Cursor's built-in ACP server (`cursor-agent acp`, or `cursor agent acp`);
-/// `WEAVER_CURSOR_ACP_CMD` or the `acp.cursor_cmd` setting override it.
-async fn cursor_agent_acp_cmd(db: &Db) -> String {
-    if let Some(cmd) = acp_cmd_override(db, "WEAVER_CURSOR_ACP_CMD", "acp.cursor_cmd").await {
-        return cmd;
-    }
-    format!("{} acp", cursor_agent_bin().await.unwrap_or("cursor-agent"))
-}
-
-async fn antigravity_acp_cmd(db: &Db) -> String {
-    acp_cmd_override(db, "WEAVER_ANTIGRAVITY_ACP_CMD", "acp.antigravity_cmd")
-        .await
-        .unwrap_or_else(|| "exec agy acp --process-per-session".to_string())
-}
-
-/// Apply Loom's Codex policy on top of the shared provider login and any
-/// operator-supplied adapter config.
-///
-/// `agent` mode's on-request approval policy needs Loom in the loop to apply
-/// its deterministic one-shot decisions, so the default reviewer is `user`
-/// unless `CODEX_CONFIG` already names one. Weaver commands still need to
-/// reach Loom from inside that sandbox, so `agent` mode also enables Codex's
-/// network proxy for the control plane and, when GitHub auth is enabled, GitHub.
-fn configure_codex_acp(
-    env: &mut Vec<(String, String)>,
-    model: &str,
-    effort: &str,
-    codex_mode: &str,
-) -> Result<Vec<String>> {
-    let mut config = match env
-        .iter()
-        .rev()
-        .find_map(|(name, value)| (name == "CODEX_CONFIG").then_some(value))
-    {
-        Some(value) => serde_json::from_str::<Value>(value).context("invalid CODEX_CONFIG JSON")?,
-        None => Value::Object(codex_acp_config(model, effort)),
-    };
-    let config = config
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("CODEX_CONFIG must be a JSON object"))?;
-    if codex_mode.trim() == CODEX_AGENT_MODE {
-        config
-            .entry("approvals_reviewer".to_string())
-            .or_insert_with(|| json!("user"));
-
-        let sandbox = config
-            .entry("sandbox_workspace_write".to_string())
-            .or_insert_with(|| json!({}));
-        let sandbox = sandbox
-            .as_object_mut()
-            .ok_or_else(|| anyhow!("CODEX_CONFIG.sandbox_workspace_write must be a JSON object"))?;
-        sandbox.insert("network_access".to_string(), json!(true));
-    }
-    let features = config
-        .entry("features".to_string())
-        .or_insert_with(|| json!({}));
-    let features = features
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("CODEX_CONFIG.features must be a JSON object"))?;
-    features.insert("apps".to_string(), json!(false));
-    if codex_mode.trim() == CODEX_AGENT_MODE {
-        let proxy = features
-            .entry("network_proxy".to_string())
-            .or_insert_with(|| json!({}));
-        if proxy.is_boolean() {
-            *proxy = json!({});
-        }
-        let proxy = proxy
-            .as_object_mut()
-            .ok_or_else(|| anyhow!("CODEX_CONFIG.features.network_proxy must be a JSON object"))?;
-        proxy.insert("enabled".to_string(), json!(true));
-        // The Docker control-plane alias resolves to a private address. Domain
-        // allow rules alone do not bypass Codex's separate private-network gate.
-        proxy.insert("allow_local_binding".to_string(), json!(true));
-        let api_host = env
-            .iter()
-            .rev()
-            .find_map(|(name, value)| (name == "WEAVER_API").then_some(value))
-            .map(|value| reqwest::Url::parse(value))
-            .transpose()
-            .context("invalid session WEAVER_API URL")?
-            .and_then(|url| url.host_str().map(str::to_string));
-        let domains = proxy
-            .entry("domains".to_string())
-            .or_insert_with(|| json!({}));
-        let domains = domains.as_object_mut().ok_or_else(|| {
-            anyhow!("CODEX_CONFIG.features.network_proxy.domains must be a JSON object")
-        })?;
-        for host in ["127.0.0.1", "localhost"]
-            .into_iter()
-            .chain(api_host.as_deref())
-        {
-            domains.insert(host.to_string(), json!("allow"));
-        }
-        if env.iter().any(|(name, value)| {
-            name == "LOOM_GITHUB_AUTH_MODE" && matches!(value.as_str(), "broker" | "direct")
-        }) {
-            // Credential brokerage and GitHub transport need separate network
-            // access. Preserve an operator's explicit GitHub deny rule.
-            for host in ["github.com", "api.github.com"] {
-                domains.entry(host.to_string()).or_insert(json!("allow"));
-            }
-        }
-    }
-
-    // The adapter supplies its own sandbox policy on every turn. Configured
-    // writable roots must also travel in the ACP session's additionalDirectories.
-    let mut additional_directories: Vec<String> = config
-        .get("sandbox_workspace_write")
-        .and_then(|sandbox| sandbox.get("writable_roots"))
-        .map(|roots| serde_json::from_value(roots.clone()))
-        .transpose()
-        .context("CODEX_CONFIG.sandbox_workspace_write.writable_roots must be an array of paths")?
-        .unwrap_or_default();
-    anyhow::ensure!(
-        additional_directories
-            .iter()
-            .all(|root| Path::new(root).is_absolute()),
-        "CODEX_CONFIG.sandbox_workspace_write.writable_roots must contain absolute paths"
-    );
-    let mut seen = HashSet::new();
-    additional_directories.retain(|root| seen.insert(root.clone()));
-
-    env.retain(|(name, _)| name != "CODEX_CONFIG");
-    env.push((
-        "CODEX_CONFIG".to_string(),
-        Value::Object(config.clone()).to_string(),
-    ));
-    Ok(additional_directories)
-}
-
-fn codex_acp_config(model: &str, effort: &str) -> Map<String, Value> {
-    let mut cfg = Map::new();
-    let model = model.trim();
-    if !model.is_empty() {
-        cfg.insert("model".to_string(), json!(model));
-    }
-    if let Some(e) = effort_flag(effort) {
-        cfg.insert("model_reasoning_effort".to_string(), json!(e));
-    }
-    cfg
 }
 
 /// The mode id to send through `session/set_mode` for a launch.
@@ -1841,80 +1341,6 @@ fn launch_mode(runtime: &str, custom: Option<&CustomAgent>, mode: &str) -> Resul
             kind.acp_modes().join(", ")
         ),
     }
-}
-
-/// Map the launch mode onto a codex-acp `INITIAL_AGENT_MODE` id. The create API
-/// speaks the claude-flavored vocabulary; codex's own ids pass through, so an
-/// operator can name `read-only`/`agent`/`agent-full-access` directly. An id
-/// codex has no equivalent for is rejected rather than silently booting in
-/// `agent` — a different permission posture than the caller asked for.
-fn codex_acp_mode(mode: &str) -> Result<String> {
-    match acp_mode_for(BuiltinAgentKind::Codex, mode) {
-        Some(mapped) => Ok(mapped.to_string()),
-        None => Err(anyhow::anyhow!(
-            "codex has no '{mode}' mode (modes: {})",
-            BuiltinAgentKind::Codex.acp_modes().join(", ")
-        )),
-    }
-}
-
-/// The `_meta.claudeCode.options` object for the claude adapter — only the
-/// fields that are configured (model, the primer as `appendSystemPrompt`, the
-/// permission mode). `None` when nothing is set.
-fn claude_acp_meta(
-    model: &str,
-    primer: Option<&str>,
-    mode: &str,
-    restricted: bool,
-    allowed_tools_json: &str,
-) -> Option<Value> {
-    let mut options = Map::new();
-    let model = model.trim();
-    if !model.is_empty() {
-        options.insert("model".to_string(), json!(model));
-    }
-    if let Some(p) = primer.map(str::trim).filter(|s| !s.is_empty()) {
-        options.insert("appendSystemPrompt".to_string(), json!(p));
-    }
-    let mode = mode.trim();
-    if !mode.is_empty() {
-        options.insert("permissionMode".to_string(), json!(mode));
-    }
-    let allowed_tools: Vec<String> = serde_json::from_str(allowed_tools_json).unwrap_or_default();
-    if restricted {
-        let mut tools = Vec::<String>::new();
-        for rule in &allowed_tools {
-            let Some(name) = crate::profile::allowed_tool_name(rule) else {
-                continue;
-            };
-            // MCP tools are contributed by the server below. `Read` rules also
-            // govern Claude's built-in Glob/Grep paths, so expose that complete
-            // read-only trio without adding unscoped allow rules.
-            let visible = if name == "Read" {
-                &["Read", "Glob", "Grep"][..]
-            } else if name.starts_with("mcp__") {
-                &[]
-            } else {
-                if !tools.iter().any(|existing| existing == name) {
-                    tools.push(name.to_string());
-                }
-                continue;
-            };
-            for visible_name in visible {
-                if !tools.iter().any(|existing| existing == visible_name) {
-                    tools.push((*visible_name).to_string());
-                }
-            }
-        }
-        options.insert("allowedTools".to_string(), json!(allowed_tools));
-        options.insert("tools".to_string(), json!(tools));
-        options.insert("settingSources".to_string(), json!([]));
-        options.insert("strictMcpConfig".to_string(), json!(true));
-    }
-    if options.is_empty() {
-        return None;
-    }
-    Some(json!({ "claudeCode": { "options": options } }))
 }
 
 /// Read a file's content, or `None` when the path is absent or unreadable.
@@ -2741,10 +2167,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stored_catalogue_model_saves_though_the_static_list_omits_it() {
+    async fn a_stored_catalogue_model_saves_without_a_static_list() {
         let db = crate::db::connect_in_memory().await.unwrap();
         let metadata = CODEX_AGENT_TYPE.metadata();
-        // Codex has a fixed list, so a model the probe discovered is not in it.
         assert!(validate_model(&metadata, "gpt-7-nova").is_err());
         sqlx::query(
             "INSERT INTO harness_model_catalog (harness, model_id, label)
@@ -2756,7 +2181,7 @@ mod tests {
         assert!(validate_model_of(&db, &metadata, "gpt-7-nova")
             .await
             .is_ok());
-        // The static list still governs models the store does not list.
+        // An unlisted Codex model remains invalid.
         assert!(validate_model_of(&db, &metadata, "gpt-99-imaginary")
             .await
             .is_err());

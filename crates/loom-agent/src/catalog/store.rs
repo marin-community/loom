@@ -37,18 +37,17 @@ pub async fn list(db: &Db, harness: &str) -> Result<Vec<CatalogRow>> {
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
-/// Whether any row carries fetched options. Listing alone does not satisfy the
-/// bootstrap loop: a harness that lists models and fails every option fetch
-/// must keep retrying.
-pub async fn has_fetched_options(db: &Db, harness: &str) -> Result<bool> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM harness_model_catalog
-         WHERE harness = ? AND options_json IS NOT NULL",
+/// Whether every listed model has a fetched option set. An empty catalogue is
+/// incomplete too, so initial probes keep running until they advertise models.
+pub async fn has_complete_options(db: &Db, harness: &str) -> Result<bool> {
+    let complete: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) > 0 AND COUNT(options_json) = COUNT(*)
+         FROM harness_model_catalog WHERE harness = ?",
     )
     .bind(harness)
     .fetch_one(db)
     .await?;
-    Ok(count > 0)
+    Ok(complete != 0)
 }
 
 /// Record a model from the adapter's list without touching a fetched option set.
@@ -143,5 +142,30 @@ impl From<Row> for CatalogRow {
             credential_fingerprint: row.credential_fingerprint,
             fetched_at: row.fetched_at,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn catalogue_is_complete_only_after_every_listed_model_has_options() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        assert!(!has_complete_options(&db, "codex").await.unwrap());
+
+        for model in ["fast", "deep"] {
+            note_listed(&db, "codex", model, model).await.unwrap();
+        }
+        let options = [serde_json::json!({ "id": "model" })];
+        write_options(&db, "codex", "fast", "fast", &options, "1", None)
+            .await
+            .unwrap();
+        assert!(!has_complete_options(&db, "codex").await.unwrap());
+
+        write_options(&db, "codex", "deep", "deep", &options, "1", None)
+            .await
+            .unwrap();
+        assert!(has_complete_options(&db, "codex").await.unwrap());
     }
 }

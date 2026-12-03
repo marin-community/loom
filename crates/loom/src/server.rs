@@ -17,6 +17,7 @@ use weaver_core::branch as branch_mod;
 use weaver_core::watch as watch_store;
 
 const ACP_REPAIR_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
+pub(crate) const CATALOG_BOOT_GATE: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerState {
@@ -88,16 +89,45 @@ pub async fn run(addr: &str) -> Result<()> {
     let socket: SocketAddr = addr
         .parse()
         .with_context(|| format!("invalid bind address '{addr}'"))?;
+    let db = db::connect(&db::default_db_path()).await?;
+    ensure_bootstrap_operator(&db).await?;
+    runner::validate().await?;
+
+    let pending = crate::catalog::first_boot_pending(&db).await;
+    let readiness = std::sync::Arc::new(crate::catalog::InitialProbeReadiness::default());
+    let opencode_credentials = std::env::var(crate::catalog::CREDENTIALS_ENV).ok();
+    std::env::remove_var(crate::catalog::CREDENTIALS_ENV);
+    weaver_core::spawn_boxed(Box::pin(crate::catalog::run(
+        db.clone(),
+        opencode_credentials,
+        Some(readiness.clone()),
+    )));
+    if !pending.is_empty() {
+        tracing::info!(harnesses = ?pending, "waiting for initial ACP catalogues");
+        if tokio::time::timeout(
+            CATALOG_BOOT_GATE,
+            crate::catalog::wait_for_initial_catalogue(&readiness, &pending),
+        )
+        .await
+        .is_err()
+        {
+            let remaining = readiness.remaining(&pending);
+            if !remaining.is_empty() {
+                tracing::warn!(
+                    harnesses = ?remaining,
+                    limit = ?CATALOG_BOOT_GATE,
+                    "initial ACP catalogue is incomplete; opening HTTP port while probes continue"
+                );
+            }
+        }
+    }
+
     let listener = TcpListener::bind(socket).await.map_err(|e| {
         tracing::error!(addr = %socket, error = %e, "failed to bind listener");
         anyhow::Error::new(e).context(format!("binding {socket}"))
     })?;
     let actual = listener.local_addr()?;
     tracing::debug!(addr = %actual, "listener bound");
-
-    let db = db::connect(&db::default_db_path()).await?;
-    ensure_bootstrap_operator(&db).await?;
-    runner::validate().await?;
     let trigger = crate::github_trigger::GithubTrigger::production(db.clone());
     let state = AppState {
         ctx: Ctx {
@@ -175,7 +205,7 @@ pub async fn run(addr: &str) -> Result<()> {
 
     tracing::info!(addr = %actual, pid = std::process::id(), "loom started");
     println!("loom listening on http://{actual}");
-    let result = serve(state, listener).await;
+    let result = serve_inner(state, listener, false).await;
 
     remove_state_if_ours(&path, std::process::id());
     match &result {
@@ -384,6 +414,10 @@ pub async fn reconcile_managed_sessions(state: &AppState) {
 }
 
 pub async fn serve(state: AppState, listener: TcpListener) -> Result<()> {
+    serve_inner(state, listener, true).await
+}
+
+async fn serve_inner(state: AppState, listener: TcpListener, start_catalogue: bool) -> Result<()> {
     // The Opencode credential payload is a boot input. Take it out of the
     // process environment before any task or child process can inherit it;
     // provisioning receives the value explicitly.
@@ -396,12 +430,15 @@ pub async fn serve(state: AppState, listener: TcpListener) -> Result<()> {
         Ok(_) => tracing::debug!("machine-local token ready"),
         Err(e) => tracing::warn!("could not prepare the machine-local token: {e}"),
     }
-    // Discover each installed harness's models in the background. Serving and
-    // launch never wait on this; the picker reads whatever rows already exist.
-    weaver_core::spawn_boxed(Box::pin(crate::catalog::run(
-        state.db.clone(),
-        opencode_credentials,
-    )));
+    // Direct serve callers run catalogue maintenance here; production starts
+    // it before binding the listener to satisfy initial catalogue readiness.
+    if start_catalogue {
+        weaver_core::spawn_boxed(Box::pin(crate::catalog::run(
+            state.db.clone(),
+            opencode_credentials,
+            None,
+        )));
+    }
     weaver_core::spawn_boxed(Box::pin(monitor::run(state.clone())));
     weaver_core::spawn_boxed(Box::pin(repair_acp_sessions_loop(state.clone())));
     weaver_core::spawn_boxed(Box::pin(reap_expired_github_authorizations(state.clone())));

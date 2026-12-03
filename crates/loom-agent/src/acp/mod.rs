@@ -48,6 +48,7 @@
 
 mod images;
 pub(crate) mod probe;
+mod sdk_relay;
 mod wire;
 
 use std::collections::{HashMap, HashSet};
@@ -55,6 +56,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_client_protocol::v1::schema::{
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+};
+use agent_client_protocol::v1::Responder;
+use agent_client_protocol::{Agent, Channel, JsonRpcNotification, UntypedMessage};
 use anyhow::{anyhow, bail, Context, Result};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -369,12 +375,23 @@ pub async fn prompt_once(
 }
 
 struct AcpPromptClient {
-    stream: tapestry::RelayStream,
-    next_id: u64,
+    requests: mpsc::Sender<(String, Value, oneshot::Sender<Result<Value>>)>,
+    connection: tokio::task::JoinHandle<()>,
+    bridge: tokio::task::JoinHandle<()>,
     session_id: String,
-    output: String,
-    output_oversized: bool,
+    output: Arc<Mutex<PromptOutput>>,
 }
+
+#[derive(Default)]
+struct PromptOutput {
+    text: String,
+    oversized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcNotification)]
+#[notification(method = "session/update")]
+#[serde(transparent)]
+struct PromptUpdate(Value);
 
 fn validate_mcp_capabilities(
     launch: &AcpLaunch,
@@ -392,12 +409,80 @@ fn validate_mcp_capabilities(
 
 impl AcpPromptClient {
     fn new(stream: tapestry::RelayStream) -> Self {
+        let (sdk, relay) = Channel::duplex();
+        let bridge = tokio::spawn(async move {
+            if let Err(error) = sdk_relay::drive_transient(stream, relay).await {
+                tracing::debug!(%error, "transient ACP relay closed");
+            }
+        });
+        let (requests, mut received) =
+            mpsc::channel::<(String, Value, oneshot::Sender<Result<Value>>)>(1);
+        let output = Arc::new(Mutex::new(PromptOutput::default()));
+        let updates = output.clone();
+        let connection = tokio::spawn(async move {
+            let result = agent_client_protocol::Client
+                .v1()
+                .on_receive_notification(
+                    move |update: PromptUpdate, _cx| {
+                        let updates = updates.clone();
+                        async move {
+                            let notification: SessionNotification =
+                                serde_json::from_value(update.0)?;
+                            if let SessionUpdate::AgentMessageChunk { content } =
+                                notification.update
+                            {
+                                if let Some(text) = content.text() {
+                                    let mut output = updates.lock().unwrap();
+                                    if output.text.len() + text.len() <= ONE_SHOT_OUTPUT_MAX_BYTES {
+                                        output.text.push_str(text);
+                                    } else {
+                                        output.oversized = true;
+                                    }
+                                }
+                            }
+                            Ok(())
+                        }
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .on_receive_request(
+                    |_request: RequestPermissionRequest,
+                     responder: Responder<RequestPermissionResponse>,
+                     _cx| async move {
+                        responder.respond(RequestPermissionResponse::new(
+                            RequestPermissionOutcome::Cancelled,
+                        ))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_with(
+                    sdk,
+                    move |cx: agent_client_protocol::v1::ConnectionTo<Agent>| async move {
+                        while let Some((method, params, reply)) = received.recv().await {
+                            let result = match UntypedMessage::new(&method, params) {
+                                Ok(request) => cx
+                                    .send_request(request)
+                                    .block_task()
+                                    .await
+                                    .map_err(Into::into),
+                                Err(error) => Err(error.into()),
+                            };
+                            let _ = reply.send(result);
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            if let Err(error) = result {
+                tracing::debug!(%error, "transient ACP SDK connection closed");
+            }
+        });
         Self {
-            stream,
-            next_id: 0,
+            requests,
+            connection,
+            bridge,
             session_id: String::new(),
-            output: String::new(),
-            output_oversized: false,
+            output,
         }
     }
 
@@ -462,7 +547,7 @@ impl AcpPromptClient {
                 .await
                 .with_context(|| {
                     format!(
-                        "failed to select launch {kind} '{desired}'{}",
+                        "failed to select launch {kind} '{desired}' with session/set_config_option{}",
                         advertised_suffix(&options, &matched.id, kind)
                     )
                 })?;
@@ -562,8 +647,7 @@ impl AcpPromptClient {
                 .await?;
         }
 
-        self.output.clear();
-        self.output_oversized = false;
+        *self.output.lock().unwrap() = PromptOutput::default();
         let result = self
             .request(
                 method::SESSION_PROMPT,
@@ -572,10 +656,11 @@ impl AcpPromptClient {
             .await?;
         let result: wire::PromptResult =
             serde_json::from_value(result).context("invalid ACP session/prompt response")?;
-        if result.stop_reason == "cancelled" || self.output_oversized {
+        let output = self.output.lock().unwrap();
+        if result.stop_reason == "cancelled" || output.oversized {
             return Ok(None);
         }
-        let text = self.output.trim();
+        let text = output.text.trim();
         if text.is_empty() {
             return Ok(None);
         }
@@ -598,68 +683,19 @@ impl AcpPromptClient {
     }
 
     async fn request(&mut self, method_name: &str, params: Value) -> Result<Value> {
-        self.next_id += 1;
-        let request_id = self.next_id;
-        self.stream
-            .write(&wire::request_line(request_id, method_name, params))
-            .await?;
-        loop {
-            match self.stream.recv().await {
-                Some(RelayEvent::Frame { seq, payload }) => {
-                    let incoming: Incoming = serde_json::from_slice(&payload)
-                        .context("invalid JSON-RPC frame from ACP prompt adapter")?;
-                    if incoming.kind() == IncomingKind::Response
-                        && incoming.id.as_ref().and_then(Value::as_u64) == Some(request_id)
-                    {
-                        self.stream.ack(seq).await?;
-                        if let Some(error) = incoming.error {
-                            bail!("ACP {method_name} failed: {error}");
-                        }
-                        return incoming
-                            .result
-                            .ok_or_else(|| anyhow!("ACP {method_name} returned no result"));
-                    }
-                    self.handle_incoming(incoming).await?;
-                    self.stream.ack(seq).await?;
-                }
-                Some(RelayEvent::Exit { status }) => {
-                    bail!("ACP prompt adapter exited with status {status:?}")
-                }
-                None => bail!("ACP prompt relay closed"),
-            }
-        }
+        let (reply, response) = oneshot::channel();
+        self.requests
+            .send((method_name.to_string(), params, reply))
+            .await
+            .context("ACP SDK connection closed")?;
+        response.await.context("ACP SDK connection closed")?
     }
+}
 
-    async fn handle_incoming(&mut self, incoming: Incoming) -> Result<()> {
-        match incoming.kind() {
-            IncomingKind::Notification
-                if incoming.method.as_deref() == Some(method::SESSION_UPDATE) =>
-            {
-                let notification: SessionNotification =
-                    serde_json::from_value(incoming.params.unwrap_or(Value::Null))?;
-                if let SessionUpdate::AgentMessageChunk { content } = notification.update {
-                    if let Some(text) = content.text() {
-                        if self.output.len() + text.len() <= ONE_SHOT_OUTPUT_MAX_BYTES {
-                            self.output.push_str(text);
-                        } else {
-                            self.output_oversized = true;
-                        }
-                    }
-                }
-            }
-            IncomingKind::Request
-                if incoming.method.as_deref() == Some(method::SESSION_REQUEST_PERMISSION) =>
-            {
-                let id = incoming
-                    .id
-                    .ok_or_else(|| anyhow!("ACP permission request had no id"))?;
-                self.stream
-                    .write(&wire::response_line(&id, wire::permission_cancelled()))
-                    .await?;
-            }
-            _ => {}
-        }
-        Ok(())
+impl Drop for AcpPromptClient {
+    fn drop(&mut self) {
+        self.connection.abort();
+        self.bridge.abort();
     }
 }
 
@@ -1925,6 +1961,7 @@ struct Task {
     acp_session_id: String,
     events_tx: broadcast::Sender<SseEvent>,
     stream: tapestry::RelayStream,
+    sdk: sdk_relay::DurableRequests,
 
     next_req_id: u64,
     /// The in-flight `session/prompt` request id + its turn, mirrored on the
@@ -2079,6 +2116,7 @@ impl Task {
             acp_session_id: String::new(),
             events_tx,
             stream,
+            sdk: sdk_relay::DurableRequests::new().await?,
             next_req_id: 0,
             inflight_prompt: None,
             inflight_inbox: None,
@@ -2209,6 +2247,7 @@ impl Task {
             acp_session_id,
             events_tx,
             stream,
+            sdk: sdk_relay::DurableRequests::new().await?,
             next_req_id,
             inflight_prompt: inflight,
             inflight_inbox,
@@ -2372,12 +2411,13 @@ impl Task {
             }
 
             let id = self.next_id();
-            self.stream
-                .write(&wire::request_line(
+            self.sdk
+                .send(
+                    &mut self.stream,
                     id,
                     method::SESSION_SET_CONFIG_OPTION,
                     wire::set_config_option_params(&self.acp_session_id, &matched.id, raw),
-                ))
+                )
                 .await?;
             let (result, error) = self
                 .recv_until_response(
@@ -2423,12 +2463,13 @@ impl Task {
         cmd_rx: &mut mpsc::Receiver<Command>,
     ) -> Result<()> {
         let id = self.next_id();
-        self.stream
-            .write(&wire::request_line(
+        self.sdk
+            .send(
+                &mut self.stream,
                 id,
                 method::INITIALIZE,
                 wire::initialize_params(&launch.harness),
-            ))
+            )
             .await?;
         let (res, err) = self
             .recv_until_response(id, method::INITIALIZE, launch.setup_timeout, cmd_rx)
@@ -2453,8 +2494,8 @@ impl Task {
                 let mut attempts = 0;
                 let (res, err) = loop {
                     let id = self.next_id();
-                    self.stream
-                        .write(&wire::request_line(id, method::SESSION_NEW, params.clone()))
+                    self.sdk
+                        .send(&mut self.stream, id, method::SESSION_NEW, params.clone())
                         .await?;
                     let (res, err) = self
                         .recv_until_response(id, method::SESSION_NEW, launch.setup_timeout, cmd_rx)
@@ -2510,12 +2551,8 @@ impl Task {
                 let mut attempts = 0;
                 let (res, err) = loop {
                     let id = self.next_id();
-                    self.stream
-                        .write(&wire::request_line(
-                            id,
-                            method::SESSION_LOAD,
-                            params.clone(),
-                        ))
+                    self.sdk
+                        .send(&mut self.stream, id, method::SESSION_LOAD, params.clone())
                         .await?;
                     let (res, err) = self
                         .recv_until_response(id, method::SESSION_LOAD, load_timeout, cmd_rx)
@@ -2562,12 +2599,13 @@ impl Task {
         let available = mode_ids(&self.metadata.lock().unwrap().modes);
         if let Some(mode) = advertised_launch_mode(launch, &available) {
             let id = self.next_id();
-            self.stream
-                .write(&wire::request_line(
+            self.sdk
+                .send(
+                    &mut self.stream,
                     id,
                     method::SESSION_SET_MODE,
                     wire::set_mode_params(&self.acp_session_id, mode),
-                ))
+                )
                 .await?;
             let (result, error) = self
                 .recv_until_response(id, method::SESSION_SET_MODE, launch.setup_timeout, cmd_rx)
@@ -2624,6 +2662,7 @@ impl Task {
                         if inc.kind() == IncomingKind::Response
                             && inc.id.as_ref().and_then(Value::as_u64) == Some(want)
                         {
+                            self.forward_sdk_response(&inc);
                             self.maybe_ack().await?;
                             return Ok((inc.result, inc.error));
                         }
@@ -2886,8 +2925,17 @@ impl Task {
                     }
                 }
             }
-            IncomingKind::Response => self.handle_response(seq, inc).await,
+            IncomingKind::Response => {
+                self.forward_sdk_response(&inc);
+                self.handle_response(seq, inc).await;
+            }
             IncomingKind::Unknown => {}
+        }
+    }
+
+    fn forward_sdk_response(&mut self, response: &Incoming) {
+        if let Err(error) = self.sdk.forward_response(response) {
+            tracing::warn!(session = %self.session_id, %error, "could not settle ACP SDK request");
         }
     }
 
@@ -3688,11 +3736,7 @@ impl Task {
             active_claim: Some(active_claim),
         });
         self.emit_queue().await;
-        if let Err(error) = self
-            .stream
-            .write(&wire::request_line(id, method, params))
-            .await
-        {
+        if let Err(error) = self.sdk.send(&mut self.stream, id, method, params).await {
             tracing::warn!(session = %self.session_id, %error, "input write unconfirmed; retaining pending delivery");
         }
         Ok(true)
@@ -3872,12 +3916,13 @@ impl Task {
                 if queued_request_id.is_some() {
                     return Ok(());
                 }
-                self.stream
-                    .write(&wire::request_line(
+                self.sdk
+                    .send(
+                        &mut self.stream,
                         id,
                         method::SESSION_PROMPT,
                         wire::prompt_params(&self.acp_session_id, &item.payload, &resources),
-                    ))
+                    )
                     .await
             },
         )
@@ -4049,12 +4094,13 @@ impl Task {
         self.journal_block(opening_kind, opening_payload).await;
 
         self.inflight_prompt = Some((id, self.current_turn));
-        self.stream
-            .write(&wire::request_line(
+        self.sdk
+            .send(
+                &mut self.stream,
                 id,
                 method::SESSION_PROMPT,
                 wire::prompt_params(&self.acp_session_id, &text, &resources),
-            ))
+            )
             .await?;
         // Turn start ⇒ the `working` lifecycle edge: status `running`, the calm
         // `idle` mark and the agent's `attention` tag cleared. Mirrors what the
@@ -4284,6 +4330,7 @@ impl Task {
                             let target = inc.kind() == IncomingKind::Response
                                 && inc.id.as_ref().and_then(Value::as_u64) == Some(want);
                             if target {
+                                self.forward_sdk_response(&inc);
                                 break;
                             }
                             self.dispatch_frame(seq, inc).await;
@@ -4447,12 +4494,13 @@ impl Task {
             Command::SetMode { mode_id, by, reply } => {
                 let id = self.next_id();
                 let write = self
-                    .stream
-                    .write(&wire::request_line(
+                    .sdk
+                    .send(
+                        &mut self.stream,
                         id,
                         method::SESSION_SET_MODE,
                         wire::set_mode_params(&self.acp_session_id, &mode_id),
-                    ))
+                    )
                     .await;
                 match write {
                     Ok(()) => {
@@ -4471,8 +4519,9 @@ impl Task {
             } => {
                 let id = self.next_id();
                 let write = self
-                    .stream
-                    .write(&wire::request_line(
+                    .sdk
+                    .send(
+                        &mut self.stream,
                         id,
                         method::SESSION_SET_CONFIG_OPTION,
                         wire::set_config_option_params(
@@ -4480,7 +4529,7 @@ impl Task {
                             &config_id,
                             value,
                         ),
-                    ))
+                    )
                     .await;
                 match write {
                     Ok(()) => {

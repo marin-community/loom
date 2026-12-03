@@ -32,10 +32,7 @@ async fn agents_list_merges_builtins_and_custom() {
     let antigravity = find(agents, "antigravity").expect("antigravity is builtin");
     assert_eq!(antigravity["builtin"], true);
     assert_eq!(antigravity["protocol"], "acp");
-    let models = antigravity["models"].as_array().unwrap();
-    for id in ["gemini-4-neon", "gemini-4-carbon"] {
-        assert!(models.iter().any(|model| model["id"] == id));
-    }
+    assert!(antigravity["models"].as_array().unwrap().is_empty());
     // The fixture seeds "shell" as a custom agent, so it shows up as non-builtin.
     let shell = find(agents, "shell").expect("fixture seeds a custom shell agent");
     assert_eq!(shell["builtin"], false);
@@ -383,8 +380,8 @@ async fn a_catalogued_model_effort_and_mode_save_and_resolve() {
     let ts = TestServer::start().await;
     let client = &ts.client;
 
-    // Seed what a probe would have written: a Codex model outside the static
-    // list, carrying per-model effort and fast choices.
+    // Seed what a probe would have written: a Codex model carrying per-model
+    // effort and fast choices.
     sqlx::query(
         "INSERT INTO harness_model_catalog
             (harness, model_id, label, options_json, adapter_version,

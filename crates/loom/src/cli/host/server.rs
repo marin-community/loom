@@ -202,12 +202,13 @@ pub(crate) async fn spawn_server() -> Result<()> {
     drop(child);
 
     let base = format!("http://{addr}");
-    if wait_for_health(&base, true, std::time::Duration::from_secs(10)).await {
+    let startup_timeout = crate::server::CATALOG_BOOT_GATE + std::time::Duration::from_secs(30);
+    if wait_for_health(&base, true, startup_timeout).await {
         println!("loom started at {base}");
         Ok(())
     } else {
         bail!(
-            "loom did not come up within 10s — check the log at {}",
+            "loom did not come up within {startup_timeout:?} — check the log at {}",
             log_path.display()
         )
     }

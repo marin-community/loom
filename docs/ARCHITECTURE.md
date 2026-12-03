@@ -81,7 +81,7 @@ and the rule for placing a new module.
 | `crates/tapestry/` | the per-session detached supervisor that outlives loom. Two modes: a **terminal** (PTY + vt100 screen emulator + unix control socket, streaming raw PTY bytes so an attached xterm owns its own scrollback/search), and a **relay** (a headless stdio subprocess whose stdout is split into newline-delimited frames, spooled with monotonic seqs, and replayed to a subscriber from any cursor — the durable transport under `loom::acp`) |
 | `crates/loom-editor/src/terminal.rs` | WebSocket ⇄ live-terminal bridge: xterm.js ⇄ the tapestry session socket |
 | `crates/loom-editor/src/ide.rs` | lazy per-session code-server ownership plus the authenticated same-origin HTTP/WebSocket reverse proxy used by the advanced editor panel |
-| `crates/loom-agent/src/acp/` | the [Agent Client Protocol](https://agentclientprotocol.com) client: one `tokio` task per `protocol='acp'` session drives a headless adapter subprocess (under a tapestry relay) over JSON-RPC 2.0 — consolidating streaming `session/update`s into journal blocks, block-boundary acking the relay spool, running the turn state machine, and answering permission requests. `start`/`attach` register a task into the `AppState.acp` registry the `/chat`, `/prompt`, `/permissions`, `/mode`, `/interrupt` routes drive. `acp/wire.rs` holds the JSON-RPC line codec + serde types |
+| `crates/loom-agent/src/acp/` | the [Agent Client Protocol](https://agentclientprotocol.com) client: one `tokio` task per `protocol='acp'` session drives a headless adapter subprocess (under a tapestry relay) over JSON-RPC 2.0 — consolidating streaming `session/update`s into journal blocks, block-boundary acking the relay spool, running the turn state machine, and answering permission requests. `start`/`attach` register a task into the `AppState.acp` registry the `/chat`, `/prompt`, `/permissions`, `/mode`, `/interrupt` routes drive. The ACP SDK creates new requests; `sdk_relay.rs` maps their IDs to Loom's persisted numeric IDs, while `wire.rs` retains provider extension types and replay decoding. Loom owns spool acknowledgements after journal commits. |
 | `crates/loom-store/src/chat.rs` | the ACP **chat journal**: the durable, block-structured (`chat_blocks`, one row per `(session_id, turn, seq)`) conversation record `loom::acp` writes idempotently and the `/chat` routes read |
 | `crates/loom-forge/src/github.rs` | `gh` CLI shell-out: issue seeding, PR opening, and the PR-status poll loop (snapshots each branch's PR; archives on merge) |
 | `crates/loom/src/client.rs` | HTTP client used by the `loom` CLI to talk to its own daemon |
@@ -799,10 +799,11 @@ tracking.
 **Protocol axis.** Every agent declares an execution `protocol` — `terminal`
 (the agent runs in a PTY loom drives by keystroke) or `acp` (a headless adapter
 loom drives over the [Agent Client Protocol](https://agentclientprotocol.com)).
-The builtins are `terminal`; a custom agent carries its own `custom_agents.protocol`
-column. A create may **override** to `acp` where the agent allows it (both Claude
-and Codex opt in), and the resolved protocol is stamped on the `sessions` row at
-create, immutable thereafter. The row's
+The builtin harnesses declare `acp`; Claude, Codex, Opencode, and Cursor also
+offer terminal fallbacks, while Antigravity requires ACP. A custom agent carries
+its own `custom_agents.protocol` column. A create may override a builtin to
+`terminal` where supported, and the resolved protocol is stamped on the
+`sessions` row at create, immutable thereafter. The row's
 protocol — not the agent kind — is what every downstream path (launch, lifecycle,
 drive routes, adopt, archive) branches on.
 

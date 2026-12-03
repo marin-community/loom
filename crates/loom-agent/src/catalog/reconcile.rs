@@ -4,6 +4,7 @@
 //! pass keeps its progress and the next boot's incremental scope finishes it.
 //! A failed probe leaves whatever rows already exist (stale-if-present).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -12,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::store::{self, CatalogRow};
+use super::InitialProbeReadiness;
 use crate::acp::probe::ProbeSession;
 use crate::db::Db;
 
@@ -24,8 +26,8 @@ pub enum Scope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     Boot,
-    /// A retry of a harness that has never stored a row. Does not start
-    /// another retry loop.
+    /// A retry of an incomplete initial catalogue. Does not start another
+    /// retry loop.
     Bootstrap,
     Tick,
     Manual,
@@ -194,21 +196,9 @@ fn models_to_fetch(
 }
 
 pub async fn credential_fingerprint(db: &Db, harness: &str) -> String {
-    let keys: &[&str] = match harness {
-        "cursor-agent" => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
-        // A credential rotation is applied by the boot import and by the
-        // per-pass list/prune; the payload itself is stripped from the
-        // environment before this runs, so it cannot be fingerprinted here.
-        "opencode" => &["OPENCODE_CONFIG_CONTENT"],
-        "claude" => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
-        "codex" => &["OPENAI_API_KEY"],
-        "antigravity" => &[
-            "GEMINI_API_KEY",
-            "GOOGLE_CLOUD_PROJECT",
-            "GOOGLE_CLOUD_LOCATION",
-        ],
-        _ => &[],
-    };
+    let keys = crate::agent_kind::BuiltinAgentKind::parse(harness)
+        .map(crate::agent::credential_names)
+        .unwrap_or_default();
     let stored = crate::agent_env::pairs(db).await.unwrap_or_default();
     let mut material = String::new();
     for key in keys {
@@ -234,18 +224,43 @@ fn hex_sha256(bytes: &[u8]) -> String {
 
 /// Background catalogue maintenance. Never blocks serving or launch: the
 /// caller spawns this and returns.
-pub async fn run(db: Db) {
+pub async fn run(
+    db: Db,
+    opencode_credentials: Option<String>,
+    readiness: Option<Arc<InitialProbeReadiness>>,
+) {
     if disabled() {
         return;
     }
-    if let Err(error) = pass(&db, Trigger::Boot).await {
-        tracing::warn!(%error, "catalogue boot reconcile failed");
-    }
+    let other_readiness = readiness.clone();
+    let other_boot = async {
+        let targets = installed_harnesses()
+            .await
+            .into_iter()
+            .filter(|harness| harness != "opencode")
+            .collect();
+        reconcile_targets(&db, targets, None, Trigger::Boot, other_readiness).await;
+    };
+    let opencode_boot = async {
+        let changed =
+            super::provision::import_opencode_credentials(&db, opencode_credentials.as_deref())
+                .await;
+        if crate::agent::is_opencode_available().await {
+            let scope = changed.then_some(Scope::Full);
+            reconcile_targets(
+                &db,
+                vec!["opencode".to_string()],
+                scope,
+                Trigger::Boot,
+                readiness,
+            )
+            .await;
+        }
+    };
+    tokio::join!(other_boot, opencode_boot);
     loop {
         tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
-        if let Err(error) = pass(&db, Trigger::Tick).await {
-            tracing::warn!(%error, "catalogue refresh tick failed");
-        }
+        reconcile_targets(&db, installed_harnesses().await, None, Trigger::Tick, None).await;
     }
 }
 
@@ -266,32 +281,54 @@ pub fn spawn_refresh(db: Db, harness: Option<String>, trigger: Trigger) -> bool 
             Some(kind) => vec![kind],
             None => installed_harnesses().await,
         };
-        for kind in targets {
-            if let Err(error) = reconcile_harness(&db, &kind, Some(Scope::Full), trigger).await {
-                tracing::warn!(harness = %kind, %error, "catalogue refresh failed");
-            }
-        }
+        reconcile_targets(&db, targets, Some(Scope::Full), trigger, None).await;
     }));
     true
 }
 
-async fn pass(db: &Db, trigger: Trigger) -> Result<()> {
-    for harness in installed_harnesses().await {
-        if let Err(error) = reconcile_harness(db, &harness, None, trigger).await {
-            tracing::warn!(harness = %harness, %error, "catalogue reconcile failed");
+async fn reconcile_targets(
+    db: &Db,
+    targets: Vec<String>,
+    scope: Option<Scope>,
+    trigger: Trigger,
+    readiness: Option<Arc<InitialProbeReadiness>>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    for harness in targets {
+        let db = db.clone();
+        let readiness = readiness.clone();
+        tasks.spawn(async move {
+            let result = reconcile_harness(&db, &harness, scope, trigger, readiness).await;
+            (harness, result)
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok((harness, Err(error))) => {
+                tracing::warn!(%harness, %error, "catalogue reconcile failed");
+            }
+            Err(error) => tracing::warn!(%error, "catalogue task failed"),
+            _ => {}
         }
     }
-    Ok(())
 }
 
-async fn installed_harnesses() -> Vec<String> {
-    let mut kinds = Vec::new();
+pub async fn installed_harnesses() -> Vec<String> {
+    let mut tasks = tokio::task::JoinSet::new();
     for kind in crate::agent_kind::BuiltinAgentKind::ALL {
-        if crate::agent::builtin_available_kind(kind).await {
-            kinds.push(kind.as_str().to_string());
+        tasks.spawn(async move { (kind, crate::agent::builtin_available_kind(kind).await) });
+    }
+    let mut available = std::collections::HashSet::new();
+    while let Some(result) = tasks.join_next().await {
+        if let Ok((kind, true)) = result {
+            available.insert(kind.as_str());
         }
     }
-    kinds
+    crate::agent_kind::BuiltinAgentKind::ALL
+        .into_iter()
+        .filter(|kind| available.contains(kind.as_str()))
+        .map(|kind| kind.as_str().to_string())
+        .collect()
 }
 
 pub async fn reconcile_harness(
@@ -299,6 +336,7 @@ pub async fn reconcile_harness(
     harness: &str,
     forced: Option<Scope>,
     trigger: Trigger,
+    readiness: Option<Arc<InitialProbeReadiness>>,
 ) -> Result<()> {
     let Some(command) = crate::agent::acp_command_for(db, harness).await else {
         return Ok(());
@@ -307,6 +345,8 @@ pub async fn reconcile_harness(
     let rows = store::list(db, harness).await?;
     let stale = rows_are_stale(&rows, Utc::now());
     let had_options = rows.iter().any(|row| row.options_json.is_some());
+    let had_complete_options =
+        !rows.is_empty() && rows.iter().all(|row| row.options_json.is_some());
     let preliminary = forced.unwrap_or_else(|| {
         // Version is known only after the handshake; a credential or age
         // mismatch is enough to force a full pass before the session opens.
@@ -330,8 +370,8 @@ pub async fn reconcile_harness(
     let mut session = match opened {
         Ok(session) => session,
         Err(error) => {
-            if !had_options && trigger == Trigger::Boot {
-                spawn_bootstrap(db.clone(), harness.to_string());
+            if !had_complete_options && trigger == Trigger::Boot {
+                spawn_bootstrap(db.clone(), harness.to_string(), readiness);
             }
             return Err(error).context("opening catalogue probe");
         }
@@ -342,36 +382,36 @@ pub async fn reconcile_harness(
         Scope::Incremental => scope_for(&rows, &version, &fingerprint, false),
         Scope::Full => Scope::Full,
     };
-    reconcile_open(db, harness, scope, &fingerprint, &mut session).await?;
-    // The pass opened and listed, but nothing fetched an option set — keep
-    // retrying in the background rather than waiting for the daily tick.
-    if trigger == Trigger::Boot
-        && !store::has_fetched_options(db, harness)
-            .await
-            .unwrap_or(false)
-    {
-        spawn_bootstrap(db.clone(), harness.to_string());
+    let reconciled = reconcile_open(db, harness, scope, &fingerprint, &mut session).await;
+    // Keep retrying incomplete initial catalogues in the background rather
+    // than waiting for the daily tick.
+    let complete = store::has_complete_options(db, harness)
+        .await
+        .unwrap_or(false);
+    if reconciled.is_ok() && complete {
+        if let Some(readiness) = &readiness {
+            readiness.mark_complete(harness);
+        }
     }
-    Ok(())
+    if trigger == Trigger::Boot && (!complete || reconciled.is_err()) {
+        spawn_bootstrap(db.clone(), harness.to_string(), readiness);
+    }
+    reconciled
 }
 
-fn spawn_bootstrap(db: Db, harness: String) {
+fn spawn_bootstrap(db: Db, harness: String, readiness: Option<Arc<InitialProbeReadiness>>) {
     weaver_core::spawn_boxed(Box::pin(async move {
         let mut delay = BOOTSTRAP_INITIAL;
         loop {
             tokio::time::sleep(delay).await;
-            if store::has_fetched_options(&db, &harness)
-                .await
-                .unwrap_or(false)
-            {
+            if bootstrap_complete(&db, &harness, readiness.as_deref()).await {
                 return;
             }
-            match reconcile_harness(&db, &harness, Some(Scope::Full), Trigger::Bootstrap).await {
+            match reconcile_harness(&db, &harness, None, Trigger::Bootstrap, readiness.clone())
+                .await
+            {
                 Ok(()) => {
-                    if store::has_fetched_options(&db, &harness)
-                        .await
-                        .unwrap_or(false)
-                    {
+                    if bootstrap_complete(&db, &harness, readiness.as_deref()).await {
                         return;
                     }
                 }
@@ -384,6 +424,19 @@ fn spawn_bootstrap(db: Db, harness: String) {
     }));
 }
 
+async fn bootstrap_complete(
+    db: &Db,
+    harness: &str,
+    readiness: Option<&InitialProbeReadiness>,
+) -> bool {
+    match readiness {
+        Some(readiness) => readiness.is_complete(harness),
+        None => store::has_complete_options(db, harness)
+            .await
+            .unwrap_or(false),
+    }
+}
+
 async fn probe_env(db: &Db) -> Vec<(String, String)> {
     crate::agent_env::pairs(db).await.unwrap_or_default()
 }
@@ -392,7 +445,7 @@ async fn probe_env(db: &Db) -> Vec<(String, String)> {
 ///
 /// Only refreshes a catalogue a probe has already established. A launch on a
 /// harness nobody has probed would otherwise make one live model look like the
-/// whole catalogue, which retires the static picker and stops bootstrap.
+/// whole catalogue and stop the bootstrap probe.
 pub async fn write_through(
     db: &Db,
     harness: &str,

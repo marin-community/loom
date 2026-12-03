@@ -299,6 +299,25 @@ async fn transient_prompt_uses_acp_and_cleans_its_relay() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_prompt_uses_the_caller_deadline_for_a_long_turn() {
+    let ts = TestServer::start().await;
+    let output = acp::prompt_once(
+        &ts.state.db,
+        ts.state.acp.transient_sessions(),
+        transient_launch(&ts, vec![]),
+        "wait:21000|say:done",
+        AcpPromptModel::Exact("fake-fast"),
+        AcpPromptEffort::Exact("low"),
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("a turn longer than probe calls stays within the caller deadline")
+    .expect("fake-fast is advertised");
+    assert_eq!(output.text, "done");
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disposable_launch_validation_rejects_unavailable_modes_and_cleans_its_relay() {
     let ts = TestServer::start().await;
     let before = backend::list_sessions().await.unwrap();
