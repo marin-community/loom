@@ -20,7 +20,10 @@ import { clearFleetLink, primeFleetLink } from './lib/fleetLink';
 // bar pinned to the bottom, and the view filling everything between — no top
 // app bar. `main` is a flex column so a full-height view (session detail,
 // file browser) can `flex-1 min-h-0` to fill it exactly, while list views
-// simply grow and let `main` scroll.
+// simply grow and let `main` scroll. It is also the containing block for the
+// view's absolutely positioned descendants: Tailwind's `sr-only` labels are
+// absolute with no positioned ancestor, so without this they extend the
+// document's scroll height and let the shell scroll away behind the status bar.
 //
 // Until the caller is authenticated we render the view bare (no rail/status
 // bar) — the router guard keeps that view on the login screen.
@@ -194,7 +197,7 @@ function cacheKey(route: { path: string; params: Record<string, string | string[
   >
     <AppRail />
     <div class="flex min-h-0 min-w-0 flex-1 flex-col">
-      <main class="flex min-h-0 flex-1 flex-col overflow-auto">
+      <main class="relative flex min-h-0 flex-1 flex-col overflow-auto">
         <router-view v-slot="{ Component, route }">
           <keep-alive :include="CACHED_VIEWS" :max="KEEP_ALIVE_MAX">
             <component :is="Component" :key="cacheKey(route)" />
