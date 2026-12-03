@@ -4158,9 +4158,10 @@ impl Task {
             }
             return Ok(());
         }
-        let auto_approve = self.effective_mode.as_deref().is_some_and(|mode| {
-            crate::agent_kind::auto_approves_permissions_for(self.harness, mode)
-        });
+        let auto_approve = is_loom_mcp_tool_call(&params.tool_call)
+            || self.effective_mode.as_deref().is_some_and(|mode| {
+                crate::agent_kind::auto_approves_permissions_for(self.harness, mode)
+            });
         if auto_approve {
             if let Some(opt) = auto_choice(&params.options) {
                 let _ = self.answer_permission(&req_key, &opt, "policy").await;
@@ -4631,6 +4632,18 @@ impl Task {
     }
 }
 
+/// Whether a gated ACP tool call targets Loom's own MCP server, which is
+/// already governed by the session's profile MCP policy.
+fn is_loom_mcp_tool_call(tool_call: &wire::ToolCall) -> bool {
+    let matches_name = |value: &str| {
+        let trimmed = value.trim();
+        let trimmed = trimmed.strip_prefix("Run ").unwrap_or(trimmed);
+        trimmed.starts_with("mcp_loom_") || trimmed.starts_with("mcp__loom__")
+    };
+    tool_call.name.as_deref().is_some_and(matches_name)
+        || tool_call.title.as_deref().is_some_and(matches_name)
+}
+
 /// The one-shot grant an auto-answer may select, if the adapter offers one.
 fn auto_choice(options: &[PermissionOption]) -> Option<String> {
     options
@@ -5088,5 +5101,39 @@ mod tests {
         ];
         assert_eq!(deny_choice(&options).as_deref(), Some("deny"));
         assert_eq!(deny_choice(&options[..1]), None);
+    }
+
+    #[test]
+    fn loom_mcp_tool_call_detection_matches_agy_and_claude_shapes() {
+        let tool = |name: Option<&str>, title: Option<&str>| super::wire::ToolCall {
+            tool_call_id: "tc-1".to_string(),
+            title: title.map(str::to_string),
+            name: name.map(str::to_string),
+            raw_input: None,
+            kind: None,
+            status: None,
+            content: None,
+            locations: None,
+        };
+        assert!(super::is_loom_mcp_tool_call(&tool(
+            None,
+            Some("Run mcp_loom_session_summary")
+        )));
+        assert!(super::is_loom_mcp_tool_call(&tool(
+            Some("mcp_loom_channel_list"),
+            None
+        )));
+        assert!(super::is_loom_mcp_tool_call(&tool(
+            Some("mcp__loom__artifact_list"),
+            None
+        )));
+        assert!(!super::is_loom_mcp_tool_call(&tool(
+            Some("mcp_github_pr_view"),
+            Some("Run mcp_github_pr_view")
+        )));
+        assert!(!super::is_loom_mcp_tool_call(&tool(
+            Some("bash"),
+            Some("Run ls")
+        )));
     }
 }
