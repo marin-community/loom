@@ -280,6 +280,7 @@ export interface PermissionOption {
 export interface PermissionOutcome {
   option_id?: string;
   cancelled?: boolean;
+  automatic: boolean;
   by: string;
   at: string;
 }

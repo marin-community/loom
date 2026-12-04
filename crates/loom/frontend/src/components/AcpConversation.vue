@@ -1445,8 +1445,7 @@ const model = computed(() => {
       }
       case 'permission_request': {
         const perm = b.payload as unknown as PermissionPayload;
-        const by = perm.outcome?.by;
-        if (by === 'policy' || by === 'always-allow' || by === 'restricted-profile') break;
+        if (perm.outcome?.automatic) break;
         flushActivity();
         rows.push({ type: 'permission', key: k, perm });
         break;

@@ -556,11 +556,27 @@ pub(crate) struct ChatBlockRow {
 
 impl From<ChatBlockRow> for ChatBlockView {
     fn from(row: ChatBlockRow) -> Self {
+        // Keep the rest of the transcript readable if a stored block is corrupt.
+        let mut payload: Value = serde_json::from_str(&row.payload).unwrap_or(Value::Null); // wl-allow: wl-swallowed-error
+        if row.kind == kind::PERMISSION_REQUEST {
+            // Older journal entries recorded an author without the automatic flag.
+            if let Some(outcome) = payload
+                .get_mut("outcome")
+                .and_then(Value::as_object_mut)
+                .filter(|outcome| !outcome.contains_key("automatic"))
+            {
+                let automatic = matches!(
+                    outcome.get("by").and_then(Value::as_str),
+                    Some(POLICY_AUTHOR | ALWAYS_ALLOW_AUTHOR | RESTRICTED_PROFILE_AUTHOR)
+                );
+                outcome.insert("automatic".into(), Value::Bool(automatic));
+            }
+        }
         Self {
             turn: row.turn,
             seq: row.seq,
             kind: row.kind,
-            payload: serde_json::from_str(&row.payload).unwrap_or(Value::Null),
+            payload,
             created_at: row.created_at,
         }
     }
@@ -657,12 +673,44 @@ async fn permission_block(
     Ok(row.map(ChatBlockView::from))
 }
 
+#[derive(Clone, Copy)]
+pub enum PermissionAuthor<'a> {
+    Person(&'a str),
+    Policy,
+    AlwaysAllow,
+    RestrictedProfile,
+}
+
+const POLICY_AUTHOR: &str = "policy";
+const ALWAYS_ALLOW_AUTHOR: &str = "always-allow";
+const RESTRICTED_PROFILE_AUTHOR: &str = "restricted-profile";
+
+#[derive(serde::Serialize)]
+struct PermissionDecision<'a> {
+    by: &'a str,
+    at: String,
+    automatic: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    option_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cancelled: Option<bool>,
+}
+
 /// A resolved outcome for a journaled request. No option means cancellation.
-pub fn permission_outcome_payload(option_id: Option<&str>, by: &str) -> Value {
-    match option_id {
-        Some(id) => serde_json::json!({ "option_id": id, "by": by, "at": now_iso() }),
-        None => serde_json::json!({ "cancelled": true, "by": by, "at": now_iso() }),
-    }
+pub fn permission_outcome_payload(option_id: Option<&str>, author: PermissionAuthor<'_>) -> Value {
+    let (by, automatic) = match author {
+        PermissionAuthor::Person(by) => (by, false),
+        PermissionAuthor::Policy => (POLICY_AUTHOR, true),
+        PermissionAuthor::AlwaysAllow => (ALWAYS_ALLOW_AUTHOR, true),
+        PermissionAuthor::RestrictedProfile => (RESTRICTED_PROFILE_AUTHOR, true),
+    };
+    json!(PermissionDecision {
+        by,
+        at: now_iso(),
+        automatic,
+        option_id,
+        cancelled: option_id.is_none().then_some(true),
+    })
 }
 
 /// Resolve an open `permission_request` with the chosen option or a
@@ -672,7 +720,7 @@ pub async fn resolve_permission(
     session_id: &str,
     request_id: &str,
     option_id: Option<&str>,
-    by: &str,
+    author: PermissionAuthor<'_>,
 ) -> Result<Option<ChatBlockView>> {
     let Some(mut view) = permission_block(db, session_id, request_id).await? else {
         return Ok(None);
@@ -689,7 +737,7 @@ pub async fn resolve_permission(
     if let Value::Object(map) = &mut view.payload {
         map.insert(
             "outcome".to_string(),
-            permission_outcome_payload(option_id, by),
+            permission_outcome_payload(option_id, author),
         );
     }
     // `ref_id` is the request id and does not move with the outcome.
@@ -1087,19 +1135,32 @@ mod tests {
             PermissionOutcome::Unknown
         );
 
-        let resolved = resolve_permission(&db, &s, "req-1", Some("allow"), "alice")
-            .await
-            .unwrap()
-            .expect("open request resolves");
+        let resolved = resolve_permission(
+            &db,
+            &s,
+            "req-1",
+            Some("allow"),
+            PermissionAuthor::Person("alice"),
+        )
+        .await
+        .unwrap()
+        .expect("open request resolves");
         assert_eq!(resolved.payload["outcome"]["option_id"], "allow");
         assert_eq!(resolved.payload["outcome"]["by"], "alice");
+        assert_eq!(resolved.payload["outcome"]["automatic"], false);
 
         // No longer open; a second resolve is a no-op.
         assert!(open_permissions(&db, &s).await.unwrap().is_empty());
-        assert!(resolve_permission(&db, &s, "req-1", Some("allow"), "bob")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(resolve_permission(
+            &db,
+            &s,
+            "req-1",
+            Some("allow"),
+            PermissionAuthor::Person("bob")
+        )
+        .await
+        .unwrap()
+        .is_none());
         assert_eq!(
             permission_outcome(&db, &s, "req-1").await.unwrap(),
             PermissionOutcome::Resolved("allow".to_string())
@@ -1115,16 +1176,36 @@ mod tests {
         )
         .await
         .unwrap();
-        let cancelled = resolve_permission(&db, &s, "req-2", None, "policy")
-            .await
-            .unwrap()
-            .unwrap();
+        let cancelled =
+            resolve_permission(&db, &s, "req-2", None, PermissionAuthor::RestrictedProfile)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(cancelled.payload["outcome"]["cancelled"], true);
         assert!(cancelled.payload["outcome"].get("option_id").is_none());
         assert_eq!(
             permission_outcome(&db, &s, "req-2").await.unwrap(),
             PermissionOutcome::Cancelled
         );
+    }
+
+    #[test]
+    fn reads_automatic_flag_for_older_permission_outcomes() {
+        for (by, automatic) in [
+            ("policy", true),
+            ("always-allow", true),
+            ("restricted-profile", true),
+            ("manual", false),
+        ] {
+            let view = ChatBlockView::from(ChatBlockRow {
+                turn: 0,
+                seq: 0,
+                kind: kind::PERMISSION_REQUEST.into(),
+                payload: json!({ "outcome": { "option_id": "allow", "by": by } }).to_string(),
+                created_at: String::new(),
+            });
+            assert_eq!(view.payload["outcome"]["automatic"], automatic, "{by}");
+        }
     }
 
     #[test]
