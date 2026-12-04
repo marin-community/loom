@@ -26,7 +26,8 @@
 //!   — written once at terminal status; live state rides `tool` SSE.
 //! - `plan`           `{ entries: [{content, status}] }`.
 //! - `permission_request` `{ request_id, tool_call_id, title, options, outcome }`
-//!   — inserted open, `UPDATE`d in place on resolution.
+//!   — inserted with any automatic outcome. Open requests are updated in place
+//!   when answered.
 //! - `mode_change`    `{ mode_id, by }`.
 //! - `usage`          `{ used, size, cost? }` (or an internal null marker at a
 //!   provider boundary).
@@ -4087,7 +4088,10 @@ impl Task {
         let synthesize_always_allow =
             can_synthesize_always_allow(&params.options, match_key.as_deref());
 
-        match chat::permission_outcome(&self.db, &self.session_id, &req_key).await? {
+        let already_open = match chat::permission_outcome(&self.db, &self.session_id, &req_key)
+            .await
+            .inspect_err(|_| self.journal_failed = true)?
+        {
             chat::PermissionOutcome::Resolved(option_id) => {
                 let wire_option_id = if option_id == LOOM_ALLOW_ALWAYS_OPTION_ID
                     && !params.options.iter().any(|o| o.option_id == option_id)
@@ -4100,95 +4104,25 @@ impl Task {
                     option_id
                 };
                 // Already answered before a crash: re-send the stored answer.
-                let _ = self
-                    .stream
-                    .write(&wire::response_line(
+                return self
+                    .send_permission_response(
                         &jsonrpc_id,
                         wire::permission_selected(&wire_option_id),
-                    ))
+                    )
                     .await;
-                return Ok(());
             }
             chat::PermissionOutcome::Cancelled => {
-                let _ = self
-                    .stream
-                    .write(&wire::response_line(
-                        &jsonrpc_id,
-                        wire::permission_cancelled(),
-                    ))
+                return self
+                    .send_permission_response(&jsonrpc_id, wire::permission_cancelled())
                     .await;
-                return Ok(());
             }
-            chat::PermissionOutcome::Open => {
-                // Open block already journaled (replay): re-register the pending id.
-                self.pending_perms.insert(
-                    req_key.clone(),
-                    PendingPerm {
-                        jsonrpc_id: jsonrpc_id.clone(),
-                        frame_seq: seq,
-                        allow_once_option_id: allow_once_option_id.clone(),
-                        match_key: match_key.clone(),
-                        synthetic_always_allow: synthesize_always_allow,
-                    },
-                );
-            }
-            chat::PermissionOutcome::Unknown => {
-                let options = permission_options_with_always_allow(
-                    &params.options,
-                    !restricted && synthesize_always_allow,
-                );
-                let payload = json!({
-                    "request_id": req_key.clone(),
-                    "tool_call_id": params.tool_call.tool_call_id.clone(),
-                    "title": params.tool_call.title.clone().unwrap_or_default(),
-                    "options": options,
-                    "effective_mode": self.effective_mode,
-                    "outcome": Value::Null,
-                });
-                self.journal_block(kind::PERMISSION_REQUEST, payload).await;
-                self.pending_perms.insert(
-                    req_key.clone(),
-                    PendingPerm {
-                        jsonrpc_id: jsonrpc_id.clone(),
-                        frame_seq: seq,
-                        allow_once_option_id: allow_once_option_id.clone(),
-                        match_key: match_key.clone(),
-                        synthetic_always_allow: synthesize_always_allow,
-                    },
-                );
-            }
-        }
+            chat::PermissionOutcome::Open => true,
+            chat::PermissionOutcome::Unknown => false,
+        };
 
         // Policy follows the mode captured when this turn started. A config write
         // during the turn changes `current_mode` for the next prompt only; using it
         // here would auto-approve a request raised by an older, restricted turn.
-        if restricted {
-            if let Some(opt) = deny_choice(&params.options) {
-                let _ = self
-                    .answer_permission(&req_key, &opt, "restricted-profile")
-                    .await;
-            } else if let Some(pending) = self.pending_perms.remove(&req_key) {
-                let _ = self
-                    .stream
-                    .write(&wire::response_line(
-                        &pending.jsonrpc_id,
-                        wire::permission_cancelled(),
-                    ))
-                    .await;
-                if let Ok(Some(view)) = chat::cancel_permission(
-                    &self.db,
-                    &self.session_id,
-                    &req_key,
-                    "restricted-profile",
-                )
-                .await
-                {
-                    self.emit("block", serde_json::to_value(&view).unwrap_or(Value::Null));
-                }
-                let _ = self.maybe_ack().await;
-            }
-            return Ok(());
-        }
         let always_allowed = match_key
             .as_deref()
             .is_some_and(|key| self.always_allowed_perms.contains(key));
@@ -4196,17 +4130,84 @@ impl Task {
             || self.effective_mode.as_deref().is_some_and(|mode| {
                 crate::agent_kind::auto_approves_permissions_for(self.harness, mode)
             });
-        if always_allowed || auto_approve {
-            if let Some(opt) = allow_once_option_id {
-                let by = if always_allowed && !auto_approve {
-                    "always-allow"
-                } else {
-                    "policy"
-                };
-                let _ = self.answer_permission(&req_key, &opt, by).await;
+        let automatic = match (
+            restricted,
+            auto_approve,
+            always_allowed,
+            &allow_once_option_id,
+        ) {
+            (true, _, _, _) => Some((deny_choice(&params.options), "restricted-profile")),
+            (false, true, _, Some(id)) => Some((Some(id.clone()), "policy")),
+            (false, false, true, Some(id)) => Some((Some(id.clone()), "always-allow")),
+            _ => None,
+        };
+        // Publish new automatic decisions as resolved from the start. The
+        // journal also lets a replay resend the decision if the relay drops.
+        if !already_open {
+            let options = permission_options_with_always_allow(
+                &params.options,
+                !restricted && synthesize_always_allow,
+            );
+            let outcome = automatic.as_ref().map_or(Value::Null, |(option_id, by)| {
+                chat::permission_outcome_payload(option_id.as_deref(), by)
+            });
+            let payload = json!({
+                "request_id": req_key,
+                "tool_call_id": params.tool_call.tool_call_id,
+                "title": params.tool_call.title.unwrap_or_default(),
+                "options": options,
+                "effective_mode": self.effective_mode,
+                "outcome": outcome,
+            });
+            self.journal_block(kind::PERMISSION_REQUEST, payload).await;
+        } else if let Some((option_id, by)) = &automatic {
+            if let Some(view) = chat::resolve_permission(
+                &self.db,
+                &self.session_id,
+                &req_key,
+                option_id.as_deref(),
+                by,
+            )
+            .await
+            .inspect_err(|_| self.journal_failed = true)?
+            {
+                self.emit("block", serde_json::to_value(&view).unwrap_or(Value::Null));
             }
         }
+        if self.journal_failed {
+            return Ok(());
+        }
+
+        if let Some((option_id, _)) = automatic {
+            self.pending_perms.remove(&req_key);
+            let response = match option_id {
+                Some(id) => wire::permission_selected(&id),
+                None => wire::permission_cancelled(),
+            };
+            return self.send_permission_response(&jsonrpc_id, response).await;
+        }
+
+        self.pending_perms.insert(
+            req_key,
+            PendingPerm {
+                jsonrpc_id,
+                frame_seq: seq,
+                allow_once_option_id,
+                match_key,
+                synthetic_always_allow: synthesize_always_allow,
+            },
+        );
         Ok(())
+    }
+
+    async fn send_permission_response(
+        &mut self,
+        jsonrpc_id: &Value,
+        response: Value,
+    ) -> Result<()> {
+        self.stream
+            .write(&wire::response_line(jsonrpc_id, response))
+            .await
     }
 
     async fn answer_permission(
@@ -4234,9 +4235,14 @@ impl Task {
                     wire::permission_selected(wire_option_id),
                 ))
                 .await;
-            if let Ok(Some(view)) =
-                chat::resolve_permission(&self.db, &self.session_id, request_id, option_id, by)
-                    .await
+            if let Ok(Some(view)) = chat::resolve_permission(
+                &self.db,
+                &self.session_id,
+                request_id,
+                Some(option_id),
+                by,
+            )
+            .await
             {
                 self.emit("block", serde_json::to_value(&view).unwrap_or(Value::Null));
             }
@@ -4268,7 +4274,7 @@ impl Task {
                             &self.db,
                             &self.session_id,
                             &id,
-                            &opt,
+                            Some(&opt),
                             "always-allow",
                         )
                         .await

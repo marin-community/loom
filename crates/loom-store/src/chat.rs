@@ -6,9 +6,8 @@
 //! `turn` is the 0-based prompt cycle, `seq` the 0-based position within it.
 //! Every write is idempotent — conflicts on that key are ignored — so a relay
 //! spool replay after a loom restart re-ingests the same frames without
-//! duplicating a block. The one mutable block is `permission_request`: inserted
-//! open, then `UPDATE`d in place with its outcome when resolved (keyed by the
-//! upstream request id inside the payload).
+//! duplicating a block. Open `permission_request` blocks are updated in place
+//! when answered, keyed by the upstream request id in their payload.
 //!
 //! `payload` is opaque JSON here; its layout is keyed by `kind` (see the block
 //! kinds documented on [`crate::acp`]). This module only stores and reads it.
@@ -658,49 +657,22 @@ async fn permission_block(
     Ok(row.map(ChatBlockView::from))
 }
 
-/// Resolve an open `permission_request` in place: set its `outcome` to the chosen
-/// option, author, and time. Idempotent — matches the block by `request_id` and
-/// only touches a block whose outcome is still null, so a re-answer (or replay)
-/// is a no-op. Returns the updated block on success, `None` when no open block
-/// with that `request_id` exists.
+/// A resolved outcome for a journaled request. No option means cancellation.
+pub fn permission_outcome_payload(option_id: Option<&str>, by: &str) -> Value {
+    match option_id {
+        Some(id) => serde_json::json!({ "option_id": id, "by": by, "at": now_iso() }),
+        None => serde_json::json!({ "cancelled": true, "by": by, "at": now_iso() }),
+    }
+}
+
+/// Resolve an open `permission_request` with the chosen option or a
+/// cancellation. Returns `None` if the request is already resolved or absent.
 pub async fn resolve_permission(
     db: &Db,
     session_id: &str,
     request_id: &str,
-    option_id: &str,
+    option_id: Option<&str>,
     by: &str,
-) -> Result<Option<ChatBlockView>> {
-    set_permission_outcome(
-        db,
-        session_id,
-        request_id,
-        serde_json::json!({ "option_id": option_id, "by": by, "at": now_iso() }),
-    )
-    .await
-}
-
-/// Cancel an open permission request without inventing an option id that was
-/// never presented by the adapter.
-pub async fn cancel_permission(
-    db: &Db,
-    session_id: &str,
-    request_id: &str,
-    by: &str,
-) -> Result<Option<ChatBlockView>> {
-    set_permission_outcome(
-        db,
-        session_id,
-        request_id,
-        serde_json::json!({ "cancelled": true, "by": by, "at": now_iso() }),
-    )
-    .await
-}
-
-async fn set_permission_outcome(
-    db: &Db,
-    session_id: &str,
-    request_id: &str,
-    outcome: Value,
 ) -> Result<Option<ChatBlockView>> {
     let Some(mut view) = permission_block(db, session_id, request_id).await? else {
         return Ok(None);
@@ -715,7 +687,10 @@ async fn set_permission_outcome(
         return Ok(None);
     }
     if let Value::Object(map) = &mut view.payload {
-        map.insert("outcome".to_string(), outcome);
+        map.insert(
+            "outcome".to_string(),
+            permission_outcome_payload(option_id, by),
+        );
     }
     // `ref_id` is the request id and does not move with the outcome.
     sqlx::query("UPDATE chat_blocks SET payload = ? WHERE session_id = ? AND turn = ? AND seq = ?")
@@ -1112,7 +1087,7 @@ mod tests {
             PermissionOutcome::Unknown
         );
 
-        let resolved = resolve_permission(&db, &s, "req-1", "allow", "alice")
+        let resolved = resolve_permission(&db, &s, "req-1", Some("allow"), "alice")
             .await
             .unwrap()
             .expect("open request resolves");
@@ -1121,7 +1096,7 @@ mod tests {
 
         // No longer open; a second resolve is a no-op.
         assert!(open_permissions(&db, &s).await.unwrap().is_empty());
-        assert!(resolve_permission(&db, &s, "req-1", "allow", "bob")
+        assert!(resolve_permission(&db, &s, "req-1", Some("allow"), "bob")
             .await
             .unwrap()
             .is_none());
@@ -1140,7 +1115,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let cancelled = cancel_permission(&db, &s, "req-2", "policy")
+        let cancelled = resolve_permission(&db, &s, "req-2", None, "policy")
             .await
             .unwrap()
             .unwrap();

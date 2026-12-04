@@ -1443,10 +1443,14 @@ const model = computed(() => {
         activity.push({ type: 'tool', item: { tool, failed: tool.status === 'failed' } });
         break;
       }
-      case 'permission_request':
+      case 'permission_request': {
+        const perm = b.payload as unknown as PermissionPayload;
+        const by = perm.outcome?.by;
+        if (by === 'policy' || by === 'always-allow' || by === 'restricted-profile') break;
         flushActivity();
-        rows.push({ type: 'permission', key: k, perm: b.payload as unknown as PermissionPayload });
+        rows.push({ type: 'permission', key: k, perm });
         break;
+      }
       case 'mode_change':
         flushActivity();
         rows.push({
