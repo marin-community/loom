@@ -245,7 +245,9 @@ async fn launch_a_session_with_a_custom_agent() {
         .await
         .unwrap();
     assert_eq!(session["agent_kind"], "noop");
-    // A hookless custom agent is live on launch, not stuck at `launching`.
+    // A hookless custom agent comes up live once provisioning finishes — the
+    // launch request itself returns while the session is still `launching`.
+    let session = crate::fixtures::wait_until_running(&ts, session["id"].as_str().unwrap()).await;
     assert_eq!(session["status"], "running");
 
     // Unknown agents and the retired concierge role are rejected.
@@ -263,9 +265,81 @@ async fn launch_a_session_with_a_custom_agent() {
     }
 }
 
+/// A canonical launch executes exactly the reviewed custom-agent snapshot it
+/// accepted: the agent row captured at resolution rides through provisioning,
+/// so registry state at agent-start time cannot change the command a
+/// reviewed launch runs.
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn canonical_launch_executes_the_reviewed_custom_agent_snapshot() {
+    let ts = TestServer::start().await;
+    ts.client
+        .post(
+            "/api/agents/custom/create",
+            json!({
+                "name": "snapshot-agent",
+                "label": "Snapshot agent",
+                "launch": "printf old > resolved-agent.txt",
+                "reports_status": false
+            }),
+        )
+        .await
+        .unwrap();
+    let selection = json!({
+        "profile": "default",
+        "overrides": { "agent": "snapshot-agent" }
+    });
+    let preview = ts
+        .client
+        .post(
+            "/api/sessions/launches/resolve",
+            json!({ "selection": selection }),
+        )
+        .await
+        .unwrap();
+
+    let response = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({
+                "cwd": ts.cwd(),
+                "goal": "run the reviewed command",
+                "selection": selection,
+                "expected_profile_revision": preview["profile_revision"].as_i64().unwrap(),
+                "expected_resolver_revision": preview["resolver_revision"].as_str().unwrap()
+            }),
+        )
+        .await
+        .unwrap();
+    let session: serde_json::Value = response;
+    let marker = Path::new(session["work_dir"].as_str().unwrap()).join("resolved-agent.txt");
+    let mut executed = None;
+    for _ in 0..50 {
+        if let Ok(value) = tokio::fs::read_to_string(&marker).await {
+            executed = Some(value);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(executed.as_deref(), Some("old"));
+    ts.client
+        .post(
+            "/api/sessions/delete",
+            json!({ "session": session["id"].as_str().unwrap() }),
+        )
+        .await
+        .unwrap();
+}
+
+/// A registry edit racing a launch no longer queues behind it: the request
+/// half releases the resolver gate before it waits on the repo gate, so the
+/// edit lands immediately — and the launch, whose accepted resolver revision
+/// no longer matches the registry, fails onto its session row instead of
+/// executing an agent generation nobody previewed.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registry_edit_racing_a_launch_fails_it_onto_the_row_instead_of_queueing() {
     let ts = TestServer::start().await;
     ts.client
         .post(
@@ -332,10 +406,15 @@ async fn canonical_launch_executes_the_reviewed_custom_agent_snapshot() {
             .await
             .unwrap()
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // The resolver gate is free while the launch queues on the repo gate, so
+    // the registry edit completes without waiting for the launch.
     assert!(
-        !updating.is_finished(),
-        "registry edit waits for the accepted resolver generation to execute"
+        tokio::time::timeout(std::time::Duration::from_secs(2), updating)
+            .await
+            .expect("a registry edit must not queue behind a launch waiting on the repo gate")
+            .unwrap()
+            .status()
+            .is_success()
     );
     drop(permit);
 
@@ -346,30 +425,20 @@ async fn canonical_launch_executes_the_reviewed_custom_agent_snapshot() {
     let status = response.status();
     let body = response.text().await.unwrap();
     assert!(status.is_success(), "canonical launch failed: {body}");
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(10), updating)
-            .await
-            .unwrap()
-            .unwrap()
-            .status()
-            .is_success()
-    );
     let session: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = session["id"].as_str().unwrap().to_string();
+    // The provisioning task notices the accepted revision no longer stands
+    // and settles the row as a recoverable error instead of running anything.
+    let settled = crate::fixtures::wait_until_settled(&ts, &id).await;
+    assert_eq!(settled["status"], "error");
     let marker = Path::new(session["work_dir"].as_str().unwrap()).join("resolved-agent.txt");
-    let mut executed = None;
-    for _ in 0..50 {
-        if let Ok(value) = tokio::fs::read_to_string(&marker).await {
-            executed = Some(value);
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert_eq!(executed.as_deref(), Some("old"));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !marker.exists(),
+        "the drifted launch must not execute any agent command"
+    );
     ts.client
-        .post(
-            "/api/sessions/delete",
-            json!({ "session": session["id"].as_str().unwrap() }),
-        )
+        .post("/api/sessions/delete", json!({ "session": id }))
         .await
         .unwrap();
 }

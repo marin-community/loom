@@ -110,7 +110,20 @@ async function launchAcpSession(
   if (!res.ok) return null;
   const s = (await res.json()) as Session & { protocol?: string };
   if (s.protocol !== 'acp') return null;
-  return s;
+  // The launch returns while provisioning still runs in the background; the
+  // conversation only connects once the adapter is up, so wait for the row
+  // to settle before opening the page.
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const settled = (await fetch(`${weaver.baseUrl}/api/sessions/get`, {
+      method: 'POST',
+      headers: HEADERS,
+      body: JSON.stringify({ session: s.id }),
+    }).then((r) => r.json())) as Session & { protocol?: string };
+    if (settled.status !== 'launching') return settled;
+    if (Date.now() > deadline) throw new Error(`launchAcpSession(${opts.name}): stuck launching`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
 
 /** Launch + open the conversation, or skip the test when acp isn't supported. */
@@ -898,7 +911,11 @@ test.describe('acp conversation', () => {
       goal: 'think:inspect provider versions|tool:read:Read lockfile|think:compare constraints|tool:search:Find callers|say:done',
     });
     const conv = page.getByTestId('acp-conversation');
-    await expect(conv.getByText('done', { exact: true })).toBeVisible();
+    // The fake agent's tool content is literally "done", so scope to the agent
+    // message — the read preview carries the same word.
+    await expect(
+      conv.getByLabel('Agent update').getByText('done', { exact: true }),
+    ).toBeVisible();
 
     // Thought/tool alternation is one investigation, not four collapsed rows.
     const head = page.getByTestId('acp-activity-head');
@@ -918,7 +935,9 @@ test.describe('acp conversation', () => {
     const command =
       'kubectl --kubeconfig /home/operator/.kube/cluster --context production -n services exec deployment/api -- printenv';
     await openAcp(page, weaver, { goal: `toolwait:10:${command}|say:done` });
-    await expect(page.getByText('done', { exact: true })).toBeVisible();
+    await expect(
+      page.getByLabel('Agent update').getByText('done', { exact: true }),
+    ).toBeVisible();
 
     const item = page.getByTestId('acp-activity-head');
     const title = item.getByTestId('acp-activity-title');

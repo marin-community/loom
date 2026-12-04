@@ -87,7 +87,7 @@ async fn promote_lifecycle_inner(
          WHERE id = ?
            AND mutation_revision = ?
            AND status = ?
-           AND status IN ('created', 'running', 'orphaned')
+           AND status IN ('created', 'launching', 'running', 'orphaned')
          RETURNING turn_count",
     )
     .bind(activity_at)

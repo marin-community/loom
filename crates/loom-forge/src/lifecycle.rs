@@ -1634,6 +1634,12 @@ pub async fn create_warm_session(
         .github_repositories()
         .map_err(|error| anyhow!(Refusal::Invalid(error.to_string())))?;
 
+    // The registry reads are done; release the resolver before queueing on
+    // the repo gate. A warm-session launch that sat on the resolver gate
+    // while waiting for another provisioning's repo permit would deadlock
+    // it: that task holds the repo permit and needs the resolver gate for
+    // its own registry-reading windows.
+    drop(_resolver_permit);
     let launch_permit = st.launch_gate.acquire(&repo_root).await;
     let repo_root_str = repo_root.display().to_string();
     let base = git::default_base(&repo_root).await?;

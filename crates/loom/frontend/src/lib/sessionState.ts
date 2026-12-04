@@ -273,6 +273,8 @@ export function conversationState(s: SessionSummary): ConvState {
   if (s.status === 'suspended') return { glyph: '◦', label: 'Suspended', tone: 'muted' };
   if (s.status === 'orphaned') return { glyph: '●', label: 'Orphaned — detached', tone: 'attn' };
   if (s.status === 'error') return { glyph: '●', label: 'Error', tone: 'attn' };
+  if (s.status === 'launching')
+    return { glyph: '▶', label: 'Launching — preparing the session', tone: 'info' };
 
   // Then the resolved attention signal (the loudest live loud tag — the agent's
   // own, or an outside mark).
@@ -314,6 +316,7 @@ export function lifecycleDot(s: SessionSummary): string {
   if (level === 'blocked') return 'bg-block-line';
   if (level === 'attention') return 'bg-attn-line';
   if (idleTag(s)) return 'bg-info-line';
+  if (s.status === 'launching') return 'bg-info-line';
   if (s.status === 'running') return 'bg-ok-line';
   return 'bg-faint/50';
 }

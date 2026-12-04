@@ -28,6 +28,45 @@ test.describe('session detail view', () => {
     await expect(page.getByText(/couldn't acknowledge the channel/i)).toHaveCount(0);
   });
 
+  test('a launching session reads as in-progress until its agent is up', async ({
+    page,
+    weaver,
+  }) => {
+    const s = await weaver.seedSession({
+      goal: 'Still provisioning',
+      name: 'launching-state',
+    });
+    // Pin the detail reads to the `launching` state: a deferred launch's row
+    // exists before its clone/worktree/agent do, and the page must say so
+    // plainly rather than looking stuck or dead.
+    let pinned = true;
+    await page.route('**/api/sessions/get', async (route) => {
+      const operands = route.request().postDataJSON() as { session?: string };
+      if (operands?.session !== s.id || !pinned) return route.fallback();
+      const response = await route.fetch();
+      const current = (await response.json()) as Record<string, unknown>;
+      await route.fulfill({
+        response,
+        json: { ...current, status: 'launching' },
+      });
+    });
+    await page.goto(`${weaver.baseUrl}/s/${s.id}`);
+    await expect(page.getByRole('heading', { name: 'launching-state' })).toBeVisible();
+    await expect(page.getByTestId('conversation-state')).toHaveText(
+      /Launching — preparing the session/,
+    );
+
+    // Once provisioning finishes, the page settles into the live view: the
+    // state line lifts and the agent pane is reachable. (The status-change
+    // event landed while the reads were still pinned, so the reload stands in
+    // for the SSE-driven refresh.)
+    pinned = false;
+    await page.reload();
+    await expect(page.getByTestId('conversation-state')).toHaveText(/Working/, {
+      timeout: 15000,
+    });
+  });
+
   test('session exit commands are discoverable without stealing text input', async ({
     page,
     weaver,
