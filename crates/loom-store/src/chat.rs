@@ -556,7 +556,8 @@ pub(crate) struct ChatBlockRow {
 
 impl From<ChatBlockRow> for ChatBlockView {
     fn from(row: ChatBlockRow) -> Self {
-        let mut payload: Value = serde_json::from_str(&row.payload).unwrap_or(Value::Null);
+        // Keep the rest of the transcript readable if a stored block is corrupt.
+        let mut payload: Value = serde_json::from_str(&row.payload).unwrap_or(Value::Null); // wl-allow: wl-swallowed-error
         if row.kind == kind::PERMISSION_REQUEST {
             // Older journal entries recorded an author without the automatic flag.
             if let Some(outcome) = payload
@@ -684,6 +685,17 @@ const POLICY_AUTHOR: &str = "policy";
 const ALWAYS_ALLOW_AUTHOR: &str = "always-allow";
 const RESTRICTED_PROFILE_AUTHOR: &str = "restricted-profile";
 
+#[derive(serde::Serialize)]
+struct PermissionDecision<'a> {
+    by: &'a str,
+    at: String,
+    automatic: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    option_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cancelled: Option<bool>,
+}
+
 /// A resolved outcome for a journaled request. No option means cancellation.
 pub fn permission_outcome_payload(option_id: Option<&str>, author: PermissionAuthor<'_>) -> Value {
     let (by, automatic) = match author {
@@ -692,12 +704,13 @@ pub fn permission_outcome_payload(option_id: Option<&str>, author: PermissionAut
         PermissionAuthor::AlwaysAllow => (ALWAYS_ALLOW_AUTHOR, true),
         PermissionAuthor::RestrictedProfile => (RESTRICTED_PROFILE_AUTHOR, true),
     };
-    let mut outcome = json!({ "by": by, "at": now_iso(), "automatic": automatic });
-    match option_id {
-        Some(id) => outcome["option_id"] = json!(id),
-        None => outcome["cancelled"] = json!(true),
-    }
-    outcome
+    json!(PermissionDecision {
+        by,
+        at: now_iso(),
+        automatic,
+        option_id,
+        cancelled: option_id.is_none().then_some(true),
+    })
 }
 
 /// Resolve an open `permission_request` with the chosen option or a

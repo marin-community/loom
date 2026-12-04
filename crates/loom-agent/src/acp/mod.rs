@@ -4231,7 +4231,7 @@ impl Task {
         option_id: &str,
         by: &str,
     ) -> Result<PermAnswer> {
-        let Some(pp) = self.pending_perms.remove(request_id) else {
+        let Some(pending) = self.pending_perms.remove(request_id) else {
             return Ok(
                 match chat::permission_outcome(&self.db, &self.session_id, request_id).await? {
                     chat::PermissionOutcome::Resolved(_) => PermAnswer::AlreadyResolved,
@@ -4239,18 +4239,22 @@ impl Task {
                 },
             );
         };
-        let synthetic_grant = pp.synthetic_always_allow && option_id == LOOM_ALLOW_ALWAYS_OPTION_ID;
+        let synthetic_grant =
+            pending.synthetic_always_allow && option_id == LOOM_ALLOW_ALWAYS_OPTION_ID;
         let wire_option_id = if synthetic_grant {
-            pp.allow_once_option_id.as_deref().unwrap_or(option_id)
+            pending.allow_once_option_id.as_deref().unwrap_or(option_id)
         } else {
             option_id
         };
         self.resolve_open_permission(request_id, Some(option_id), PermissionAuthor::Person(by))
             .await?;
-        self.send_permission_response(&pp.jsonrpc_id, wire::permission_selected(wire_option_id))
-            .await?;
+        self.send_permission_response(
+            &pending.jsonrpc_id,
+            wire::permission_selected(wire_option_id),
+        )
+        .await?;
 
-        if let Some(key) = pp.match_key.filter(|_| synthetic_grant) {
+        if let Some(key) = pending.match_key.filter(|_| synthetic_grant) {
             self.always_allowed_perms.insert(key.clone());
             let matching_ids: Vec<_> = self
                 .pending_perms
