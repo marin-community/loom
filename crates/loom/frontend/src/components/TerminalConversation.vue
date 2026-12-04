@@ -639,7 +639,13 @@ const groupHasError = (g: ToolGroup) => g.items.some((it) => it.result?.is_error
                 }}</span>
               </header>
               <template v-for="(b, j) in row.blocks" :key="j">
-                <MarkdownView v-if="b.kind === 'text'" :id="id" path="" :source="b.text" />
+                <MarkdownView
+                  v-if="b.kind === 'text'"
+                  :id="id"
+                  path=""
+                  :work-dir="session.work_dir"
+                  :source="b.text"
+                />
                 <p v-else-if="b.kind === 'image'" class="text-xs italic text-muted">[image]</p>
               </template>
             </section>
@@ -647,7 +653,7 @@ const groupHasError = (g: ToolGroup) => g.items.some((it) => it.result?.is_error
             <!-- Assistant prose. No role heading — the boxed/accented user turns
                  are the dividers, so the agent's replies just flow as plain text. -->
             <div v-else-if="row.type === 'text'" class="px-3">
-              <MarkdownView :id="id" path="" :source="row.text" />
+              <MarkdownView :id="id" path="" :work-dir="session.work_dir" :source="row.text" />
             </div>
 
             <!-- Thinking — folded. -->

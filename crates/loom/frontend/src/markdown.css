@@ -69,11 +69,11 @@
   margin: 0 0 1em;
 }
 
-.markdown-body a {
+.markdown-body a[href] {
   color: var(--accent);
   text-decoration: none;
 }
-.markdown-body a:hover {
+.markdown-body a[href]:hover {
   text-decoration: underline;
 }
 
