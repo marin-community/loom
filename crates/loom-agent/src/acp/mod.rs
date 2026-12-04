@@ -63,7 +63,7 @@ use serde_json::{json, Value};
 use tapestry::RelayEvent;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::chat::{self, kind, ChatBlockView};
+use crate::chat::{self, kind, ChatBlockView, PermissionAuthor};
 use crate::db::{now_iso, Db};
 use crate::session;
 use crate::Ctx;
@@ -1070,7 +1070,8 @@ impl AcpHandle {
             })
             .await
             .map_err(|_| anyhow!("acp task is gone"))?;
-        rx.await.map_err(|_| anyhow!("acp task dropped the reply"))
+        rx.await
+            .map_err(|_| anyhow!("acp task dropped the reply"))?
     }
 
     /// Change the session mode (`session/set_mode`), journaling a `mode_change`.
@@ -1665,7 +1666,7 @@ enum Command {
         request_id: String,
         option_id: String,
         by: String,
-        reply: oneshot::Sender<PermAnswer>,
+        reply: oneshot::Sender<Result<PermAnswer>>,
     },
     SetMode {
         mode_id: String,
@@ -4136,9 +4137,14 @@ impl Task {
             always_allowed,
             &allow_once_option_id,
         ) {
-            (true, _, _, _) => Some((deny_choice(&params.options), "restricted-profile")),
-            (false, true, _, Some(id)) => Some((Some(id.clone()), "policy")),
-            (false, false, true, Some(id)) => Some((Some(id.clone()), "always-allow")),
+            (true, _, _, _) => Some((
+                deny_choice(&params.options),
+                PermissionAuthor::RestrictedProfile,
+            )),
+            (false, true, _, Some(id)) => Some((Some(id.clone()), PermissionAuthor::Policy)),
+            (false, false, true, Some(id)) => {
+                Some((Some(id.clone()), PermissionAuthor::AlwaysAllow))
+            }
             _ => None,
         };
         // Publish new automatic decisions as resolved from the start. The
@@ -4148,9 +4154,11 @@ impl Task {
                 &params.options,
                 !restricted && synthesize_always_allow,
             );
-            let outcome = automatic.as_ref().map_or(Value::Null, |(option_id, by)| {
-                chat::permission_outcome_payload(option_id.as_deref(), by)
-            });
+            let outcome = automatic
+                .as_ref()
+                .map_or(Value::Null, |(option_id, author)| {
+                    chat::permission_outcome_payload(option_id.as_deref(), *author)
+                });
             let payload = json!({
                 "request_id": req_key,
                 "tool_call_id": params.tool_call.tool_call_id,
@@ -4160,19 +4168,9 @@ impl Task {
                 "outcome": outcome,
             });
             self.journal_block(kind::PERMISSION_REQUEST, payload).await;
-        } else if let Some((option_id, by)) = &automatic {
-            if let Some(view) = chat::resolve_permission(
-                &self.db,
-                &self.session_id,
-                &req_key,
-                option_id.as_deref(),
-                by,
-            )
-            .await
-            .inspect_err(|_| self.journal_failed = true)?
-            {
-                self.emit("block", serde_json::to_value(&view).unwrap_or(Value::Null));
-            }
+        } else if let Some((option_id, author)) = &automatic {
+            self.resolve_open_permission(&req_key, option_id.as_deref(), *author)
+                .await?;
         }
         if self.journal_failed {
             return Ok(());
@@ -4210,88 +4208,78 @@ impl Task {
             .await
     }
 
+    async fn resolve_open_permission(
+        &mut self,
+        request_id: &str,
+        option_id: Option<&str>,
+        author: PermissionAuthor<'_>,
+    ) -> Result<()> {
+        if let Some(view) =
+            chat::resolve_permission(&self.db, &self.session_id, request_id, option_id, author)
+                .await
+                .context("could not record permission decision")
+                .inspect_err(|_| self.journal_failed = true)?
+        {
+            self.emit("block", serde_json::to_value(&view).unwrap_or(Value::Null));
+        }
+        Ok(())
+    }
+
     async fn answer_permission(
         &mut self,
         request_id: &str,
         option_id: &str,
         by: &str,
-    ) -> PermAnswer {
-        if let Some(pp) = self.pending_perms.remove(request_id) {
-            let mut granted_key = None;
-            let wire_option_id =
-                if pp.synthetic_always_allow && option_id == LOOM_ALLOW_ALWAYS_OPTION_ID {
-                    if let Some(key) = pp.match_key {
-                        self.always_allowed_perms.insert(key.clone());
-                        granted_key = Some(key);
-                    }
-                    pp.allow_once_option_id.as_deref().unwrap_or(option_id)
-                } else {
-                    option_id
-                };
-            let _ = self
-                .stream
-                .write(&wire::response_line(
-                    &pp.jsonrpc_id,
-                    wire::permission_selected(wire_option_id),
-                ))
-                .await;
-            if let Ok(Some(view)) = chat::resolve_permission(
-                &self.db,
-                &self.session_id,
-                request_id,
-                Some(option_id),
-                by,
-            )
-            .await
-            {
-                self.emit("block", serde_json::to_value(&view).unwrap_or(Value::Null));
-            }
-            if let Some(key) = granted_key {
-                let matching_ids: Vec<(String, String)> = self
-                    .pending_perms
-                    .iter()
-                    .filter_map(|(id, pending)| {
-                        if pending.match_key.as_deref() == Some(key.as_str()) {
-                            pending
-                                .allow_once_option_id
-                                .as_ref()
-                                .map(|opt| (id.clone(), opt.clone()))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                for (id, opt) in matching_ids {
-                    if let Some(pending) = self.pending_perms.remove(&id) {
-                        let _ = self
-                            .stream
-                            .write(&wire::response_line(
-                                &pending.jsonrpc_id,
-                                wire::permission_selected(&opt),
-                            ))
-                            .await;
-                        if let Ok(Some(view)) = chat::resolve_permission(
-                            &self.db,
-                            &self.session_id,
-                            &id,
-                            Some(&opt),
-                            "always-allow",
-                        )
-                        .await
-                        {
-                            self.emit("block", serde_json::to_value(&view).unwrap_or(Value::Null));
-                        }
-                    }
+    ) -> Result<PermAnswer> {
+        let Some(pp) = self.pending_perms.remove(request_id) else {
+            return Ok(
+                match chat::permission_outcome(&self.db, &self.session_id, request_id).await? {
+                    chat::PermissionOutcome::Resolved(_) => PermAnswer::AlreadyResolved,
+                    _ => PermAnswer::NotFound,
+                },
+            );
+        };
+        let synthetic_grant = pp.synthetic_always_allow && option_id == LOOM_ALLOW_ALWAYS_OPTION_ID;
+        let wire_option_id = if synthetic_grant {
+            pp.allow_once_option_id.as_deref().unwrap_or(option_id)
+        } else {
+            option_id
+        };
+        self.resolve_open_permission(request_id, Some(option_id), PermissionAuthor::Person(by))
+            .await?;
+        self.send_permission_response(&pp.jsonrpc_id, wire::permission_selected(wire_option_id))
+            .await?;
+
+        if let Some(key) = pp.match_key.filter(|_| synthetic_grant) {
+            self.always_allowed_perms.insert(key.clone());
+            let matching_ids: Vec<_> = self
+                .pending_perms
+                .iter()
+                .filter(|(_, pending)| pending.match_key.as_deref() == Some(key.as_str()))
+                .filter_map(|(id, pending)| {
+                    Some((id.clone(), pending.allow_once_option_id.clone()?))
+                })
+                .collect();
+            for (id, option_id) in matching_ids {
+                if let Some(pending) = self.pending_perms.remove(&id) {
+                    self.resolve_open_permission(
+                        &id,
+                        Some(&option_id),
+                        PermissionAuthor::AlwaysAllow,
+                    )
+                    .await?;
+                    self.send_permission_response(
+                        &pending.jsonrpc_id,
+                        wire::permission_selected(&option_id),
+                    )
+                    .await?;
                 }
             }
-            let _ = self.maybe_ack().await;
-            PermAnswer::Ok
-        } else {
-            match chat::permission_outcome(&self.db, &self.session_id, request_id).await {
-                Ok(chat::PermissionOutcome::Resolved(_)) => PermAnswer::AlreadyResolved,
-                _ => PermAnswer::NotFound,
-            }
         }
+        if let Err(error) = self.maybe_ack().await {
+            tracing::warn!(session = %self.session_id, %error, "acp ack failed");
+        }
+        Ok(PermAnswer::Ok)
     }
 
     // -- commands -----------------------------------------------------------

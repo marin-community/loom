@@ -1361,7 +1361,7 @@ async fn permission_auto_answered_under_no_prompt_modes() {
             .collect();
         assert_eq!(permission_events.len(), 1, "{mode} publishes one decision");
         assert_eq!(
-            permission_events[0].data["payload"]["outcome"]["by"], "policy",
+            permission_events[0].data["payload"]["outcome"]["automatic"], true,
             "{mode} publishes the decision already resolved"
         );
 
@@ -1527,6 +1527,7 @@ async fn permission_answered_over_rest() {
         .unwrap();
     assert_eq!(perm["payload"]["outcome"]["option_id"], "allow-once");
     assert_eq!(perm["payload"]["outcome"]["by"], "manual");
+    assert_eq!(perm["payload"]["outcome"]["automatic"], false);
 
     // Answering again is a 409 (already resolved).
     assert!(
@@ -1542,6 +1543,52 @@ async fn permission_answered_over_rest() {
             .await
             .is_err(),
         "a resolved request 409s"
+    );
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_answer_reports_journal_failure() {
+    let _permission_id = EnvVarSet::set("FAKE_ACP_PERMISSION_ID", "4242");
+    let ts = TestServer::start().await;
+    let id = "acp-permission-journal-failure";
+    start_new(&ts, id, Some("default"), None).await;
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "permission:edit-file", "session": id }),
+        )
+        .await
+        .unwrap();
+    poll_chat(&ts, id, Duration::from_secs(10), |blocks| {
+        blocks.iter().any(|b| b["kind"] == "permission_request")
+    })
+    .await;
+    sqlx::query(
+        "CREATE TRIGGER fail_permission_update BEFORE UPDATE OF payload ON chat_blocks
+         WHEN OLD.kind = 'permission_request'
+         BEGIN SELECT RAISE(FAIL, 'forced permission journal failure'); END",
+    )
+    .execute(&ts.state.db)
+    .await
+    .unwrap();
+
+    let error = ts
+        .client
+        .post(
+            "/api/sessions/permissions/answer",
+            json!({ "request_id": "4242", "option_id": "allow-once", "session": id }),
+        )
+        .await
+        .expect_err("an unrecorded decision must report failure");
+    assert!(error
+        .to_string()
+        .contains("could not record permission decision"));
+    assert_eq!(
+        loom::chat::permission_outcome(&ts.state.db, id, "4242")
+            .await
+            .unwrap(),
+        loom::chat::PermissionOutcome::Open
     );
 }
 
