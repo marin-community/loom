@@ -31,6 +31,7 @@
 //                        `FAKE_ACP_COMPACT_DELAY` ms
 //   permission:NAME      a session/request_permission that BLOCKS the turn until the
 //                        client answers (exercises both auto-answer and REST-answer)
+//   file-permission:PATH an Antigravity-style request with one-shot options only
 //   directories          echo the additionalDirectories supplied at new/load
 //   resources            echo the names of supplied resource_link blocks
 //   poison               make this adapter reject this and every later prompt;
@@ -74,6 +75,7 @@ const singlePrompt = process.env.FAKE_ACP_SINGLE_PROMPT === "1";
 const setupUnavailableAttempts = Number(process.env.FAKE_ACP_UNAVAILABLE_ATTEMPTS || "0");
 let setupAttempts = 0;
 const pending = new Map(); // our request id -> resolver awaiting the client's response
+let nextPermissionId = 10000 + Math.floor(Math.random() * 1000);
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -185,15 +187,20 @@ function advertiseCommands() {
   });
 }
 
-function askPermission(name) {
-  const reqId = fixedPermissionId || 10000 + pending.size + Math.floor(Math.random() * 1000);
+function askPermission(name, { file = false } = {}) {
+  const reqId = fixedPermissionId || nextPermissionId++;
   const toolCallId = "perm-tool-" + reqId;
-  const toolCall = { toolCallId, title: "Edit " + name, kind: "edit", status: "pending" };
-  const options = [
-    { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
-    { optionId: "allow-always", name: "Always allow", kind: "allow_always" },
-    { optionId: "reject", name: "Reject", kind: "reject_once" },
-  ];
+  const toolCall = { toolCallId, title: `${file ? "File" : "Edit"} ${name}`, kind: "edit", status: "pending" };
+  const options = file
+    ? [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ]
+    : [
+        { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+        { optionId: "allow-always", name: "Always allow", kind: "allow_always" },
+        { optionId: "reject", name: "Reject", kind: "reject_once" },
+      ];
   const p = new Promise((resolve) => pending.set(reqId, resolve));
   send({
     jsonrpc: JSONRPC,
@@ -400,8 +407,10 @@ async function runToken(tok) {
     await sleepCancellable(Number(tok.slice(5)));
   } else if (tok === "/compact" || tok.startsWith("/compact ")) {
     await sleepCancellable(Number(process.env.FAKE_ACP_COMPACT_DELAY || "0"));
-  } else if (tok.startsWith("permission:")) {
-    const outcome = await askPermission(tok.slice(11));
+  } else if (tok.startsWith("permission:") || tok.startsWith("file-permission:")) {
+    const outcome = await askPermission(tok.slice(tok.indexOf(":") + 1), {
+      file: tok.startsWith("file-permission:"),
+    });
     if (!outcome || !outcome.outcome || outcome.outcome.outcome === "cancelled") {
       cancelled = true;
     }

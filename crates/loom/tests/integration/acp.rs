@@ -1355,6 +1355,15 @@ async fn permission_auto_answered_under_no_prompt_modes() {
                 && e.data["stop_reason"] == "end_turn"),
             "{mode} turn completed after the auto-answer"
         );
+        let permission_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.event == "block" && e.data["kind"] == "permission_request")
+            .collect();
+        assert_eq!(permission_events.len(), 1, "{mode} publishes one decision");
+        assert_eq!(
+            permission_events[0].data["payload"]["outcome"]["by"], "policy",
+            "{mode} publishes the decision already resolved"
+        );
 
         let chat = ts
             .client

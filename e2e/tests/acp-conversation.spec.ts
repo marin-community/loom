@@ -1782,6 +1782,31 @@ test.describe('acp conversation', () => {
     await expect(page.getByTestId('acp-permission-option')).toHaveCount(0);
   });
 
+  test('a remembered file approval keeps later requests out of the conversation', async ({
+    page,
+    weaver,
+  }) => {
+    const session = await openAcp(page, weaver, {
+      goal: 'file-permission:deploy/loom-entrypoint.sh',
+    });
+    const reply = page.getByText('Continued after approval.', { exact: true });
+    const card = page.getByTestId('acp-permission');
+    await card.getByRole('button', { name: 'Always allow', exact: true }).click();
+    await expect(card.getByTestId('acp-permission-receipt')).toBeVisible();
+
+    await queueAcpPrompt(
+      weaver,
+      session,
+      'file-permission:deploy/README.md|say:Continued after approval.',
+    );
+    await expect(reply).toBeVisible();
+    await expect(card).toHaveCount(1);
+
+    await page.reload();
+    await expect(reply).toBeVisible();
+    await expect(card).toHaveCount(1);
+  });
+
   test('the context rail is hidden by default and restores focus when dismissed', async ({
     page,
     weaver,
