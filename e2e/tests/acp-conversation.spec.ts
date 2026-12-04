@@ -2,7 +2,7 @@ import type { Page } from '@playwright/test';
 import { test, expect } from '../fixtures/weaver';
 import type { Session, WeaverFixture } from '../fixtures/weaver';
 import { join } from 'path';
-import { mkdirSync, unlinkSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
 import { pathToFileURL } from 'node:url';
 
 // The Conversation surface for an ACP session (`protocol='acp'`): a live,
@@ -1999,5 +1999,66 @@ test.describe('acp conversation', () => {
     await expect
       .poll(() => returned.evaluate((el) => el.scrollTop), { timeout: 5_000 })
       .toBeGreaterThan(before * 0.6);
+  });
+  // Agents embed worktree paths in their prose, relative
+  // (`![mockup](.agents/scratch/shot.png)`) or absolute (`![mockup](/abs/…)`);
+  // the conversation view maps them to the session's image endpoint, which is
+  // confined to the session's own worktree. A source whose file is written
+  // after the message — an agent often writes the image once generated —
+  // degrades to a card naming the path, with a retry that picks the bytes up
+  // once they land.
+  const AGENT_SCRATCH_DIR = '.agents/scratch';
+  test('agent prose renders worktree images inline and retries late writes', async ({
+    page,
+    weaver,
+  }) => {
+    const s = await openAcp(page, weaver, {
+      goal: 'say:ready',
+      name: 'inline-worktree-images',
+    });
+    const shot = join(s.work_dir, AGENT_SCRATCH_DIR, 'option-a.png');
+    const late = `${AGENT_SCRATCH_DIR}/late.png`;
+    const lateAbs = join(s.work_dir, AGENT_SCRATCH_DIR, 'late.png');
+    const png = readFileSync(join(__dirname, '../../crates/loom/frontend/src/favicon-32.png'));
+    try {
+      writeFileSync(shot, png);
+      await expect(page.getByText('ready', { exact: true })).toBeVisible();
+
+      // Option A's bytes exist; the late shot does not yet.
+      await page.getByTestId('acp-composer-input').fill(
+        `say:Two renders: ![option A](${shot}) and ![the late one](${late})`,
+      );
+      await page.getByTestId('acp-composer-send').click();
+      const conv = page.getByTestId('acp-conversation');
+
+      // The absolute worktree path resolves to the session's image endpoint…
+      const img = conv.locator('img[alt="option A"]').first();
+      await expect(img).toHaveAttribute(
+        'src',
+        `/api/sessions/image?session=${s.id}&path=${encodeURIComponent(shot)}`,
+      );
+      // …and the served bytes decode: the image really displays.
+      await expect
+        .poll(() => img.evaluate((el) => (el as HTMLImageElement).naturalWidth))
+        .toBeGreaterThan(0);
+
+      // A path with nothing behind it yet names itself instead of showing
+      // the broken-image icon.
+      const card = conv.getByTestId('markdown-image-fallback').first();
+      await expect(card).toContainText(late);
+      await expect(card).toContainText('the late one unavailable');
+
+      // The bytes land; one retry remounts the <img> and loads them.
+      writeFileSync(lateAbs, png);
+      await conv.getByTestId('markdown-image-retry').first().click();
+      const recovered = conv.locator('img[alt="the late one"]').first();
+      await expect
+        .poll(() => recovered.evaluate((el) => (el as HTMLImageElement).naturalWidth))
+        .toBeGreaterThan(0);
+    } finally {
+      for (const file of [shot, lateAbs]) {
+        if (existsSync(file)) unlinkSync(file);
+      }
+    }
   });
 });

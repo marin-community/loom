@@ -114,7 +114,7 @@ mod scratch;
 mod self_context;
 mod session_layout;
 mod session_summary;
-pub(crate) mod sessions;
+pub mod sessions;
 mod settings;
 mod watches;
 
