@@ -2022,6 +2022,7 @@ mod tests {
             trigger,
             acp: crate::acp::AcpRegistry::new(),
             launch_gate: crate::launch_gate::RepoLaunchGate::default(),
+            live_launches: Default::default(),
         };
         Fixture {
             _repo: repo,

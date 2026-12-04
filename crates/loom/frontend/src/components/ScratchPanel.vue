@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onActivated, onDeactivated, onUnmounted } from 'vue';
-import { deleteSessionScratch, listSessionScratch } from '../api';
+import { deleteSessionScratch, listSessionScratch, uploadSessionScratch } from '../api';
 import type { ScratchFile } from '../types';
+import AttachmentDropzone from './AttachmentDropzone.vue';
 
-// Scratch attachments for a session, shown beside the work surface. Files
-// arrive through the composer's Attach control or its drop target; this view
-// lists them and removes one.
+// Scratch attachments for a session. Browse and drag/drop share the bounded
+// AttachmentDropzone path, so a cached detail view can never consume a drop
+// intended for another route.
 const props = withDefaults(defineProps<{ id: string; testId?: string; embedded?: boolean }>(), {
   testId: 'scratch-panel',
   embedded: false,
 });
 
 const files = ref<ScratchFile[]>([]);
+const busy = ref(false);
 const error = ref('');
 const root = ref<HTMLElement | null>(null);
 const menuButton = ref<HTMLButtonElement | null>(null);
@@ -35,6 +37,22 @@ async function refresh() {
     if (!files.value.length) menuOpen.value = false;
   } catch (e) {
     error.value = (e as Error).message;
+  }
+}
+
+async function uploadFiles(list: File[]) {
+  if (busy.value) return;
+  busy.value = true;
+  error.value = '';
+  try {
+    for (const file of list) {
+      await uploadSessionScratch(props.id, file);
+    }
+    await refresh();
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    busy.value = false;
   }
 }
 
@@ -198,6 +216,24 @@ onUnmounted(deactivate);
     </div>
 
     <p v-if="error" class="truncate text-block" :title="error">{{ error }}</p>
+
+    <AttachmentDropzone
+      class="shrink-0"
+      :existing="files"
+      :disabled="busy"
+      compact
+      test-id="scratch-dropzone"
+      @files="uploadFiles"
+    >
+      <template #default="{ dragging: over }">
+        <span class="flex items-center gap-1 text-2xs">
+          <span aria-hidden="true">↥</span>
+          <span>{{ busy ? 'Uploading…' : over ? 'Drop to attach' : 'Attach' }}</span>
+          <span v-if="!busy && !over" class="hidden sm:inline">/ drop</span>
+          <span v-if="files.length" class="pill">{{ files.length }}</span>
+        </span>
+      </template>
+    </AttachmentDropzone>
   </div>
 </template>
 

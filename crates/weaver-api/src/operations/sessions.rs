@@ -624,7 +624,12 @@ pub mod interrupt {
 pub mod launch {
     use super::prelude::*;
 
-    /// Launch a child session from a task or claimed work item.
+    /// Launch a child session from a task or claimed work item. Returns once
+    /// the session exists in the `launching` state; the clone/fetch, worktree
+    /// build, and agent startup finish in a background server task, with
+    /// failures surfacing on the session row (status `error` plus a blocked
+    /// handoff note) rather than in this response. Validation failures —
+    /// profile drift, capacity, invalid settings — still refuse synchronously.
     #[operation(id = "sessions.launch", actor = SessionSelf, scope = Global, risk = Write,
                 grants = ["loom/sessions/write@v1"], cli = "launch")]
     pub struct Input {

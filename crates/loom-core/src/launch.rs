@@ -204,6 +204,20 @@ async fn resolver_revision(
     Ok(format!("sha256:{:x}", Sha256::digest(payload)))
 }
 
+/// Recompute the resolver fingerprint for one agent/class pair against the
+/// registry as it stands now. A provisioning task verifies this against the
+/// revision its request accepted before reading the registry to construct the
+/// agent's launch command, so a registry edit mid-provisioning fails the launch
+/// onto the session row instead of running a generation nobody previewed.
+pub async fn current_resolver_revision(db: &Db, agent: &str, class: &str) -> Result<String> {
+    let custom_agents = crate::custom_agents::list(db).await?;
+    let metadata = crate::agent::metadata_for(db, agent)
+        .await?
+        .ok_or_else(|| anyhow!("unknown agent '{agent}'"))?;
+    let defaults = policy_defaults(db, class).await;
+    resolver_revision(db, &metadata, &custom_agents, defaults).await
+}
+
 /// Resolve one named profile plus permitted one-launch overrides.
 pub async fn resolve(
     db: &Db,
@@ -854,5 +868,43 @@ mod tests {
             reviewed.view.resolver_revision,
             fresh.view.resolver_revision
         );
+    }
+
+    #[tokio::test]
+    async fn current_resolver_revision_tracks_registry_edits() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let before = current_resolver_revision(&db, "claude", "interactive")
+            .await
+            .unwrap();
+        // The generation is stable when nothing changed…
+        assert_eq!(
+            current_resolver_revision(&db, "claude", "interactive")
+                .await
+                .unwrap(),
+            before
+        );
+        // …and moves with a registry edit: a provisioning task that accepted
+        // the old revision fails its drift check instead of constructing the
+        // agent's launch command against a generation nobody previewed.
+        crate::custom_agents::set(
+            &db,
+            &crate::custom_agents::CustomAgent {
+                name: "probe-agent".to_string(),
+                label: "Probe".to_string(),
+                setup: String::new(),
+                launch: "echo hi".to_string(),
+                resume: String::new(),
+                reports_status: false,
+                protocol: "terminal".to_string(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let after = current_resolver_revision(&db, "claude", "interactive")
+            .await
+            .unwrap();
+        assert_ne!(after, before);
     }
 }

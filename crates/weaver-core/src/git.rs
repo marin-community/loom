@@ -308,6 +308,26 @@ async fn origin_default_branch(dir: &Path) -> Option<String> {
     None
 }
 
+/// The base a freshly-launched session should fork from, resolved without
+/// contacting the network: the `origin/<default>` tracking ref as the clone
+/// currently holds it, or the local current branch when there is no origin.
+/// Deferred launches use this to record the branch row before the fetch, and
+/// the provisioning task refreshes it before forking.
+pub async fn default_base_local(dir: &Path) -> Result<String> {
+    if !has_remote(dir, "origin").await {
+        tracing::debug!(dir = %dir.display(), "no origin remote; falling back to current branch");
+        return current_branch(dir).await;
+    }
+    if let Some(default) = origin_default_branch(dir).await {
+        let remote_ref = format!("origin/{default}");
+        if revision_exists(dir, &remote_ref).await {
+            tracing::debug!(dir = %dir.display(), base = %remote_ref, "using origin default as launch base without fetching");
+            return Ok(remote_ref);
+        }
+    }
+    current_branch(dir).await
+}
+
 /// The base a freshly-launched session should fork from: the repo's default
 /// branch on `origin`, **fetched fresh**, so new work always starts from the
 /// latest mainline rather than whatever the launching checkout happens to have
@@ -321,23 +341,16 @@ async fn origin_default_branch(dir: &Path) -> Option<String> {
 /// tracking ref is used as-is; only if that ref doesn't resolve at all do we
 /// fall back to the current branch.
 pub async fn default_base(dir: &Path) -> Result<String> {
-    if !has_remote(dir, "origin").await {
-        tracing::debug!(dir = %dir.display(), "no origin remote; falling back to current branch");
-        return current_branch(dir).await;
-    }
-    if let Some(default) = origin_default_branch(dir).await {
-        // Best-effort: refresh the tracking ref so the fork point is current.
-        // Ignore network failures — a stale ref still beats the local branch.
-        tracing::info!(dir = %dir.display(), branch = %default, "fetching origin to refresh default base");
-        let fetch_result = git(dir, &["fetch", "origin", &default]).await;
-        tracing::debug!(dir = %dir.display(), branch = %default, ok = fetch_result.is_ok(), "fetch of default branch completed");
-        let remote_ref = format!("origin/{default}");
-        if revision_exists(dir, &remote_ref).await {
-            tracing::debug!(dir = %dir.display(), base = %remote_ref, "using fresh origin default as launch base");
-            return Ok(remote_ref);
+    if has_remote(dir, "origin").await {
+        if let Some(default) = origin_default_branch(dir).await {
+            // Best-effort: refresh the tracking ref so the fork point is current.
+            // Ignore network failures — a stale ref still beats the local branch.
+            tracing::info!(dir = %dir.display(), branch = %default, "fetching origin to refresh default base");
+            let fetch_result = git(dir, &["fetch", "origin", &default]).await;
+            tracing::debug!(dir = %dir.display(), branch = %default, ok = fetch_result.is_ok(), "fetch of default branch completed");
         }
     }
-    current_branch(dir).await
+    default_base_local(dir).await
 }
 
 /// Create a new worktree at `path` on a new `branch` forked from `base`.

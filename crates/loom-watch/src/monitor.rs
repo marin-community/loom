@@ -18,11 +18,17 @@ use crate::AppState;
 use crate::{backend, events};
 use weaver_core::branch as branch_mod;
 use weaver_core::config as core_config;
+use weaver_core::tags;
 use weaver_core::BoxFut;
 
 const TICK: Duration = Duration::from_millis(1500);
 const RUNTIME_START_GRACE_SECS: i64 = 60;
 const RUNTIME_LOSS_GRACE: Duration = Duration::from_secs(60);
+/// A deferred launch's provisioning task owns the row until its agent starts,
+/// and a fresh clone can take minutes — far past `RUNTIME_START_GRACE_SECS`.
+/// A supervisor-less `launching` row older than this is a launch that died
+/// with the server, not one in progress.
+const LAUNCHING_GRACE_SECS: i64 = 900;
 
 /// The retention reaper runs at most once every this many monitor ticks
 /// (~90s at the 1.5s tick) — archiving is heavyweight next to the per-tick work.
@@ -138,6 +144,74 @@ async fn run_inner(state: AppState) {
                     last_event,
                 )
                 .await;
+            }
+            if session.status == "launching" {
+                // The provisioning task owns this row while it runs; the
+                // supervisor only exists once the agent starts. Within the
+                // grace, leave it alone; past it, the launch died with its
+                // task (a server restart mid-provision) and there is no
+                // runtime to adopt — settle it as an error instead of
+                // marking it orphaned.
+                if launching_in_flight(&session.created_at, now) {
+                    continue;
+                }
+                // A live task outranks the grace: the in-process launch
+                // registry proves the provisioning is merely slow (a long
+                // clone, a slow handshake) rather than dead. It empties on
+                // restart, which is exactly when rows really do get
+                // stranded.
+                if state.live_launches.contains(&session.id).await {
+                    tracing::debug!(id = %session.id, "launch past grace is still provisioning in-process; leaving it alone");
+                    continue;
+                }
+                // Fenced on `launching` alone: a task that finished, or an
+                // operator action, in the meantime wins.
+                match session_mod::settle_abandoned_launch(&state.db, &session.id).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::warn!(id = %session.id, %error, "could not settle an abandoned launch");
+                        continue;
+                    }
+                }
+                tracing::info!(id = %session.id, "launch did not complete; marked error");
+                // The request half minted a session token before responding;
+                // nothing ever consumed it, so revoke it alongside the settle.
+                crate::auth::revoke_session_tokens(&state.db, &session.id)
+                    .await
+                    .ok();
+                let note = "Launch did not complete — the server likely restarted mid-provisioning. Relaunch this session or remove it."
+                    .to_string();
+                tags::set(
+                    &state.db,
+                    &session.branch_id,
+                    tags::ATTENTION_KEY,
+                    "blocked",
+                    &note,
+                    "loom",
+                )
+                .await
+                .ok();
+                events::record_tag(
+                    &state.db,
+                    &state.bus,
+                    &session.branch_id,
+                    tags::ATTENTION_KEY,
+                    "blocked",
+                    &note,
+                    "loom",
+                )
+                .await
+                .ok();
+                let _ = events::record(
+                    &state.db,
+                    &state.bus,
+                    &session.branch_id,
+                    "status",
+                    json!({ "status": "error", "reason": "launch did not complete" }),
+                )
+                .await;
+                continue;
             }
             if runtime_starting(&session.created_at, now) {
                 missing_since.remove(&session.id);
@@ -594,6 +668,11 @@ fn runtime_starting(created_at: &str, now: DateTime<Utc>) -> bool {
         .is_some_and(|created_at| (now - created_at).num_seconds() < RUNTIME_START_GRACE_SECS)
 }
 
+fn launching_in_flight(created_at: &str, now: DateTime<Utc>) -> bool {
+    parse_iso(created_at)
+        .is_some_and(|created_at| (now - created_at).num_seconds() < LAUNCHING_GRACE_SECS)
+}
+
 /// Reflect a Claude lifecycle hook (`working` / `waiting` / `idle`) onto the
 /// active session and its branch, broadcasting only what actually changed.
 /// Returns the new event watermark (it records its own bus events). `None` when
@@ -787,6 +866,22 @@ mod tests {
         assert!(!probe(false, 61));
         assert!(!probe(false, 120));
         assert!(probe(false, 121));
+    }
+
+    #[test]
+    fn a_launching_row_keeps_its_grace_then_reads_as_dead() {
+        use super::launching_in_flight;
+        let now = Utc::now();
+        let iso = |time: chrono::DateTime<Utc>| time.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+        // A provisioning task mid-clone — minutes in, still within the grace.
+        let provisioning = session_with_activity(None, &iso(now - Duration::minutes(3)));
+        assert!(launching_in_flight(&provisioning.created_at, now));
+
+        // A launch that died with the server: past the grace, nothing will
+        // ever settle the row.
+        let abandoned = session_with_activity(None, &iso(now - Duration::minutes(16)));
+        assert!(!launching_in_flight(&abandoned.created_at, now));
     }
 
     #[test]
@@ -1030,6 +1125,7 @@ mod tests {
             trigger: crate::github_trigger::GithubTrigger::production(db),
             acp: crate::acp::AcpRegistry::new(),
             launch_gate: crate::launch_gate::RepoLaunchGate::default(),
+            live_launches: Default::default(),
         }
     }
 

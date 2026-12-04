@@ -290,29 +290,45 @@ async fn reused_worktree_launch_and_live_upload_share_one_inventory_boundary() {
             .unwrap()
     });
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(!launch.is_finished());
     assert!(!upload.is_finished());
     drop(permit);
 
+    // The launch request itself returns while the session is still `launching`;
+    // its scratch write runs inside the provisioning task, which was held at
+    // the same worktree permit as the live upload.
     let launch = tokio::time::timeout(std::time::Duration::from_secs(15), launch)
         .await
         .unwrap()
         .unwrap();
+    let launch_status = launch.status();
+    let launch_body = launch.text().await.unwrap_or_default();
+    assert!(
+        launch_status.is_success(),
+        "the launch request itself: {launch_status} {launch_body}"
+    );
+    let launched: serde_json::Value = serde_json::from_str(&launch_body).unwrap();
     let upload = tokio::time::timeout(std::time::Duration::from_secs(15), upload)
         .await
         .unwrap()
         .unwrap();
-    let statuses = [launch.status(), upload.status()];
-    assert_eq!(
-        statuses.iter().filter(|status| status.is_success()).count(),
-        1
-    );
-    assert_eq!(
-        statuses
-            .iter()
-            .filter(|status| **status == reqwest::StatusCode::BAD_REQUEST)
-            .count(),
-        1
+    let settled = crate::fixtures::wait_until_settled(
+        &ts,
+        launched["id"].as_str().expect("launched session id"),
+    )
+    .await;
+
+    // Exactly one twentieth-slot write wins: either the provisioning task's
+    // launch attachment, or the live upload (whose 400 then fails provisioning,
+    // settling the session as an error instead of running).
+    let launch_won = settled["status"] == "running" && scratch.join("from-launch.txt").exists();
+    let upload_won = upload.status().is_success();
+    assert!(
+        launch_won ^ upload_won,
+        "exactly one write must win the final scratch slot (launch {}:{}, upload {}:{})",
+        settled["status"],
+        scratch.join("from-launch.txt").exists(),
+        upload.status(),
+        upload.status()
     );
     let files = std::fs::read_dir(&scratch)
         .unwrap()

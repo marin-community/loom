@@ -26,8 +26,7 @@
 //!   — written once at terminal status; live state rides `tool` SSE.
 //! - `plan`           `{ entries: [{content, status}] }`.
 //! - `permission_request` `{ request_id, tool_call_id, title, options, outcome }`
-//!   — inserted with any automatic outcome. Open requests are updated in place
-//!   when answered.
+//!   — inserted open, `UPDATE`d in place on resolution.
 //! - `mode_change`    `{ mode_id, by }`.
 //! - `usage`          `{ used, size, cost? }` (or an internal null marker at a
 //!   provider boundary).
@@ -63,7 +62,7 @@ use serde_json::{json, Value};
 use tapestry::RelayEvent;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::chat::{self, kind, ChatBlockView, PermissionAuthor};
+use crate::chat::{self, kind, ChatBlockView};
 use crate::db::{now_iso, Db};
 use crate::session;
 use crate::Ctx;
@@ -1070,8 +1069,7 @@ impl AcpHandle {
             })
             .await
             .map_err(|_| anyhow!("acp task is gone"))?;
-        rx.await
-            .map_err(|_| anyhow!("acp task dropped the reply"))?
+        rx.await.map_err(|_| anyhow!("acp task dropped the reply"))
     }
 
     /// Change the session mode (`session/set_mode`), journaling a `mode_change`.
@@ -1666,7 +1664,7 @@ enum Command {
         request_id: String,
         option_id: String,
         by: String,
-        reply: oneshot::Sender<Result<PermAnswer>>,
+        reply: oneshot::Sender<PermAnswer>,
     },
     SetMode {
         mode_id: String,
@@ -1854,9 +1852,6 @@ impl LiveTool {
 struct PendingPerm {
     jsonrpc_id: Value,
     frame_seq: u64,
-    allow_once_option_id: Option<String>,
-    match_key: Option<String>,
-    synthetic_always_allow: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1967,9 +1962,6 @@ struct Task {
     thought_buf: Option<ChunkBuf>,
     tools: HashMap<String, LiveTool>,
     pending_perms: HashMap<String, PendingPerm>,
-    /// Client-side "Always allow" grants recorded for this session when an
-    /// adapter only offers `allow_once` / `reject_once` (e.g. `agy acp`).
-    always_allowed_perms: HashSet<String>,
 
     /// Permission posture captured when the active turn started. `current_mode`
     /// may advance while that turn is running, but a provider cannot retroactively
@@ -2104,7 +2096,6 @@ impl Task {
             thought_buf: None,
             tools: HashMap::new(),
             pending_perms: HashMap::new(),
-            always_allowed_perms: HashSet::new(),
             effective_mode: None,
             current_mode: None,
             harness: None,
@@ -2235,7 +2226,6 @@ impl Task {
             thought_buf: None,
             tools: HashMap::new(),
             pending_perms: HashMap::new(),
-            always_allowed_perms: HashSet::new(),
             // Old in-flight records have no mode. Keep that unknown rather than
             // applying a newer session selection to an older turn.
             effective_mode,
@@ -4084,143 +4074,97 @@ impl Task {
         let restricted = session::get(&self.db, &self.session_id)
             .await?
             .is_some_and(|session| session.policy_restricted);
-        let match_key = permission_match_key(&params.tool_call);
-        let allow_once_option_id = auto_choice(&params.options);
-        let synthesize_always_allow =
-            can_synthesize_always_allow(&params.options, match_key.as_deref());
 
-        let already_open = match chat::permission_outcome(&self.db, &self.session_id, &req_key)
-            .await
-            .inspect_err(|_| self.journal_failed = true)?
-        {
+        match chat::permission_outcome(&self.db, &self.session_id, &req_key).await? {
             chat::PermissionOutcome::Resolved(option_id) => {
-                let wire_option_id = if option_id == LOOM_ALLOW_ALWAYS_OPTION_ID
-                    && !params.options.iter().any(|o| o.option_id == option_id)
-                {
-                    if let Some(key) = match_key.clone() {
-                        self.always_allowed_perms.insert(key);
-                    }
-                    allow_once_option_id.unwrap_or(option_id)
-                } else {
-                    option_id
-                };
                 // Already answered before a crash: re-send the stored answer.
-                return self
-                    .send_permission_response(
+                let _ = self
+                    .stream
+                    .write(&wire::response_line(
                         &jsonrpc_id,
-                        wire::permission_selected(&wire_option_id),
-                    )
+                        wire::permission_selected(&option_id),
+                    ))
                     .await;
+                return Ok(());
             }
             chat::PermissionOutcome::Cancelled => {
-                return self
-                    .send_permission_response(&jsonrpc_id, wire::permission_cancelled())
+                let _ = self
+                    .stream
+                    .write(&wire::response_line(
+                        &jsonrpc_id,
+                        wire::permission_cancelled(),
+                    ))
                     .await;
+                return Ok(());
             }
-            chat::PermissionOutcome::Open => true,
-            chat::PermissionOutcome::Unknown => false,
-        };
+            chat::PermissionOutcome::Open => {
+                // Open block already journaled (replay): re-register the pending id.
+                self.pending_perms.insert(
+                    req_key.clone(),
+                    PendingPerm {
+                        jsonrpc_id: jsonrpc_id.clone(),
+                        frame_seq: seq,
+                    },
+                );
+            }
+            chat::PermissionOutcome::Unknown => {
+                let options = permission_options_json(&params.options);
+                let payload = json!({
+                    "request_id": req_key.clone(),
+                    "tool_call_id": params.tool_call.tool_call_id.clone(),
+                    "title": params.tool_call.title.clone().unwrap_or_default(),
+                    "options": options,
+                    "effective_mode": self.effective_mode,
+                    "outcome": Value::Null,
+                });
+                self.journal_block(kind::PERMISSION_REQUEST, payload).await;
+                self.pending_perms.insert(
+                    req_key.clone(),
+                    PendingPerm {
+                        jsonrpc_id: jsonrpc_id.clone(),
+                        frame_seq: seq,
+                    },
+                );
+            }
+        }
 
         // Policy follows the mode captured when this turn started. A config write
         // during the turn changes `current_mode` for the next prompt only; using it
         // here would auto-approve a request raised by an older, restricted turn.
-        let always_allowed = match_key
-            .as_deref()
-            .is_some_and(|key| self.always_allowed_perms.contains(key));
-        let auto_approve = is_loom_mcp_tool_call(&params.tool_call)
-            || self.effective_mode.as_deref().is_some_and(|mode| {
-                crate::agent_kind::auto_approves_permissions_for(self.harness, mode)
-            });
-        let automatic = match (
-            restricted,
-            auto_approve,
-            always_allowed,
-            &allow_once_option_id,
-        ) {
-            (true, _, _, _) => Some((
-                deny_choice(&params.options),
-                PermissionAuthor::RestrictedProfile,
-            )),
-            (false, true, _, Some(id)) => Some((Some(id.clone()), PermissionAuthor::Policy)),
-            (false, false, true, Some(id)) => {
-                Some((Some(id.clone()), PermissionAuthor::AlwaysAllow))
+        if restricted {
+            if let Some(opt) = deny_choice(&params.options) {
+                let _ = self
+                    .answer_permission(&req_key, &opt, "restricted-profile")
+                    .await;
+            } else if let Some(pending) = self.pending_perms.remove(&req_key) {
+                let _ = self
+                    .stream
+                    .write(&wire::response_line(
+                        &pending.jsonrpc_id,
+                        wire::permission_cancelled(),
+                    ))
+                    .await;
+                if let Ok(Some(view)) = chat::cancel_permission(
+                    &self.db,
+                    &self.session_id,
+                    &req_key,
+                    "restricted-profile",
+                )
+                .await
+                {
+                    self.emit("block", serde_json::to_value(&view).unwrap_or(Value::Null));
+                }
+                let _ = self.maybe_ack().await;
             }
-            _ => None,
-        };
-        // Publish new automatic decisions as resolved from the start. The
-        // journal also lets a replay resend the decision if the relay drops.
-        if !already_open {
-            let options = permission_options_with_always_allow(
-                &params.options,
-                !restricted && synthesize_always_allow,
-            );
-            let outcome = automatic
-                .as_ref()
-                .map_or(Value::Null, |(option_id, author)| {
-                    chat::permission_outcome_payload(option_id.as_deref(), *author)
-                });
-            let payload = json!({
-                "request_id": req_key,
-                "tool_call_id": params.tool_call.tool_call_id,
-                "title": params.tool_call.title.unwrap_or_default(),
-                "options": options,
-                "effective_mode": self.effective_mode,
-                "outcome": outcome,
-            });
-            self.journal_block(kind::PERMISSION_REQUEST, payload).await;
-        } else if let Some((option_id, author)) = &automatic {
-            self.resolve_open_permission(&req_key, option_id.as_deref(), *author)
-                .await?;
-        }
-        if self.journal_failed {
             return Ok(());
         }
-
-        if let Some((option_id, _)) = automatic {
-            self.pending_perms.remove(&req_key);
-            let response = match option_id {
-                Some(id) => wire::permission_selected(&id),
-                None => wire::permission_cancelled(),
-            };
-            return self.send_permission_response(&jsonrpc_id, response).await;
-        }
-
-        self.pending_perms.insert(
-            req_key,
-            PendingPerm {
-                jsonrpc_id,
-                frame_seq: seq,
-                allow_once_option_id,
-                match_key,
-                synthetic_always_allow: synthesize_always_allow,
-            },
-        );
-        Ok(())
-    }
-
-    async fn send_permission_response(
-        &mut self,
-        jsonrpc_id: &Value,
-        response: Value,
-    ) -> Result<()> {
-        self.stream
-            .write(&wire::response_line(jsonrpc_id, response))
-            .await
-    }
-
-    async fn resolve_open_permission(
-        &mut self,
-        request_id: &str,
-        option_id: Option<&str>,
-        author: PermissionAuthor<'_>,
-    ) -> Result<()> {
-        if let Some(view) =
-            chat::resolve_permission(&self.db, &self.session_id, request_id, option_id, author)
-                .await
-                .context("could not record permission decision")
-                .inspect_err(|_| self.journal_failed = true)?
-        {
-            self.emit("block", serde_json::to_value(&view).unwrap_or(Value::Null));
+        let auto_approve = self.effective_mode.as_deref().is_some_and(|mode| {
+            crate::agent_kind::auto_approves_permissions_for(self.harness, mode)
+        });
+        if auto_approve {
+            if let Some(opt) = auto_choice(&params.options) {
+                let _ = self.answer_permission(&req_key, &opt, "policy").await;
+            }
         }
         Ok(())
     }
@@ -4230,60 +4174,29 @@ impl Task {
         request_id: &str,
         option_id: &str,
         by: &str,
-    ) -> Result<PermAnswer> {
-        let Some(pending) = self.pending_perms.remove(request_id) else {
-            return Ok(
-                match chat::permission_outcome(&self.db, &self.session_id, request_id).await? {
-                    chat::PermissionOutcome::Resolved(_) => PermAnswer::AlreadyResolved,
-                    _ => PermAnswer::NotFound,
-                },
-            );
-        };
-        let synthetic_grant =
-            pending.synthetic_always_allow && option_id == LOOM_ALLOW_ALWAYS_OPTION_ID;
-        let wire_option_id = if synthetic_grant {
-            pending.allow_once_option_id.as_deref().unwrap_or(option_id)
+    ) -> PermAnswer {
+        if let Some(pp) = self.pending_perms.remove(request_id) {
+            let _ = self
+                .stream
+                .write(&wire::response_line(
+                    &pp.jsonrpc_id,
+                    wire::permission_selected(option_id),
+                ))
+                .await;
+            if let Ok(Some(view)) =
+                chat::resolve_permission(&self.db, &self.session_id, request_id, option_id, by)
+                    .await
+            {
+                self.emit("block", serde_json::to_value(&view).unwrap_or(Value::Null));
+            }
+            let _ = self.maybe_ack().await;
+            PermAnswer::Ok
         } else {
-            option_id
-        };
-        self.resolve_open_permission(request_id, Some(option_id), PermissionAuthor::Person(by))
-            .await?;
-        self.send_permission_response(
-            &pending.jsonrpc_id,
-            wire::permission_selected(wire_option_id),
-        )
-        .await?;
-
-        if let Some(key) = pending.match_key.filter(|_| synthetic_grant) {
-            self.always_allowed_perms.insert(key.clone());
-            let matching_ids: Vec<_> = self
-                .pending_perms
-                .iter()
-                .filter(|(_, pending)| pending.match_key.as_deref() == Some(key.as_str()))
-                .filter_map(|(id, pending)| {
-                    Some((id.clone(), pending.allow_once_option_id.clone()?))
-                })
-                .collect();
-            for (id, option_id) in matching_ids {
-                if let Some(pending) = self.pending_perms.remove(&id) {
-                    self.resolve_open_permission(
-                        &id,
-                        Some(&option_id),
-                        PermissionAuthor::AlwaysAllow,
-                    )
-                    .await?;
-                    self.send_permission_response(
-                        &pending.jsonrpc_id,
-                        wire::permission_selected(&option_id),
-                    )
-                    .await?;
-                }
+            match chat::permission_outcome(&self.db, &self.session_id, request_id).await {
+                Ok(chat::PermissionOutcome::Resolved(_)) => PermAnswer::AlreadyResolved,
+                _ => PermAnswer::NotFound,
             }
         }
-        if let Err(error) = self.maybe_ack().await {
-            tracing::warn!(session = %self.session_id, %error, "acp ack failed");
-        }
-        Ok(PermAnswer::Ok)
     }
 
     // -- commands -----------------------------------------------------------
@@ -4718,141 +4631,6 @@ impl Task {
     }
 }
 
-const LOOM_ALLOW_ALWAYS_OPTION_ID: &str = "allow-always";
-
-/// Whether a gated ACP tool call targets Loom's own MCP server, which is
-/// already governed by the session's profile MCP policy.
-fn is_loom_mcp_tool_call(tool_call: &wire::ToolCall) -> bool {
-    let matches_name = |value: &str| {
-        let trimmed = value.trim();
-        let trimmed = trimmed.strip_prefix("Run ").unwrap_or(trimmed);
-        trimmed.starts_with("mcp_loom_") || trimmed.starts_with("mcp__loom__")
-    };
-    tool_call.name.as_deref().is_some_and(matches_name)
-        || tool_call.title.as_deref().is_some_and(matches_name)
-}
-
-fn is_execute_tool_call(tool_call: &wire::ToolCall) -> bool {
-    if tool_call.kind.as_deref() == Some("execute") {
-        return true;
-    }
-    matches!(
-        tool_call.name.as_deref().map(str::trim),
-        Some("run_command" | "bash" | "Bash" | "shell" | "execute_command")
-    )
-}
-
-fn command_line_from_tool_call(tool_call: &wire::ToolCall) -> Option<&str> {
-    if let Some(obj) = tool_call.raw_input.as_ref().and_then(Value::as_object) {
-        for key in ["CommandLine", "command", "cmd"] {
-            if let Some(cmd) = obj
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(cmd);
-            }
-        }
-    }
-    tool_call
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-fn has_shell_control_syntax(cmd: &str) -> bool {
-    cmd.contains('\n')
-        || cmd.contains('\r')
-        || cmd.contains("&&")
-        || cmd.contains("||")
-        || cmd.contains(';')
-        || cmd.contains('|')
-        || cmd.contains('`')
-        || cmd.contains("$(")
-        || cmd.contains('>')
-        || cmd.contains('<')
-}
-
-fn command_match_key(cmd: &str) -> Option<String> {
-    let normalized = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return None;
-    }
-    if has_shell_control_syntax(&normalized) {
-        return Some(format!("cmd-exact:{normalized}"));
-    }
-    let tokens: Vec<&str> = normalized
-        .split_whitespace()
-        .skip_while(|tok| {
-            tok.contains('=')
-                && !tok.starts_with('-')
-                && !tok.starts_with('=')
-                && !tok.starts_with('/')
-                && !tok.starts_with('.')
-        })
-        .collect();
-    let first = *tokens.first()?;
-    let second = tokens.get(1).copied().filter(|t| !t.starts_with('-'));
-    let third = tokens.get(2).copied().filter(|t| !t.starts_with('-'));
-
-    let prefix = match (first, second, third) {
-        ("npm" | "pnpm" | "yarn" | "uv" | "cargo" | "poetry", Some("run"), Some(sub))
-        | ("bundle", Some("exec"), Some(sub))
-        | ("gh", Some("pr" | "issue" | "run" | "workflow"), Some(sub)) => {
-            format!("{first} {} {sub}", second.unwrap())
-        }
-        (
-            "cargo" | "git" | "npm" | "npx" | "pnpm" | "yarn" | "uv" | "uvx" | "go" | "docker"
-            | "gh" | "loom" | "python" | "python3" | "make" | "just" | "bundle" | "poetry" | "pip"
-            | "pip3" | "kubectl" | "terraform",
-            Some(sub),
-            _,
-        ) => format!("{first} {sub}"),
-        _ => first.to_string(),
-    };
-    Some(format!("cmd:{prefix}"))
-}
-
-/// Stable session-scoped match key for client-side "Always allow" grants.
-fn permission_match_key(tool_call: &wire::ToolCall) -> Option<String> {
-    if is_execute_tool_call(tool_call) {
-        return command_line_from_tool_call(tool_call).and_then(command_match_key);
-    }
-    if let Some(kind) = tool_call.kind.as_deref().map(str::trim) {
-        if matches!(kind, "edit" | "read" | "delete" | "move" | "search") {
-            return Some(format!("kind:{kind}"));
-        }
-    }
-    if let Some(name) = tool_call
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(format!("tool:{name}"));
-    }
-    let title = tool_call
-        .title
-        .as_deref()
-        .map(str::trim)
-        .map(|s| s.strip_prefix("Run ").unwrap_or(s))
-        .filter(|s| !s.is_empty())?;
-    if title.starts_with("File ") {
-        return Some("kind:file".to_string());
-    }
-    Some(format!("tool:{title}"))
-}
-
-fn can_synthesize_always_allow(options: &[PermissionOption], match_key: Option<&str>) -> bool {
-    match_key.is_some()
-        && auto_choice(options).is_some()
-        && !options
-            .iter()
-            .any(|o| o.kind == "allow_always" || o.option_id == LOOM_ALLOW_ALWAYS_OPTION_ID)
-}
-
 /// The one-shot grant an auto-answer may select, if the adapter offers one.
 fn auto_choice(options: &[PermissionOption]) -> Option<String> {
     options
@@ -4874,31 +4652,18 @@ fn deny_choice(options: &[PermissionOption]) -> Option<String> {
         .map(|o| o.option_id.clone())
 }
 
-/// Render permission options into the journal contract's `options` array,
-/// optionally inserting Loom's client-side `Always allow` option right after
-/// `allow_once` for adapters that omit `allow_always` (such as `agy acp`).
-fn permission_options_with_always_allow(
-    options: &[PermissionOption],
-    synthesize_always_allow: bool,
-) -> Vec<Value> {
-    let mut rendered = Vec::with_capacity(options.len() + usize::from(synthesize_always_allow));
-    let mut inserted = false;
-    for o in options {
-        rendered.push(json!({
-            "option_id": o.option_id.clone(),
-            "name": o.name.clone(),
-            "kind": o.kind.clone(),
-        }));
-        if synthesize_always_allow && !inserted && o.kind == "allow_once" {
-            rendered.push(json!({
-                "option_id": LOOM_ALLOW_ALWAYS_OPTION_ID,
-                "name": "Always allow",
-                "kind": "allow_always",
-            }));
-            inserted = true;
-        }
-    }
-    rendered
+/// Render permission options into the journal contract's `options` array.
+fn permission_options_json(options: &[PermissionOption]) -> Vec<Value> {
+    options
+        .iter()
+        .map(|o| {
+            json!({
+                "option_id": o.option_id.clone(),
+                "name": o.name.clone(),
+                "kind": o.kind.clone(),
+            })
+        })
+        .collect()
 }
 
 /// A JSON-RPC id as a stable string key (numbers stringify, strings pass through).
@@ -5323,177 +5088,5 @@ mod tests {
         ];
         assert_eq!(deny_choice(&options).as_deref(), Some("deny"));
         assert_eq!(deny_choice(&options[..1]), None);
-    }
-
-    #[test]
-    fn loom_mcp_tool_call_detection_matches_agy_and_claude_shapes() {
-        let tool = |name: Option<&str>, title: Option<&str>| super::wire::ToolCall {
-            tool_call_id: "tc-1".to_string(),
-            title: title.map(str::to_string),
-            name: name.map(str::to_string),
-            raw_input: None,
-            kind: None,
-            status: None,
-            content: None,
-            locations: None,
-        };
-        assert!(super::is_loom_mcp_tool_call(&tool(
-            None,
-            Some("Run mcp_loom_session_summary")
-        )));
-        assert!(super::is_loom_mcp_tool_call(&tool(
-            Some("mcp_loom_channel_list"),
-            None
-        )));
-        assert!(super::is_loom_mcp_tool_call(&tool(
-            Some("mcp__loom__artifact_list"),
-            None
-        )));
-        assert!(!super::is_loom_mcp_tool_call(&tool(
-            Some("mcp_github_pr_view"),
-            Some("Run mcp_github_pr_view")
-        )));
-        assert!(!super::is_loom_mcp_tool_call(&tool(
-            Some("bash"),
-            Some("Run ls")
-        )));
-    }
-
-    #[test]
-    fn permission_match_key_groups_safe_commands_and_isolates_shell_chains() {
-        let exec = |cmd: &str| super::wire::ToolCall {
-            tool_call_id: "tc-1".to_string(),
-            title: Some(cmd.to_string()),
-            name: Some("run_command".to_string()),
-            raw_input: Some(serde_json::json!({ "CommandLine": cmd })),
-            kind: Some("execute".to_string()),
-            status: None,
-            content: None,
-            locations: None,
-        };
-        assert_eq!(
-            super::permission_match_key(&exec("cargo test -p loom-agent --lib")).as_deref(),
-            Some("cmd:cargo test")
-        );
-        assert_eq!(
-            super::permission_match_key(&exec("RUST_LOG=debug cargo test --workspace")).as_deref(),
-            Some("cmd:cargo test")
-        );
-        assert_eq!(
-            super::permission_match_key(&exec("cargo build")).as_deref(),
-            Some("cmd:cargo build")
-        );
-        assert_eq!(
-            super::permission_match_key(&exec("uv run pytest tests/test_a.py")).as_deref(),
-            Some("cmd:uv run pytest")
-        );
-        assert_eq!(
-            super::permission_match_key(&exec("npm run test -- --watch")).as_deref(),
-            Some("cmd:npm run test")
-        );
-        // Shell chains and redirections never collapse into a command prefix.
-        assert_eq!(
-            super::permission_match_key(&exec("cargo test && rm -rf /tmp/foo")).as_deref(),
-            Some("cmd-exact:cargo test && rm -rf /tmp/foo")
-        );
-        assert_eq!(
-            super::permission_match_key(&exec("echo hi > out.txt")).as_deref(),
-            Some("cmd-exact:echo hi > out.txt")
-        );
-
-        let mcp = super::wire::ToolCall {
-            tool_call_id: "tc-2".to_string(),
-            title: Some("Run mcp_github_pr_view".to_string()),
-            name: Some("mcp_github_pr_view".to_string()),
-            raw_input: None,
-            kind: None,
-            status: None,
-            content: None,
-            locations: None,
-        };
-        assert_eq!(
-            super::permission_match_key(&mcp).as_deref(),
-            Some("tool:mcp_github_pr_view")
-        );
-
-        let file_edit = super::wire::ToolCall {
-            tool_call_id: "tc-3".to_string(),
-            title: Some("File ../repo/Lib/test/test_trace_compile.py".to_string()),
-            name: Some("edit_file".to_string()),
-            raw_input: None,
-            kind: Some("edit".to_string()),
-            status: None,
-            content: None,
-            locations: None,
-        };
-        assert_eq!(
-            super::permission_match_key(&file_edit).as_deref(),
-            Some("kind:edit")
-        );
-
-        let untyped_file = super::wire::ToolCall {
-            tool_call_id: "tc-4".to_string(),
-            title: Some("File ../repo/Lib/test/test_other.py".to_string()),
-            name: None,
-            raw_input: None,
-            kind: None,
-            status: None,
-            content: None,
-            locations: None,
-        };
-        assert_eq!(
-            super::permission_match_key(&untyped_file).as_deref(),
-            Some("kind:file")
-        );
-    }
-
-    #[test]
-    fn synthetic_always_allow_added_only_when_adapter_omits_allow_always() {
-        let agy_options = vec![
-            super::PermissionOption {
-                option_id: "allow".to_string(),
-                name: "Allow".to_string(),
-                kind: "allow_once".to_string(),
-            },
-            super::PermissionOption {
-                option_id: "deny".to_string(),
-                name: "Deny".to_string(),
-                kind: "reject_once".to_string(),
-            },
-        ];
-        assert!(super::can_synthesize_always_allow(
-            &agy_options,
-            Some("cmd:cargo test")
-        ));
-        assert!(!super::can_synthesize_always_allow(&agy_options, None));
-
-        let rendered = super::permission_options_with_always_allow(&agy_options, true);
-        let ids: Vec<&str> = rendered
-            .iter()
-            .filter_map(|v| v.get("option_id").and_then(serde_json::Value::as_str))
-            .collect();
-        assert_eq!(ids, vec!["allow", "allow-always", "deny"]);
-
-        let claude_options = vec![
-            super::PermissionOption {
-                option_id: "allow".to_string(),
-                name: "Allow".to_string(),
-                kind: "allow_once".to_string(),
-            },
-            super::PermissionOption {
-                option_id: "allow_always".to_string(),
-                name: "Always allow".to_string(),
-                kind: "allow_always".to_string(),
-            },
-            super::PermissionOption {
-                option_id: "deny".to_string(),
-                name: "Deny".to_string(),
-                kind: "reject_once".to_string(),
-            },
-        ];
-        assert!(!super::can_synthesize_always_allow(
-            &claude_options,
-            Some("cmd:cargo test")
-        ));
     }
 }
