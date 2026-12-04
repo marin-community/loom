@@ -195,14 +195,14 @@ filtering and pagination. Close, reopen, tag, untag, and delete apply as one
 validated bulk action: if any ID or precondition is invalid, none of the
 selected issues changes.
 
-Scratch is inbound reference material, kept out of Git. Launch-time and live
-drop targets share the server's file-count, per-file, total-size, and filename
-validation. A session shows one attachment inline on a wide tab row; larger
-desktop collections use a bounded menu. Phones place the complete Scratch
-control in the session's More sheet, where long collections expand within the
-bounded sheet instead of competing with the task label or work-surface
-navigation. Each drop target is scoped to its active route so a cached session
-cannot consume files intended for another session.
+Scratch is inbound reference material, kept out of Git. Launch-time staging and
+the live composer's Attach control or drop target share the server's file-count,
+per-file, total-size, and filename validation. A session shows one attachment
+inline on a wide tab row; larger desktop collections use a bounded menu. Phones
+place the Scratch view in the session's More sheet, where long collections
+expand within the bounded sheet instead of competing with the task label or
+work-surface navigation. The composer scopes an upload to the session it
+belongs to, so a cached session cannot consume files intended for another.
 
 ## Confirmation and feedback
 

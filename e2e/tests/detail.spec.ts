@@ -446,33 +446,27 @@ test.describe('session detail view', () => {
       .toBe(false);
   });
 
-  test('scratch attachments share one bounded browse and drop target', async ({ page, weaver }) => {
+  test('scratch files list and remove from the tab row', async ({ page, weaver }) => {
     const s = await weaver.seedSession({
       goal: 'Hold my files',
       name: 'scratch-task',
     });
 
+    // Files arrive through the composer's Attach control or its drop target;
+    // the tab-row view only lists and removes them.
+    for (const name of ['notes.txt', 'dropped.txt']) {
+      const response = await fetch(
+        `${weaver.baseUrl}/api/sessions/scratch/write?session=${encodeURIComponent(s.id)}&name=${encodeURIComponent(name)}`,
+        { method: 'POST', body: Buffer.from('hello') },
+      );
+      expect(response.ok, await response.text()).toBe(true);
+    }
+
     await page.goto(`${weaver.baseUrl}/s/${s.id}`);
     const panel = page.getByTestId('scratch-panel');
-    await expect(panel.getByRole('button', { name: 'Attach' })).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Attach' })).toHaveCount(0);
+    await expect(panel.getByTestId('scratch-dropzone')).toHaveCount(0);
 
-    // The Attach affordance drives a hidden file input.
-    await panel.locator('input[type=file]').setInputFiles({
-      name: 'notes.txt',
-      mimeType: 'text/plain',
-      buffer: Buffer.from('hello'),
-    });
-    await expect(panel.getByText('notes.txt')).toBeVisible();
-
-    // The same bounded component accepts a drop from files.length even when
-    // DataTransfer.types does not advertise Files.
-    const dataTransfer = await page.evaluateHandle(() => {
-      const dt = new DataTransfer();
-      dt.items.add(new File(['drop'], 'dropped.txt', { type: 'text/plain' }));
-      Object.defineProperty(dt, 'types', { value: ['text/plain'] });
-      return dt;
-    });
-    await page.getByTestId('scratch-dropzone').dispatchEvent('drop', { dataTransfer });
     const scratchMenuButton = panel.getByRole('button', {
       name: 'Scratch files, 2 attached',
     });
@@ -480,15 +474,7 @@ test.describe('session detail view', () => {
     await scratchMenuButton.click();
     const scratchMenu = panel.getByTestId('scratch-menu');
     await expect(scratchMenu.getByText('dropped.txt')).toBeVisible();
-
-    // Both landed server-side in the worktree's scratch/.
-    const res = await fetch(`${weaver.baseUrl}/api/sessions/scratch/list`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ session: s.id }),
-    });
-    const listed = ((await res.json()) as { name: string }[]).map((f) => f.name).sort();
-    expect(listed).toEqual(['dropped.txt', 'notes.txt']);
+    await expect(scratchMenu.getByText('notes.txt')).toBeVisible();
 
     // The collection menu's ✕ removes that file.
     await scratchMenu.getByRole('menuitem', { name: 'Remove notes.txt' }).click();
