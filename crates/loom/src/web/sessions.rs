@@ -1132,6 +1132,12 @@ pub(super) fn require_drivable_terminal(session: &Session) -> ApiResult<()> {
             session.id
         )));
     }
+    if session.status == "launching" {
+        return Err(AppError::conflict(format!(
+            "session '{}' is still launching — retry once it is running",
+            session.id
+        )));
+    }
     Err(AppError::conflict(format!(
         "session '{}' is suspended — wake it first (`loom sessions wake {}` or the Wake action)",
         session.id, session.id
@@ -1444,10 +1450,116 @@ async fn op_launch(context: OperationContext, input: ops::launch::Input) -> ApiR
     let actor = crate::provision::Actor::from_principal(&context.principal, delegated).ok_or_else(
         || AppError::new(StatusCode::FORBIDDEN, "credential cannot launch a session"),
     )?;
-    let created = crate::provision::create(st.clone(), input, actor)
+    // An interactive launch returns as soon as the session exists in the
+    // `launching` state; the clone/fetch, worktree build, and agent startup
+    // run as a tracked server task, so the caller (and the New Session form)
+    // is free immediately and provisioning failures surface on the session
+    // row instead of a held-open request.
+    let deferred = crate::provision::create_deferred(st.clone(), input, actor)
         .await
         .map_err(super::provision_error)?;
-    session_view(&st.db, &created.session, &created.branch).await
+    let session = deferred.session().clone();
+    let branch = deferred.branch().clone();
+    let task_state = st.clone();
+    let task_session_id = session.id.clone();
+    let task_id = crate::tasks::registry().start(
+        "session-launch",
+        &format!("{} {} ({})", session.id, branch.branch, branch.repo_root),
+    );
+    st.live_launches.insert(&session.id).await;
+    weaver_core::spawn_boxed(Box::pin(async move {
+        // The guard closes the task record, settles the row, and drops the
+        // liveness entry even when the provisioning future panics.
+        let mut guard = LaunchTaskGuard {
+            state: task_state,
+            session_id: task_session_id,
+            task_id,
+            finished: false,
+        };
+        crate::provision::run_deferred(deferred).await;
+        // The outcome is durable on the session row; this finish only feeds
+        // the Debug page's task list.
+        let (state, detail) = match crate::session::get(&guard.state.db, &guard.session_id).await {
+            Ok(Some(row)) if row.status == "launching" => {
+                ("error", "launch did not complete".to_string())
+            }
+            Ok(Some(row)) => ("done", format!("status {}", row.status)),
+            Ok(None) => ("error", "session removed while launching".to_string()),
+            Err(error) => ("error", format!("could not read session: {error}")),
+        };
+        crate::tasks::registry().finish(task_id, state, &detail);
+        guard.finished = true;
+    }));
+    session_view(&st.db, &session, &branch).await
+}
+
+/// Close out a deferred launch's bookkeeping on any exit path. A provisioning
+/// future that panics would otherwise strand the session row in `launching`
+/// until the monitor's sweep and leave the task record `running` forever. The
+/// settle is fenced — a task that completed, or an operator action that moved
+/// the row, wins — and the liveness entry the monitor consults always goes.
+struct LaunchTaskGuard {
+    state: crate::AppState,
+    session_id: String,
+    task_id: u64,
+    finished: bool,
+}
+
+impl Drop for LaunchTaskGuard {
+    fn drop(&mut self) {
+        let panicked = !self.finished;
+        let state = self.state.clone();
+        let session_id = std::mem::take(&mut self.session_id);
+        if panicked {
+            crate::tasks::registry().finish(
+                self.task_id,
+                "error",
+                "provisioning task did not run to completion",
+            );
+        }
+        // Drop cannot await: the tail work runs on a fresh task.
+        weaver_core::spawn_boxed(Box::pin(async move {
+            if panicked
+                && session_mod::settle_abandoned_launch(&state.db, &session_id)
+                    .await
+                    .unwrap_or(false)
+            {
+                // The row was still provisioning when the task died, so any
+                // runtime it started is unowned: mirror the abandon path's
+                // teardown (relay stop, supervisor kill), the token
+                // revocation, and the blocked handoff note.
+                if let Some(row) = session_mod::get(&state.db, &session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                {
+                    if row.protocol == "acp" {
+                        state.acp.stop(&session_id);
+                    }
+                    if let Err(error) = backend::kill_session_and_wait(&row.term_session).await {
+                        tracing::warn!(session = %session_id, %error, "could not stop the runtime left by a panicked launch");
+                    }
+                    crate::auth::revoke_session_tokens(&state.db, &session_id)
+                        .await
+                        .ok();
+                    let note = "Launch did not complete — provisioning died mid-flight. Relaunch this session or remove it."
+                        .to_string();
+                    tags::set(
+                        &state.db,
+                        &row.branch_id,
+                        tags::ATTENTION_KEY,
+                        "blocked",
+                        &note,
+                        "",
+                    )
+                    .await
+                    .ok();
+                }
+                tracing::warn!(session = %session_id, "provisioning task died mid-launch; settled as error");
+            }
+            state.live_launches.remove(&session_id).await;
+        }));
+    }
 }
 
 /// Session credentials enqueue attributed updates; human sends remain immediate.
@@ -1845,8 +1957,15 @@ async fn op_launches_resolve(
         "" => crate::profile::DEFAULT_PROFILE,
         name => name,
     };
+    // The profile permit keeps the capacity read serialized with admissions,
+    // but a read-only preview must not queue on the resolver permit: a
+    // deferred launch holds that one for its whole provisioning — clone,
+    // handshake, worktree, and agent startup — and a preview blocked behind
+    // it leaves the launch form blank until the other session's agent is
+    // live. The launch op recomputes the revision under the permit anyway,
+    // so a preview that races a registry edit only surfaces as the normal
+    // 409 drift retry.
     let _profile_permit = st.launch_gate.acquire_profile(profile_name).await;
-    let _resolver_permit = st.launch_gate.acquire_resolver().await;
     Ok(super::launches::resolve_launch(
         st,
         &input.selection,
@@ -2357,6 +2476,17 @@ async fn op_update(context: OperationContext, input: ops::update::Input) -> ApiR
         if status == "suspended" {
             return Err(AppError::bad_request(
                 "status 'suspended' is reached through `loom sessions suspend`, not a plain status update",
+            ));
+        }
+        // Provisioning is task-owned the same way: a launch enters
+        // `launching` and its provisioning task exits it, so a plain write
+        // cannot put a row there. Moving one *out* of `launching` is left to
+        // the fence — the task notices at its next checkpoint, abandons, and
+        // the abandonment revokes the token — which is what recovery state
+        // fabrication relies on.
+        if status == "launching" {
+            return Err(AppError::bad_request(
+                "status 'launching' is owned by session provisioning; a launch enters it and its task exits it",
             ));
         }
         if !session_mod::set_status_unless_suspended(&st.db, &session.id, status).await? {

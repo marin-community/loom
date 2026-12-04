@@ -477,6 +477,7 @@ mod tests {
             trigger: crate::github_trigger::GithubTrigger::production(db),
             acp: crate::acp::AcpRegistry::new(),
             launch_gate: crate::launch_gate::RepoLaunchGate::default(),
+            live_launches: Default::default(),
         };
         let wedged_wakes = Arc::new(AtomicUsize::new(0));
         let ready_wakes = Arc::new(AtomicUsize::new(0));

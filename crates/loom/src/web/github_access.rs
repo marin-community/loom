@@ -317,6 +317,7 @@ mod tests {
             trigger: crate::github_trigger::GithubTrigger::with_app(app),
             acp: crate::acp::AcpRegistry::new(),
             launch_gate: crate::launch_gate::RepoLaunchGate::default(),
+            live_launches: Default::default(),
         };
 
         let view = grant_github_access_operation(
