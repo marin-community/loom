@@ -820,7 +820,7 @@ async fn handoff_session_inner(
         }
         Err(error) => {
             tracing::warn!(%error, session = %session.id, "handoff reader credential unavailable");
-            agent::HandoffSummary { text: None, model: None, status: "unavailable" }
+            agent::HandoffSummary::unavailable()
         }
     };
     let mut handoff_prompt = crate::chat::handoff_prompt(
