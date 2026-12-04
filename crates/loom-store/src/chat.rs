@@ -566,7 +566,7 @@ impl From<ChatBlockRow> for ChatBlockView {
             {
                 let automatic = matches!(
                     outcome.get("by").and_then(Value::as_str),
-                    Some("policy" | "always-allow" | "restricted-profile")
+                    Some(POLICY_AUTHOR | ALWAYS_ALLOW_AUTHOR | RESTRICTED_PROFILE_AUTHOR)
                 );
                 outcome.insert("automatic".into(), Value::Bool(automatic));
             }
@@ -680,13 +680,17 @@ pub enum PermissionAuthor<'a> {
     RestrictedProfile,
 }
 
+const POLICY_AUTHOR: &str = "policy";
+const ALWAYS_ALLOW_AUTHOR: &str = "always-allow";
+const RESTRICTED_PROFILE_AUTHOR: &str = "restricted-profile";
+
 /// A resolved outcome for a journaled request. No option means cancellation.
 pub fn permission_outcome_payload(option_id: Option<&str>, author: PermissionAuthor<'_>) -> Value {
     let (by, automatic) = match author {
         PermissionAuthor::Person(by) => (by, false),
-        PermissionAuthor::Policy => ("policy", true),
-        PermissionAuthor::AlwaysAllow => ("always-allow", true),
-        PermissionAuthor::RestrictedProfile => ("restricted-profile", true),
+        PermissionAuthor::Policy => (POLICY_AUTHOR, true),
+        PermissionAuthor::AlwaysAllow => (ALWAYS_ALLOW_AUTHOR, true),
+        PermissionAuthor::RestrictedProfile => (RESTRICTED_PROFILE_AUTHOR, true),
     };
     let mut outcome = json!({ "by": by, "at": now_iso(), "automatic": automatic });
     match option_id {

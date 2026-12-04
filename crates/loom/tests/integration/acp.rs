@@ -1549,7 +1549,8 @@ async fn permission_answered_over_rest() {
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_answer_reports_journal_failure() {
-    let _permission_id = EnvVarSet::set("FAKE_ACP_PERMISSION_ID", "4242");
+    let request_id = "4242";
+    let _permission_id = EnvVarSet::set("FAKE_ACP_PERMISSION_ID", request_id);
     let ts = TestServer::start().await;
     let id = "acp-permission-journal-failure";
     start_new(&ts, id, Some("default"), None).await;
@@ -1573,19 +1574,18 @@ async fn permission_answer_reports_journal_failure() {
     .await
     .unwrap();
 
-    let error = ts
-        .client
-        .post(
-            "/api/sessions/permissions/answer",
-            json!({ "request_id": "4242", "option_id": "allow-once", "session": id }),
-        )
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/api/sessions/permissions/answer",
+            ts.client.base()
+        ))
+        .json(&json!({ "request_id": request_id, "option_id": "allow-once", "session": id }))
+        .send()
         .await
-        .expect_err("an unrecorded decision must report failure");
-    assert!(error
-        .to_string()
-        .contains("could not record permission decision"));
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
     assert_eq!(
-        loom::chat::permission_outcome(&ts.state.db, id, "4242")
+        loom::chat::permission_outcome(&ts.state.db, id, request_id)
             .await
             .unwrap(),
         loom::chat::PermissionOutcome::Open
