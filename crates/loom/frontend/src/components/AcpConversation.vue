@@ -2003,7 +2003,7 @@ async function goToActivity(target: {
                   }}</span>
                   <span class="acp-time">{{ row.time }}</span>
                 </header>
-                <MarkdownView :id="id" path="" :source="row.text" />
+                <MarkdownView :id="id" path="" :work-dir="session.work_dir" :source="row.text" />
               </section>
 
               <!-- AGENT — the model's prose. -->
@@ -2017,7 +2017,7 @@ async function goToActivity(target: {
                   <span class="acp-label">Agent</span>
                   <span v-if="row.time" class="acp-time">{{ row.time }}</span>
                 </header>
-                <MarkdownView :id="id" path="" :source="row.text" />
+                <MarkdownView :id="id" path="" :work-dir="session.work_dir" :source="row.text" />
               </section>
 
               <!-- Only a live thought remains a standalone row; settled thoughts
@@ -2347,6 +2347,7 @@ async function goToActivity(target: {
               <MarkdownView
                 :id="id"
                 path=""
+                :work-dir="session.work_dir"
                 :source="updateBody(input.text, input.source_session_id)"
               />
             </section>
@@ -2362,7 +2363,7 @@ async function goToActivity(target: {
                 <span class="acp-label text-accent">You</span>
                 <span class="acp-prompt-state" role="status">sending · waiting for Loom</span>
               </header>
-              <MarkdownView :id="id" path="" :source="o.text" />
+              <MarkdownView :id="id" path="" :work-dir="session.work_dir" :source="o.text" />
             </section>
 
             <!-- Live status — what the agent is doing right now, at the tail. -->

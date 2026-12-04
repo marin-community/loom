@@ -2,8 +2,7 @@
 import { h, Fragment } from 'vue';
 import { useRouter } from 'vue-router';
 import { renderTokens } from '../markdown-render';
-import { useMarkdownDoc, routeDocLink } from '../lib/markdownDoc';
-import type { IssueRefStatus } from '../types';
+import { useMarkdownDoc, routeDocLink, type MarkdownDocProps } from '../lib/markdownDoc';
 
 // Rendered Markdown preview, as a real Vue tree — markdown-it tokens walked into
 // vnodes (`markdown-render.ts`), not an `innerHTML` blob. GitHub-flavoured output
@@ -13,20 +12,7 @@ import type { IssueRefStatus } from '../types';
 // heavy renderer. This component just parses + hosts; the build pipeline and
 // link routing are the shared `markdownDoc` helpers, and the comment layer lives
 // in ArtifactDocument (which renders the same tokens and interleaves threads).
-const props = defineProps<{
-  /** Session id — used to resolve relative images to the raw-bytes endpoint and
-   *  to build `artifact:` deep links. */
-  id: string;
-  /** Repo-relative path of the markdown file (its directory anchors images). */
-  path: string;
-  /** Raw markdown source. */
-  source: string;
-  /** Live status for `#N` issue references, keyed by id-as-string — the
-   *  projection map. For an artifact pass `ArtifactView.refs.issues`; for the
-   *  goal pass a client-built map from the session's issues. Absent → refs render
-   *  as plain text. */
-  refs?: Record<string, IssueRefStatus>;
-}>();
+const props = defineProps<MarkdownDocProps>();
 
 const router = useRouter();
 const emit = defineEmits<{ rendered: [el: HTMLElement | null] }>();

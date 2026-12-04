@@ -21,6 +21,8 @@ export interface MarkdownDocProps {
   id: string;
   /** Repo-relative path of the markdown (its directory anchors images). */
   path: string;
+  /** Absolute worktree root for file links in conversation. */
+  workDir?: string;
   /** Raw markdown source. */
   source: string;
   /** Live `#N` issue status map for the smartdoc projection. */
@@ -48,6 +50,7 @@ export function useMarkdownDoc(
   const renderContext = (): RenderContext => ({
     sessionId: props.id,
     filePath: props.path,
+    workDir: props.workDir,
     refs: props.refs,
   });
 
@@ -71,7 +74,9 @@ export function useMarkdownDoc(
     }
   }
 
-  watch(() => [props.source, props.path, props.refs], build, { deep: true });
+  watch(() => [props.source, props.id, props.path, props.workDir, props.refs], build, {
+    deep: true,
+  });
   onMounted(build);
 
   return { body, error, tokens, ctx, build, renderContext };

@@ -2,7 +2,8 @@ import type { Page } from '@playwright/test';
 import { test, expect } from '../fixtures/weaver';
 import type { Session, WeaverFixture } from '../fixtures/weaver';
 import { join } from 'path';
-import { unlinkSync, writeFileSync } from 'fs';
+import { mkdirSync, unlinkSync, writeFileSync } from 'fs';
+import { pathToFileURL } from 'node:url';
 
 // The Conversation surface for an ACP session (`protocol='acp'`): a live,
 // journal-backed transcript rendered as typeset dialogue — serif prose for the
@@ -1889,6 +1890,40 @@ test.describe('acp conversation', () => {
         path: test.info().outputPath(`acp-conversation-${theme}.png`),
       });
     }
+  });
+
+  test('agent file links open the rendered worktree document', async ({ page, weaver }) => {
+    const s = await openAcp(page, weaver, { goal: 'say:ready', name: 'acp-file-links' });
+    const docs = join(s.work_dir, 'docs');
+    mkdirSync(docs);
+    const status = join(docs, 'STATUS #1.md');
+    const goal = join(docs, 'GOAL.md');
+    writeFileSync(status, '# Current status\n\n**Ready for review.**\n');
+    writeFileSync(goal, '# Project goal\n');
+    const outside = pathToFileURL(join(`${s.work_dir}-other`, 'HANDOFF.md')).href;
+    await queueAcpPrompt(
+      weaver,
+      s,
+      `say:Updated [STATUS.md](${pathToFileURL(status).href}), [GOAL.md](${goal}), and [HANDOFF.md](${outside}).`,
+    );
+
+    const updates = page.getByRole('region', { name: 'Agent update' });
+    const statusLink = updates.getByRole('link', { name: 'STATUS.md' });
+    const statusHref = `/s/${s.id}/files/docs/STATUS%20%231.md`;
+    await expect(statusLink).toHaveAttribute('href', statusHref);
+    await expect(updates.getByRole('link', { name: 'GOAL.md' })).toHaveAttribute(
+      'href',
+      `/s/${s.id}/files/docs/GOAL.md`,
+    );
+    await expect(updates.getByText('HANDOFF.md', { exact: true })).toBeVisible();
+    await expect(updates.getByRole('link', { name: 'HANDOFF.md' })).toHaveCount(0);
+    await expect(page.getByTestId('acp-working')).toBeHidden();
+
+    await statusLink.click();
+    await expect(page).toHaveURL(`${weaver.baseUrl}${statusHref}`);
+    const preview = page.getByTestId('session-file');
+    await expect(preview.getByRole('heading', { name: 'Current status' })).toBeVisible();
+    await expect(preview.locator('strong')).toHaveText('Ready for review.');
   });
 
   test('returning from an artifact link keeps the conversation place', async ({
