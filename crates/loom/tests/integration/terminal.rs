@@ -31,6 +31,7 @@ async fn terminal_websocket_roundtrip() {
         .await
         .unwrap();
     let id = ws["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
     let session = ws["term_session"].as_str().unwrap().to_string();
 
     let mut term = connect_terminal(&ts.addr, &id).await;
@@ -143,6 +144,7 @@ async fn http_send_submits_via_bracketed_paste() {
         .await
         .unwrap();
     let id = session["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
 
     // Wait for the shell to be executing (not merely echoing) before sending, using
     // the same arithmetic marker the roundtrip test uses.

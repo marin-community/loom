@@ -215,6 +215,7 @@ fn select_sessions(suffix: &str) -> String {
 /// adoption or orphaning: the missing supervisor is the point.
 pub const STATUSES: &[&str] = &[
     "created",
+    "launching",
     "running",
     "orphaned",
     "suspended",
@@ -1050,6 +1051,109 @@ pub async fn resolve_key(db: &Db, key: &str) -> Result<Option<(Session, Branch)>
     Ok(latest_for_branch(db, &branch.id)
         .await?
         .map(|session| (session, branch)))
+}
+
+/// Transition a row out of a launch-owned status, fenced on the current
+/// status: `from` is the state the caller owns (`launching` for the deferred
+/// provisioning task and the monitor's settle, `running` for the synchronous
+/// launch path). A row deliberately moved in the meantime keeps its new
+/// state, and a row mid-lifecycle-transition (a suspend or archive that has
+/// begun but not committed) is left to that transition's outcome. Returns
+/// whether the transition happened.
+async fn transition_launch_state(db: &Db, id: &str, from: &str, to: &str) -> Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE sessions
+         SET status = ?, mutation_revision = mutation_revision + 1
+         WHERE id = ? AND status = ? AND lifecycle_transition IS NULL",
+    )
+    .bind(to)
+    .bind(id)
+    .bind(from)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(updated > 0)
+}
+
+/// Promote a deferred launch's row out of `launching` once its runtime is
+/// live. Fenced on the current status, so a row deliberately moved mid-launch
+/// (suspended, errored, done) is never lifted back out from under the
+/// operator. Returns whether the promotion happened.
+pub async fn promote_from_launching(db: &Db, id: &str) -> Result<bool> {
+    transition_launch_state(db, id, "launching", "running").await
+}
+
+/// Settle a launch that failed after its rows existed, in one transaction: the
+/// fenced status flip to `error` and the blocked handoff note land together,
+/// so no observer — the UI, a poll — can catch the error state before the
+/// note that explains it. The fence keeps only a row still in its launch-owned
+/// lifecycle claimable — `launching` while a deferred task provisions it,
+/// `running` on the synchronous path — with no lifecycle transition begun: a
+/// row deliberately moved mid-launch (suspended, errored, done, removed)
+/// keeps the operator's chosen state. Returns whether this call settled.
+pub async fn mark_launch_error(db: &Db, id: &str, branch_id: &str, note: &str) -> Result<bool> {
+    let mut tx = db.begin().await?;
+    let marked = sqlx::query(
+        "UPDATE sessions
+         SET status = 'error', mutation_revision = mutation_revision + 1
+         WHERE id = ? AND status IN ('launching', 'running')
+           AND lifecycle_transition IS NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if marked {
+        weaver_core::tags::set(
+            &mut *tx,
+            branch_id,
+            weaver_core::tags::ATTENTION_KEY,
+            "blocked",
+            note,
+            "loom",
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(marked)
+}
+
+/// Settle a `launching` row whose provisioning task died with the server:
+/// flip it to `error` and stamp the blocked handoff note in one transaction
+/// (see [`mark_launch_error`]). Fenced on `launching` alone: a task that
+/// finished (or an operator action) in the meantime wins.
+pub async fn settle_abandoned_launch(
+    db: &Db,
+    id: &str,
+    branch_id: &str,
+    note: &str,
+) -> Result<bool> {
+    let mut tx = db.begin().await?;
+    let marked = sqlx::query(
+        "UPDATE sessions
+         SET status = 'error', mutation_revision = mutation_revision + 1
+         WHERE id = ? AND status = 'launching'
+           AND lifecycle_transition IS NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if marked {
+        weaver_core::tags::set(
+            &mut *tx,
+            branch_id,
+            weaver_core::tags::ATTENTION_KEY,
+            "blocked",
+            note,
+            "loom",
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(marked)
 }
 
 pub async fn set_status(db: &Db, id: &str, status: &str) -> Result<()> {
@@ -2370,6 +2474,70 @@ mod tests {
         assert!(archived.lifecycle_step.is_none());
         assert!(archived.lifecycle_transition_started_at.is_none());
         assert!(archived.lifecycle_transition_owner_pid.is_none());
+    }
+
+    /// A launch failure must yield to a lifecycle transition that began while
+    /// the provisioning task was still running: `begin_transition` owns the
+    /// row before its status changes, so the window reads `launching` with a
+    /// transition in flight, and flipping it to `error` would stamp a blocked
+    /// tag and error event on a session the operator deliberately moved.
+    #[tokio::test]
+    async fn launch_error_yields_to_a_begun_lifecycle_transition() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let branch = branch_id(&db, "weaver/mid-launch").await;
+        let mut launching = new_session("mid-launch", &branch, None);
+        launching.status = "launching".to_string();
+        insert(&db, &launching).await.unwrap();
+
+        assert!(
+            begin_transition(&db, "mid-launch", "suspending", "Stopping session runtime")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !mark_launch_error(&db, "mid-launch", &branch, "Agent failed to start: boom")
+                .await
+                .unwrap()
+        );
+        let untouched = get(&db, "mid-launch").await.unwrap().unwrap();
+        assert_eq!(untouched.status, "launching");
+        assert_eq!(
+            untouched.lifecycle_transition.as_deref(),
+            Some("suspending")
+        );
+        // The fence suppressed the handoff tag along with the error flip.
+        assert!(
+            weaver_core::tags::get(&db, &branch, weaver_core::tags::ATTENTION_KEY)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Without a transition in flight the same failure records normally —
+        // and the blocked note lands in the same settle as the error status,
+        // never half-visible without it.
+        let branch2 = branch_id(&db, "weaver/failed-launch").await;
+        let mut failed = new_session("failed-launch", &branch2, None);
+        failed.status = "launching".to_string();
+        insert(&db, &failed).await.unwrap();
+        assert!(mark_launch_error(
+            &db,
+            "failed-launch",
+            &branch2,
+            "Agent failed to start: boom"
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            get(&db, "failed-launch").await.unwrap().unwrap().status,
+            "error"
+        );
+        let tag = weaver_core::tags::get(&db, &branch2, weaver_core::tags::ATTENTION_KEY)
+            .await
+            .unwrap()
+            .expect("the error state carries its blocked handoff note");
+        assert_eq!(tag.value, "blocked");
+        assert_eq!(tag.note, "Agent failed to start: boom");
     }
 
     #[tokio::test]

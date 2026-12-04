@@ -182,10 +182,23 @@ async fn launch_run(
                 route_slack_thread(st, slack.as_ref(), &created.branch.id, &source).await;
                 run_view(st, &run.id).await
             } else {
+                // The reservation moved while provisioning ran. Name what the
+                // row actually holds so a rare race is diagnosable from the
+                // response body alone.
+                let current = crate::runs::get(&st.db, &run.id).await;
+                let detail = match current {
+                    Ok(Some(row)) => {
+                        format!(
+                            " (run now '{}' for session '{}')",
+                            row.status, row.session_id
+                        )
+                    }
+                    _ => " (run row is gone)".to_string(),
+                };
                 remove_late_session(st, &created.session.id).await;
-                Err(AppError::conflict(
-                    "automation launch lost its reservation while provisioning",
-                ))
+                Err(AppError::conflict(format!(
+                    "automation launch lost its reservation while provisioning{detail}"
+                )))
             }
         }
         Err(error) => {

@@ -491,6 +491,7 @@ mod tests {
             ))),
             acp: crate::acp::AcpRegistry::new(),
             launch_gate: crate::launch_gate::RepoLaunchGate::default(),
+            live_launches: Default::default(),
         };
         let watch = weaver_core::watch::create(
             &state.db,

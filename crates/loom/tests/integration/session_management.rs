@@ -71,6 +71,7 @@ async fn clearing_launch_attempts_preserves_promoted_and_provisioning_runs() {
         .execute(&ts.state.db)
         .await
         .unwrap();
+    crate::fixtures::wait_until_running(&ts, session["id"].as_str().unwrap()).await;
     let input =
         json!({ "ids": [failed.id, waiting.id, creating.id, promoted.id, failed.id, "missing"] });
     let result = ts
@@ -201,6 +202,7 @@ async fn supervisor_reconciliation_removes_only_unowned_loom_resources() {
         .unwrap();
     let finished_id = finished["id"].as_str().unwrap();
     let finished_term = finished["term_session"].as_str().unwrap();
+    crate::fixtures::wait_until_running(&ts, finished_id).await;
     ts.client
         .post(
             "/api/sessions/update",
@@ -387,6 +389,7 @@ async fn every_recorded_session_state_can_be_archived_and_removed() {
             .await
             .unwrap();
         let id = session["id"].as_str().unwrap();
+        crate::fixtures::wait_until_running(&ts, id).await;
         ts.client
             .post(
                 "/api/sessions/update",
@@ -417,5 +420,135 @@ async fn every_recorded_session_state_can_be_archived_and_removed() {
             .post("/api/sessions/delete", json!({ "session": id }))
             .await
             .unwrap();
+    }
+}
+
+/// A `launching` row whose provisioning task died with the server (or whose
+/// rows predate a restart) is settled as an unrecoverable error by the
+/// monitor once the launching grace passes — there is no runtime to adopt, so
+/// marking it orphaned would only mislead.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abandoned_launch_settles_as_an_error() {
+    let ts = TestServer::start().await;
+    let branch =
+        weaver_core::branch::upsert(&ts.state.db, &ts.cwd(), "weaver/stuck-launch", "main")
+            .await
+            .unwrap();
+    let id = "stuck-launch";
+    loom::session::insert(
+        &ts.state.db,
+        &loom::session::NewSession {
+            id: id.to_string(),
+            branch_id: branch.id.clone(),
+            work_dir: ts.cwd(),
+            term_session: format!("weaver-{id}"),
+            agent_kind: "shell".to_string(),
+            model: String::new(),
+            effort: String::new(),
+            status: "launching".to_string(),
+            github_repo: None,
+            parent_branch_id: None,
+            managed_by: None,
+            created_by: None,
+            protocol: "terminal".to_string(),
+            origin: "user".to_string(),
+            class: "interactive".to_string(),
+            tracking_issue_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    crate::fixtures::age_past_launching_grace(&ts.state.db, id).await;
+
+    // The monitor sweep runs on its 1.5s tick; poll for the settled row.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let view = ts
+            .client
+            .post("/api/sessions/get", json!({ "session": id }))
+            .await
+            .unwrap();
+        if view["status"] == "error" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the abandoned launch was never settled: {}",
+            view["status"]
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The same past-grace row is left alone while its provisioning task is
+/// registered as live in this process: the sweep is crash recovery, and a
+/// launch that is merely slow — a long clone, a slow handshake — must not be
+/// declared dead by its own grace expiring. Once the liveness entry goes, the
+/// row settles normally.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_launch_past_grace_is_not_settled_as_abandoned() {
+    let ts = TestServer::start().await;
+    let branch = weaver_core::branch::upsert(&ts.state.db, &ts.cwd(), "weaver/slow-launch", "main")
+        .await
+        .unwrap();
+    let id = "slow-launch";
+    loom::session::insert(
+        &ts.state.db,
+        &loom::session::NewSession {
+            id: id.to_string(),
+            branch_id: branch.id.clone(),
+            work_dir: ts.cwd(),
+            term_session: format!("weaver-{id}"),
+            agent_kind: "shell".to_string(),
+            model: String::new(),
+            effort: String::new(),
+            status: "launching".to_string(),
+            github_repo: None,
+            parent_branch_id: None,
+            managed_by: None,
+            created_by: None,
+            protocol: "terminal".to_string(),
+            origin: "user".to_string(),
+            class: "interactive".to_string(),
+            tracking_issue_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    crate::fixtures::age_past_launching_grace(&ts.state.db, id).await;
+    ts.state.live_launches.insert(id).await;
+
+    // Several monitor ticks pass without the row being touched.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let view = ts
+        .client
+        .post("/api/sessions/get", json!({ "session": id }))
+        .await
+        .unwrap();
+    assert_eq!(
+        view["status"], "launching",
+        "a live provisioning must not be settled by the sweep"
+    );
+
+    // The entry gone, the sweep recovers the row as before.
+    ts.state.live_launches.remove(id).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let view = ts
+            .client
+            .post("/api/sessions/get", json!({ "session": id }))
+            .await
+            .unwrap();
+        if view["status"] == "error" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the launch was never settled after its task entry went away: {}",
+            view["status"]
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }

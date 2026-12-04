@@ -502,6 +502,8 @@ async fn attach_to_existing_branch() {
         attached_dir.ends_with("/.worktrees/feature-x"),
         "attached worktree should live at .worktrees/feature-x, got {attached_dir}"
     );
+    // The launch returns before the provisioning task builds the worktree.
+    crate::fixtures::wait_until_running(&ts, &attached_id).await;
     assert!(std::path::Path::new(&attached_dir).join(".git").exists());
 
     // A branch that already has a worktree reuses that exact path.

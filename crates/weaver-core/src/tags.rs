@@ -195,15 +195,20 @@ pub fn is_parked_value(value: &str) -> bool {
 /// key)`: a second set for the same key overwrites the value, note, and
 /// attribution and re-stamps `set_at`. The caller is expected to have validated
 /// `value` (see [`is_valid_value`]); clearing is [`clear`], not a set with an
-/// empty value.
-pub async fn set(
-    db: &Db,
+/// empty value. Runs on any SQLite executor, so a caller can stamp it inside
+/// the same transaction as the row state it annotates (a launch failure's
+/// error status and its handoff note must never be observable apart).
+pub async fn set<'e, E>(
+    db: E,
     branch_id: &str,
     key: &str,
     value: &str,
     note: &str,
     set_by: &str,
-) -> Result<()> {
+) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query(
         "INSERT INTO tags (branch_id, key, value, note, set_by, set_at)
          VALUES (?, ?, ?, ?, ?, ?)
