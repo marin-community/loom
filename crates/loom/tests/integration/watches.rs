@@ -41,6 +41,7 @@ async fn engine_state(ts: &TestServer) -> AppState {
         ide: std::sync::Arc::new(loom::ide::IdeManager::new(loom::ide::ide_home())),
         acp: loom::acp::AcpRegistry::new(),
         launch_gate: loom::launch_gate::RepoLaunchGate::default(),
+        live_launches: Default::default(),
     }
 }
 
@@ -57,6 +58,7 @@ async fn make_session(ts: &TestServer, goal: &str) -> (String, String, String) {
     let id = ws["id"].as_str().unwrap().to_string();
     let branch_id = ws["branch"]["id"].as_str().unwrap().to_string();
     let repo_root = ws["branch"]["repo_root"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(ts, &id).await;
     (id, branch_id, repo_root)
 }
 

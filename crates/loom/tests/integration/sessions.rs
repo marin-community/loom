@@ -3,6 +3,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
+use std::time::Duration;
 
 use serde_json::json;
 use serial_test::serial;
@@ -57,6 +58,7 @@ async fn create_lists_and_tears_down() {
     let session = ws["term_session"].as_str().unwrap().to_string();
     let work_dir = ws["work_dir"].as_str().unwrap().to_string();
     let repo_root = ws["branch"]["repo_root"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
 
     assert!(
         std::path::Path::new(&work_dir).join(".git").exists(),
@@ -226,6 +228,280 @@ async fn session_creation_waits_for_the_repository_launch_gate() {
         .unwrap();
 }
 
+/// An interactive launch returns as soon as the session row exists; the
+/// clone/fetch, worktree build, and agent startup finish in the background.
+/// The response may catch either side of that race, so the contract under
+/// test is that the row settles `running` — the request never waits for it.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_launch_returns_before_provisioning_completes() {
+    let ts = TestServer::start().await;
+    let ws = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({ "goal": "deferred launch", "cwd": ts.cwd(), "agent": "shell" }),
+        )
+        .await
+        .unwrap();
+    let status = ws["status"].as_str().unwrap();
+    // The response is built from the rows the request just created, so it
+    // always reports `launching` — the request never waits for provisioning.
+    assert_eq!(status, "launching");
+    let id = ws["id"].as_str().unwrap().to_string();
+    let settled = crate::fixtures::wait_until_settled(&ts, &id).await;
+    assert_eq!(settled["status"], "running");
+    assert!(
+        backend::has_session(ws["term_session"].as_str().unwrap()).await,
+        "the agent supervisor came up with the row"
+    );
+
+    ts.client
+        .post("/api/sessions/delete", json!({ "session": id }))
+        .await
+        .unwrap();
+}
+
+/// A read-only launch preview must not queue behind the resolver permit: a
+/// deferred launch holds it from validation through agent startup, and the
+/// "launch another" flow re-resolves the default profile the moment the
+/// create returns. If the preview waited for the permit, the launch form's
+/// settings would stay blank until the other session's agent is live — the
+/// exact regression this pins.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_preview_resolves_while_provisioning_holds_the_resolver_permit() {
+    let ts = TestServer::start().await;
+    // Stand in for the deferred-launch task's hold: the global resolver
+    // permit is held from validate_launch until the agent has started.
+    let resolver = ts.state.launch_gate.acquire_resolver().await;
+    let preview = ts.client.post(
+        "/api/sessions/launches/resolve",
+        json!({ "selection": { "profile": "default", "overrides": {} } }),
+    );
+    let resolved = tokio::time::timeout(Duration::from_secs(2), preview)
+        .await
+        .expect("a read-only preview resolves without the resolver permit")
+        .unwrap();
+    drop(resolver);
+    assert_eq!(resolved["selection"]["profile"], "default");
+    assert!(
+        !resolved["agent"].as_str().unwrap_or("").is_empty(),
+        "the preview carries the default profile's agent"
+    );
+    assert!(resolved["valid"].as_bool().unwrap());
+}
+
+/// A provisioning failure after the row exists — a base revision that resolves
+/// nowhere — settles the session as a recoverable error with a blocked
+/// handoff note, while the launch request itself still succeeded.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_provisioning_failure_lands_on_the_session_row() {
+    let ts = TestServer::start().await;
+    let ws = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({
+                "goal": "bad base",
+                "cwd": ts.cwd(),
+                "agent": "shell",
+                "base": "no-such-revision-anywhere"
+            }),
+        )
+        .await
+        .unwrap();
+    let id = ws["id"].as_str().unwrap().to_string();
+    let mut settled = crate::fixtures::wait_until_settled(&ts, &id).await;
+    assert_eq!(settled["status"], "error");
+    // The status flip and the blocked-handoff note are two separate writes;
+    // under load the note can trail the settle by a moment, so poll for it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let note = crate::fixtures::branch_tag_note(&settled, "attention");
+        if note.starts_with("Launch failed:") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the failure note should name the provisioning error: {note}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        settled = ts
+            .client
+            .post("/api/sessions/get", json!({ "session": id }))
+            .await
+            .unwrap();
+    }
+    assert!(
+        !std::path::Path::new(ws["work_dir"].as_str().unwrap()).exists(),
+        "a failed fork point leaves no worktree behind"
+    );
+
+    ts.client
+        .post("/api/sessions/delete", json!({ "session": id }))
+        .await
+        .unwrap();
+}
+
+/// A second launch is admitted while the first is still provisioning: the
+/// New Session surface is free the moment the row exists. Both launches share
+/// this repo's launch gate (the first task holds it through agent start), so
+/// the second request may queue briefly behind it — what must not happen is
+/// waiting for the first session to be fully live before the form answers.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_launch_starts_while_the_first_provisions() {
+    let ts = TestServer::start().await;
+    let first = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({ "goal": "first deferred", "cwd": ts.cwd(), "agent": "shell" }),
+        )
+        .await
+        .unwrap();
+    let first_id = first["id"].as_str().unwrap().to_string();
+    // No wait: the second request must be admitted immediately.
+    let second = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({ "goal": "second deferred", "cwd": ts.cwd(), "agent": "shell" }),
+        )
+        .await
+        .unwrap();
+    let second_id = second["id"].as_str().unwrap().to_string();
+    assert_ne!(first_id, second_id);
+    crate::fixtures::wait_until_running(&ts, &first_id).await;
+    crate::fixtures::wait_until_running(&ts, &second_id).await;
+
+    for id in [&first_id, &second_id] {
+        ts.client
+            .post("/api/sessions/delete", json!({ "session": id }))
+            .await
+            .unwrap();
+    }
+}
+
+/// Suspending while the launch is still provisioning wins: whatever the
+/// interleaving, the row settles suspended and no runtime is left behind —
+/// either the suspend tears down a live agent, or provisioning abandons (or
+/// stops the agent it just started) once it notices the row moved.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn suspending_mid_launch_leaves_no_live_runtime() {
+    let ts = TestServer::start().await;
+    let ws = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({ "goal": "suspend during provisioning", "cwd": ts.cwd(), "agent": "shell" }),
+        )
+        .await
+        .unwrap();
+    let id = ws["id"].as_str().unwrap().to_string();
+    let term = ws["term_session"].as_str().unwrap().to_string();
+
+    ts.client
+        .post("/api/sessions/suspend", json!({ "session": id }))
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let view = ts
+            .client
+            .post("/api/sessions/get", json!({ "session": id }))
+            .await
+            .unwrap();
+        let settled = view["status"] == "suspended" && !backend::has_session(&term).await;
+        if settled {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "suspend mid-launch never settled: {} (runtime {})",
+            view["status"],
+            backend::has_session(&term).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Removing the row mid-launch settles the same way: no agent is left running
+/// against a row that no longer exists.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_mid_launch_leaves_no_live_runtime() {
+    let ts = TestServer::start().await;
+    let ws = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({ "goal": "remove during provisioning", "cwd": ts.cwd(), "agent": "shell" }),
+        )
+        .await
+        .unwrap();
+    let id = ws["id"].as_str().unwrap().to_string();
+    let term = ws["term_session"].as_str().unwrap().to_string();
+
+    ts.client
+        .post("/api/sessions/delete", json!({ "session": id }))
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while backend::has_session(&term).await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the removed launch's runtime is still alive"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Whatever the interleaving, deleting a launching session leaves no durable
+/// disk state behind: if provisioning had not created the worktree yet it
+/// abandons before doing so, and if it had, its abandon cleanup removes the
+/// worktree — and the git branch it forked — that no row references anymore.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_mid_launch_leaves_no_worktree_behind() {
+    let ts = TestServer::start().await;
+    let ws = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({ "goal": "remove before the worktree settles", "cwd": ts.cwd(), "agent": "shell" }),
+        )
+        .await
+        .unwrap();
+    let id = ws["id"].as_str().unwrap().to_string();
+    let work_dir = ws["work_dir"].as_str().unwrap().to_string();
+    let branch_name = ws["branch"]["branch"].as_str().unwrap().to_string();
+
+    ts.client
+        .post("/api/sessions/delete", json!({ "session": id }))
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let gone = !std::path::Path::new(&work_dir).exists()
+            && !weaver_core::git::branch_exists(ts.repo_path(), &branch_name).await;
+        if gone {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the removed launch's worktree or branch is still on disk: {work_dir} / {branch_name}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// A real agent launch against a GitHub repository needs either the launching
 /// user's Account PAT or allowlisted App access. Without either, reject before
 /// provisioning anything.
@@ -294,10 +570,16 @@ async fn interactive_session_uses_the_launching_users_account_token() {
 
     let capture = ts.repo_path().join("credential-capture.txt");
     let wrapper = ts.repo_path().join("capture-acp.sh");
+    // Three adapter spawns run this wrapper — the disposable provisioning
+    // handshake, the real session, and the post-launch title-generation
+    // helper — and the first and third carry no session credentials on
+    // purpose. Append every write, then wait for the real session's own
+    // line pair: it is the only spawn whose env carries the launching
+    // user's PAT.
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$LOOM_GITHUB_AUTH_MODE\" \"$GH_TOKEN\" > '{}'\nexec {}\n",
+            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$LOOM_GITHUB_AUTH_MODE\" \"$GH_TOKEN\" >> '{}'\nexec {}\n",
             capture.display(),
             crate::fixtures::fake_acp_agent_cmd(),
         ),
@@ -318,10 +600,20 @@ async fn interactive_session_uses_the_launching_users_account_token() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&capture).unwrap(),
-        "direct\ngithub_pat_test_user\n"
-    );
+    crate::fixtures::wait_until_running(&ts, session["id"].as_str().unwrap()).await;
+    let expected = "direct\ngithub_pat_test_user\n";
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let captured = std::fs::read_to_string(&capture).unwrap_or_default();
+        if captured.contains(expected) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the real adapter never captured the launching user's credential"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     ts.client
         .post(
@@ -869,6 +1161,8 @@ async fn adopt_recreates_killed_session() {
         .unwrap();
     let id = ws["id"].as_str().unwrap().to_string();
     let session = ws["term_session"].as_str().unwrap().to_string();
+    // The launch returns before the agent is up; only kill a live runtime.
+    crate::fixtures::wait_until_running(&ts, &id).await;
 
     backend::kill_session(&session).await.unwrap();
     assert!(
@@ -1544,6 +1838,7 @@ async fn archive_frees_the_branch_for_a_new_session() {
         .unwrap();
     let first_id = first["id"].as_str().unwrap().to_string();
     let branch_ref = first["branch"]["branch"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &first_id).await;
 
     client
         .post("/api/sessions/archive", json!({ "session": first_id }))
@@ -1618,6 +1913,7 @@ async fn issue_hiding_follows_the_branch_current_claim_holder() {
     let auto_id = auto["id"].as_str().unwrap().to_string();
     let branch_ref = auto["branch"]["branch"].as_str().unwrap().to_string();
     let issue = auto["tracking_issue"].as_i64().unwrap();
+    crate::fixtures::wait_until_running(&ts, &auto_id).await;
 
     let on_board = |board: serde_json::Value| {
         board

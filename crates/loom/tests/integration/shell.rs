@@ -125,6 +125,7 @@ async fn session_debug_shells_run_in_worktree_and_are_swept_on_archive() {
         .await
         .unwrap();
     let id = session["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
     let work_dir = session["work_dir"].as_str().unwrap().to_string();
     loom::profile::env_set(&ts.state.db, "default", "SHELL_ENV_SNAPSHOT", "after")
         .await

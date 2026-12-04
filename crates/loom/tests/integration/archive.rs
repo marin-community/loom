@@ -38,6 +38,7 @@ async fn archive_captures_the_conversation_log() {
         .unwrap();
     let id = sess["id"].as_str().unwrap().to_string();
     let work_dir = sess["work_dir"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
 
     // Set the capture sink via the settings API.
     client
@@ -121,6 +122,7 @@ async fn archive_survives_request_disconnect() {
         .await
         .unwrap();
     let child_id = child["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &child_id).await;
 
     // A raw connection lets the test close the transport without waiting for a
     // response, matching a browser navigation or reverse-proxy disconnect.
@@ -205,6 +207,7 @@ async fn archive_keeps_branch_and_history() {
         .await
         .unwrap();
     let arch_id = arch["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &arch_id).await;
     let arch_session = arch["term_session"].as_str().unwrap().to_string();
     let arch_work_dir = arch["work_dir"].as_str().unwrap().to_string();
     assert!(
@@ -368,6 +371,7 @@ async fn branch_key_still_reads_its_archived_session() {
         .await
         .unwrap();
     let session_id = launched["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &session_id).await;
     let branch_id = launched["branch"]["id"].as_str().unwrap().to_string();
     assert_ne!(session_id, branch_id);
 
@@ -425,6 +429,7 @@ async fn the_archive_children_setting_defaults_a_silent_request() {
         .await
         .unwrap();
     let parent_id = parent["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &parent_id).await;
     let child = client
         .post(
             "/api/sessions/launch",
@@ -438,6 +443,7 @@ async fn the_archive_children_setting_defaults_a_silent_request() {
         .await
         .unwrap();
     let child_id = child["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &child_id).await;
 
     let res = client
         .post("/api/sessions/archive", json!({ "session": parent_id }))
@@ -461,6 +467,7 @@ async fn the_archive_children_setting_defaults_a_silent_request() {
         .await
         .unwrap();
     let parent_id = parent["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &parent_id).await;
     let child = client
         .post(
             "/api/sessions/launch",
@@ -474,6 +481,7 @@ async fn the_archive_children_setting_defaults_a_silent_request() {
         .await
         .unwrap();
     let child_id = child["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &child_id).await;
 
     let res = client
         .post(
@@ -517,6 +525,7 @@ async fn automatic_archive_follows_the_setting_and_child_opt_outs() {
         .await
         .unwrap();
     let parent_id = parent["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &parent_id).await;
     let child = client
         .post(
             "/api/sessions/launch",
@@ -530,6 +539,7 @@ async fn automatic_archive_follows_the_setting_and_child_opt_outs() {
         .await
         .unwrap();
     let child_id = child["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &child_id).await;
     let grandchild = client
         .post(
             "/api/sessions/launch",
@@ -543,6 +553,7 @@ async fn automatic_archive_follows_the_setting_and_child_opt_outs() {
         .await
         .unwrap();
     let grandchild_id = grandchild["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &grandchild_id).await;
     client
         .post(
             "/api/sessions/tags/set",
@@ -580,6 +591,7 @@ async fn automatic_archive_follows_the_setting_and_child_opt_outs() {
         .await
         .unwrap();
     let parent_id = parent["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &parent_id).await;
     let child = client
         .post(
             "/api/sessions/launch",
@@ -593,6 +605,7 @@ async fn automatic_archive_follows_the_setting_and_child_opt_outs() {
         .await
         .unwrap();
     let child_id = child["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &child_id).await;
     let (session, branch) = loom::session::with_branch(&ts.state.db, &parent_id)
         .await
         .unwrap()
@@ -625,6 +638,7 @@ async fn archive_with_children_takes_the_delegation_tree_along() {
         .await
         .unwrap();
     let parent_id = parent["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &parent_id).await;
     let child = client
         .post(
             "/api/sessions/launch",
@@ -638,6 +652,7 @@ async fn archive_with_children_takes_the_delegation_tree_along() {
         .await
         .unwrap();
     let child_id = child["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &child_id).await;
     let child_work_dir = child["work_dir"].as_str().unwrap().to_string();
     let grandchild = client
         .post(
@@ -652,6 +667,7 @@ async fn archive_with_children_takes_the_delegation_tree_along() {
         .await
         .unwrap();
     let grandchild_id = grandchild["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &grandchild_id).await;
     let bystander = client
         .post(
             "/api/sessions/launch",
@@ -660,6 +676,7 @@ async fn archive_with_children_takes_the_delegation_tree_along() {
         .await
         .unwrap();
     let bystander_id = bystander["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &bystander_id).await;
 
     let res = client
         .post(
@@ -712,6 +729,7 @@ async fn archive_without_children_leaves_the_delegation_tree_standing() {
         .await
         .unwrap();
     let parent_id = parent["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &parent_id).await;
     let child = client
         .post(
             "/api/sessions/launch",
@@ -725,6 +743,7 @@ async fn archive_without_children_leaves_the_delegation_tree_standing() {
         .await
         .unwrap();
     let child_id = child["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &child_id).await;
 
     let res = client
         .post("/api/sessions/archive", json!({ "session": parent_id }))
@@ -758,6 +777,7 @@ async fn a_done_parents_legacy_child_still_rides_along() {
         .await
         .unwrap();
     let parent_id = parent["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &parent_id).await;
     sqlx::query("UPDATE sessions SET status = 'done' WHERE id = ?")
         .bind(&parent_id)
         .execute(&ts.state.db)
@@ -777,6 +797,7 @@ async fn a_done_parents_legacy_child_still_rides_along() {
         .await
         .unwrap();
     let child_id = child["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &child_id).await;
     let row = loom::session::get(&ts.state.db, &child_id)
         .await
         .unwrap()
@@ -819,6 +840,7 @@ async fn retrying_an_archived_row_leaves_a_replacement_session_alone() {
         .await
         .unwrap();
     let first_id = first["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &first_id).await;
     let branch_ref = first["branch"]["branch"].as_str().unwrap().to_string();
     client
         .post("/api/sessions/archive", json!({ "session": first_id }))
@@ -840,6 +862,7 @@ async fn retrying_an_archived_row_leaves_a_replacement_session_alone() {
         .await
         .unwrap();
     let second_id = second["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &second_id).await;
     let second_work_dir = second["work_dir"].as_str().unwrap().to_string();
     assert_ne!(second_id, first_id);
     assert!(Path::new(&second_work_dir).exists());
@@ -895,6 +918,7 @@ async fn archiving_an_archived_row_is_a_no_op_success() {
         .await
         .unwrap();
     let parent_id = parent["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &parent_id).await;
     let child = client
         .post(
             "/api/sessions/launch",
@@ -908,6 +932,7 @@ async fn archiving_an_archived_row_is_a_no_op_success() {
         .await
         .unwrap();
     let child_id = child["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &child_id).await;
 
     let res = client
         .post(
@@ -953,6 +978,7 @@ async fn rearchiving_an_archived_row_cleans_surviving_leftovers() {
         .unwrap();
     let id = created["id"].as_str().unwrap().to_string();
     let work_dir = created["work_dir"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
 
     let res = client
         .post("/api/sessions/archive", json!({ "session": id }))

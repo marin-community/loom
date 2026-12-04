@@ -94,6 +94,7 @@ async fn register_then_launch_clones_into_managed_store() {
     let id = ws["id"].as_str().unwrap().to_string();
     let work_dir = ws["work_dir"].as_str().unwrap().to_string();
     let repo_root = ws["branch"]["repo_root"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
 
     // The repo root is the managed clone path; the worktree lives under it.
     let managed = loom::repo::repos_dir().join("acme").join("widgets");
@@ -170,6 +171,7 @@ async fn launching_into_an_unregistered_repo_registers_and_clones_it() {
         .unwrap();
     let id = ws["id"].as_str().unwrap().to_string();
     let work_dir = ws["work_dir"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
 
     // It was cloned into the managed store and forked from there.
     assert!(

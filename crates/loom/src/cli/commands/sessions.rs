@@ -633,6 +633,15 @@ pub async fn cmd_launch(a: LaunchArgs) -> Result<()> {
         .await?;
     let id = &ws.id;
     println!("launched session {id}  ({})", ws.branch.name);
+    println!(
+        "  status: {}{}",
+        ws.status,
+        if ws.status == "launching" {
+            "  (provisioning finishes in the background)"
+        } else {
+            ""
+        }
+    );
     println!("  title:  {}", ws.branch.title);
     let g = &ws.branch.goal;
     println!(

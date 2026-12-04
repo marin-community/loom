@@ -113,6 +113,7 @@ async fn hook_event_drives_session_status() {
         trigger: loom::github_trigger::GithubTrigger::production(pool.clone()),
         acp: loom::acp::AcpRegistry::new(),
         launch_gate: loom::launch_gate::RepoLaunchGate::default(),
+        live_launches: Default::default(),
     };
     tokio::spawn(server::serve(state, listener));
 

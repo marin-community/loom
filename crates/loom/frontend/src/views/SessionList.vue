@@ -131,6 +131,7 @@ function viewQuery(next: WorkbenchView, spaceId?: string) {
 }
 
 const SEARCH_STATUSES = new Set<SessionSearchStatus>([
+  'launching',
   'created',
   'running',
   'orphaned',
@@ -1442,6 +1443,7 @@ function scrollSpaces(direction: number) {
         <option value="">Any status</option>
         <option
           v-for="status in [
+            'launching',
             'running',
             'created',
             'orphaned',

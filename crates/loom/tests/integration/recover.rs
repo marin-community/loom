@@ -28,6 +28,7 @@ async fn recover_rebuilds_worktree_and_resumes() {
         .await
         .unwrap();
     let id = sess["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
     let term_session = sess["term_session"].as_str().unwrap().to_string();
     let work_dir = sess["work_dir"].as_str().unwrap().to_string();
     assert!(
@@ -140,6 +141,7 @@ async fn stale_adopt_after_archive_points_to_recovery() {
         .await
         .unwrap();
     let id = sess["id"].as_str().unwrap();
+    crate::fixtures::wait_until_running(&ts, id).await;
 
     client
         .post("/api/sessions/archive", json!({ "session": id }))
@@ -177,6 +179,7 @@ async fn transition_stage_is_visible_in_detail_and_fleet_views() {
         .await
         .unwrap();
     let id = sess["id"].as_str().unwrap();
+    crate::fixtures::wait_until_running(&ts, id).await;
     assert!(
         loom::session::begin_transition(&ts.state.db, id, "archiving", "Removing worktree")
             .await
@@ -236,6 +239,7 @@ async fn recover_repairs_an_archived_row_with_a_live_terminal() {
         .await
         .unwrap();
     let id = sess["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
     let term_session = sess["term_session"].as_str().unwrap().to_string();
 
     // Recreate the historical bad state directly: the row was flipped even
@@ -273,6 +277,7 @@ async fn failed_recovery_rolls_back_to_a_fully_archived_session() {
     let branch = sess["branch"]["branch"].as_str().unwrap().to_string();
     let term_session = sess["term_session"].as_str().unwrap().to_string();
     let work_dir = sess["work_dir"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
 
     client
         .post("/api/sessions/archive", json!({ "session": id }))
@@ -348,6 +353,11 @@ async fn respawn_accepts_same_profile_lifetime_and_rejects_recreate() {
     let recover_id = recoverable["id"].as_str().unwrap();
     let adopt_id = adoptable["id"].as_str().unwrap();
     let adopt_term = adoptable["term_session"].as_str().unwrap();
+    // A deferred launch returns while provisioning still runs; the terminal
+    // kill and adopt below must operate on a settled runtime, or they race
+    // the provisioning task for the same terminal name.
+    crate::fixtures::wait_until_running(&ts, recover_id).await;
+    crate::fixtures::wait_until_running(&ts, adopt_id).await;
     let current = client
         .post("/api/profiles/get", json!({ "name": "respawn-lifetime" }))
         .await
@@ -489,6 +499,7 @@ async fn archive_takes_over_a_transition_whose_owner_is_gone() {
         .unwrap();
     let id = sess["id"].as_str().unwrap().to_string();
     let work_dir = sess["work_dir"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
     plant_abandoned_transition(&ts, &id, "archiving", "Stopping agent").await;
 
     client
@@ -563,6 +574,7 @@ async fn archive_takes_over_a_marker_left_by_a_dropped_operation() {
         .await
         .unwrap();
     let id = sess["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
     assert!(
         loom::session::begin_transition(&ts.state.db, &id, "archiving", "Stopping agent")
             .await
