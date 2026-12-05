@@ -32,10 +32,9 @@ async fn agents_list_merges_builtins_and_custom() {
     let antigravity = find(agents, "antigravity").expect("antigravity is builtin");
     assert_eq!(antigravity["builtin"], true);
     assert_eq!(antigravity["protocol"], "acp");
-    let models = antigravity["models"].as_array().unwrap();
-    for id in ["gemini-4-neon", "gemini-4-carbon"] {
-        assert!(models.iter().any(|model| model["id"] == id));
-    }
+    // Builtins ship no static model lists: the picker renders only what a
+    // catalogue probe stored, and the disabled catalogue leaves it empty.
+    assert!(antigravity["models"].as_array().unwrap().is_empty());
     // The fixture seeds "shell" as a custom agent, so it shows up as non-builtin.
     let shell = find(agents, "shell").expect("fixture seeds a custom shell agent");
     assert_eq!(shell["builtin"], false);
@@ -457,12 +456,13 @@ async fn a_catalogued_model_effort_and_mode_save_and_resolve() {
     assert_eq!(resolved["fast"], "true");
     assert_eq!(resolved["mode"], "plan");
 
-    // A model the catalogue does not list is still rejected.
-    let err = client
+    // A raw model id the catalogue does not list still saves: builtins carry
+    // no static lists and the live session is the authority for typed ids.
+    let saved = client
         .post(
             "/api/profiles/create",
             json!({
-                "name": "unknown-model",
+                "name": "raw-unlisted",
                 "agent_kind": "codex",
                 "model": "gpt-99-imaginary",
                 "protocol": "acp",
@@ -471,11 +471,8 @@ async fn a_catalogued_model_effort_and_mode_save_and_resolve() {
             }),
         )
         .await
-        .expect_err("an unknown model is rejected");
-    assert!(
-        err.to_string().contains("unknown model 'gpt-99-imaginary'"),
-        "unexpected error: {err}"
-    );
+        .unwrap();
+    assert_eq!(saved["model"], "gpt-99-imaginary");
 
     // A posture the harness cannot express is rejected too, rather than saved
     // and then silently ignored by the launch.

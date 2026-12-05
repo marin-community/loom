@@ -282,9 +282,7 @@ pub async fn resolve(
         None if profile.fast.is_empty() => (String::new(), "agent_default"),
         None => (profile.fast.clone(), "profile"),
     };
-    crate::agent::validate_model_of(db, &metadata, &model)
-        .await
-        .map_err(|error| anyhow!(error))?;
+    crate::agent::validate_model(&metadata, &model).map_err(|error| anyhow!(error))?;
     crate::agent::validate_effort(&metadata, &model, &effort).map_err(|error| anyhow!(error))?;
     crate::agent::validate_fast(&fast).map_err(|error| anyhow!(error))?;
 
@@ -318,7 +316,9 @@ pub async fn resolve(
                 bail!(
                     "{} has no '{mode}' mode (accepted: {})",
                     kind.as_str(),
-                    kind.acp_modes().join(", ")
+                    crate::agent::harnesses::for_kind(kind)
+                        .acp_modes()
+                        .join(", ")
                 );
             }
         }
