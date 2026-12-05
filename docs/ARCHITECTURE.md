@@ -67,7 +67,7 @@ and the rule for placing a new module.
 | `crates/loom-policy/src/profile.rs` | named launch policy, including provider-neutral `mcp_access` resolution and the restricted-profile trust boundary |
 | `crates/loom-core/src/launch.rs` | canonical profile-template and override resolution for previews, creates, clones, and handoffs; returns the concrete private launch snapshot plus its transport-safe view |
 | `crates/loom-launch/src/handoff.rs` | provider handoff orchestration: canonical/legacy target resolution, conversation continuity, lifecycle fencing, rollback, and replacement cleanup; depends on runtime/domain owners, never the REST adapter |
-| `crates/loom-launch/src/provision.rs` | ordinary session provisioning: trusted actor attribution, canonical launch resolution, repository/worktree lifecycle, stamped launch snapshots, tracking, recoverable launch-failure surfacing, and title generation; returns only the created `Session` + `Branch` domain facts |
+| `crates/loom-launch/src/provision.rs` | ordinary session provisioning: trusted actor attribution, canonical launch resolution, repository/worktree lifecycle, stamped launch snapshots, tracking, recoverable launch-failure surfacing, and title generation; the synchronous path (automation, `@loom` triggers, warm sessions) returns the created `Session` + `Branch` domain facts, while the interactive path returns them once the rows exist and finishes provisioning in a background task |
 | `crates/loom-ctx/src/scratch.rs` | shared Scratch validation and filesystem storage for launch-time attachments and live route mutations; Axum-free semantic errors keep transport mapping in `web/` |
 | `crates/loom-store/src/session.rs` | `Session` row + sqlx queries |
 | `crates/loom-store/src/channels.rs` | same-id session channels and custom communication contexts: atomic creation, append-only typed messages, per-subject subscriptions/read markers, lifecycle, and runtime-delivery receipts |
@@ -854,6 +854,30 @@ promotes a freshly `launching` session); `session-start` is recorded for the
 primer injection but the launch path owns the initial status, so it drives no
 liveness here. Liveness is all a work hook proves, so that is all the
 orchestrator tracks — it does not infer working/waiting/idle from stillness.
+
+**Deferred launches.** An interactive `sessions.launch` returns as soon as the
+session row exists: the row is created in the `launching` state and a tracked
+server task (`tasks` registry kind `session-launch`) finishes provisioning —
+managed-clone acquire, the builtin-ACP profile handshake, worktree build, and
+agent startup — promoting the row to `running` once the runtime is live. The
+synchronous `provision::create` contract is unchanged for automation runs, the
+`@loom` trigger, and warm sessions. Everything the request half still does
+synchronously is DB-fast validation (drift, capacity, credential posture,
+scratch shape), so those refusals stay on the HTTP response; failures that moved
+behind the row (clone/fetch, an unavailable ACP selector, worktree
+provisioning, agent start) land on the session as the recoverable-error state
+with a blocked handoff note instead. The launch gates stay scoped so one
+provisioning never stalls another: the request releases the global resolver
+gate before queueing on the per-repo gate, and the task re-acquires the
+resolver gate only for its short registry reads (the ACP command builds),
+verifying the accepted revision and failing the launch onto the row on drift.
+The monitor gives a `launching` row a 15-minute grace (a fresh clone can take
+minutes) and then settles it as an error — a launch that died with the server
+has no runtime to adopt, so `orphaned` would only mislead; the sweep skips rows
+whose task is still registered live in the process, so a merely slow
+provisioning is never declared dead by its own grace. A `launching` row
+consumes profile capacity and holds its branch slot like any other active
+session.
 
 An **`acp` session drives the same lifecycle from the protocol's turn boundaries**
 rather than hooks: the acp task calls `monitor::record_acp_lifecycle` at turn

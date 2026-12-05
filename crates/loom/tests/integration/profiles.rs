@@ -871,9 +871,14 @@ async fn automation_subject_without_user_can_launch_and_rotate_session_credentia
         }))
         .send()
         .await
-        .unwrap()
-        .error_for_status()
         .unwrap();
+    if !response.status().is_success() {
+        // Carry the response body into the failure: a 409 here names the
+        // exact conflict, which is otherwise invisible through unwrap().
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        panic!("runs/create returned {status}: {body}");
+    }
     let run: serde_json::Value = response.json().await.unwrap();
     assert_eq!(run["status"], "running", "{run}");
     let session = loom::session::get(&ts.state.db, run["session_id"].as_str().unwrap())

@@ -649,10 +649,9 @@ onUnmounted(() => {
         :document="hasDocument"
         @select="selectTab"
       >
-        <!-- Scratch files ride the tab row's spare right side so the terminal
-             keeps the vertical space the old below-the-terminal strip used to
-             take. Files arrive through the composer's Attach control or drop
-             target; this strip only lists and removes them. -->
+        <!-- Scratch attachments ride the tab row's spare right side (drop a file
+             anywhere on the page) so the terminal keeps the vertical space the
+             old below-the-terminal strip used to take. -->
         <template #right>
           <ScratchPanel :id="props.id" />
         </template>

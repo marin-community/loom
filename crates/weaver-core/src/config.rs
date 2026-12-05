@@ -518,7 +518,17 @@ pub const REGISTRY: &[SettingSpec] = &[
         kind: SettingKind::Enum,
         default: "",
         group: "Workbench",
-        options: &["", "created", "running", "orphaned", "suspended", "done", "error", "archived"],
+        options: &[
+            "",
+            "launching",
+            "created",
+            "running",
+            "orphaned",
+            "suspended",
+            "done",
+            "error",
+            "archived",
+        ],
     },
     SettingSpec {
         key: "workbench.attention_filter",
@@ -548,6 +558,17 @@ pub const REGISTRY: &[SettingSpec] = &[
         default: "manual",
         group: "Workbench",
         options: &["manual", "name", "activity", "created"],
+    },
+    SettingSpec {
+        key: "launch.after",
+        label: "After launch",
+        description: "What the workbench does once a launched session exists: \
+            open its page, return to the screen the launch started from, or \
+            clear the form and keep launching.",
+        kind: SettingKind::Enum,
+        default: "open",
+        group: "Workbench",
+        options: &["open", "back", "another"],
     },
     SettingSpec {
         key: "watch.enabled",

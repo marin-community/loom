@@ -320,6 +320,7 @@ fn provision_error(error: crate::provision::ProvisionError) -> AppError {
             preview.map(|preview| *preview),
             None,
         ),
+        Abandoned(message) => (StatusCode::CONFLICT, message, None, None),
         CredentialRequired(message) => (StatusCode::PRECONDITION_REQUIRED, message, None, None),
         ExternalFailure(message, session_id) => {
             (StatusCode::BAD_GATEWAY, message, None, session_id)

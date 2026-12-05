@@ -415,6 +415,7 @@ pub struct ResumptionCueView {
 }
 
 wire_enum!(SessionSearchStatus {
+    Launching => "launching",
     Created => "created",
     Running => "running",
     Orphaned => "orphaned",

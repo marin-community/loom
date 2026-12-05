@@ -18,6 +18,31 @@ pub use loom_editor::{
     slack_routes, status, terminal, EditorState,
 };
 
+/// The session ids whose deferred provisioning tasks are currently running in
+/// this process. The monitor consults it before settling a past-grace
+/// `launching` row as abandoned: a task that is merely slow — a long clone, a
+/// slow ACP handshake — must not be declared dead by its own grace expiring.
+/// Process-local by design: a restart empties it, which is exactly when rows
+/// really do get stranded.
+#[derive(Clone, Default)]
+pub struct LiveLaunches {
+    inner: std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+impl LiveLaunches {
+    pub async fn insert(&self, session_id: &str) {
+        self.inner.lock().await.insert(session_id.to_string());
+    }
+
+    pub async fn remove(&self, session_id: &str) {
+        self.inner.lock().await.remove(session_id);
+    }
+
+    pub async fn contains(&self, session_id: &str) -> bool {
+        self.inner.lock().await.contains(session_id)
+    }
+}
+
 /// Shared process state consumed by runtime services and the REST adapter.
 #[derive(Clone)]
 pub struct AppState {
@@ -26,6 +51,7 @@ pub struct AppState {
     pub trigger: std::sync::Arc<github_trigger::GithubTrigger>,
     pub acp: acp::AcpRegistry,
     pub launch_gate: launch_gate::RepoLaunchGate,
+    pub live_launches: LiveLaunches,
 }
 
 impl AppState {
