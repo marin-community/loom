@@ -45,7 +45,10 @@ pub async fn import_opencode_credentials(db: &Db, configured: Option<&str>) {
     if configured.trim().is_empty() {
         return;
     }
-    if !crate::agent::is_opencode_available().await {
+    if !crate::harnesses::for_kind(crate::agent_kind::BuiltinAgentKind::OpenCode)
+        .available()
+        .await
+    {
         tracing::warn!(
             "{CREDENTIALS_ENV} is set but the opencode CLI is not installed; \
              credentials not imported"

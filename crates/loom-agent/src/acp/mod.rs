@@ -48,7 +48,8 @@
 //! ends), so a replay after a loom restart re-ingests without duplicating.
 
 mod images;
-pub(crate) mod probe;
+pub mod probe;
+pub(crate) mod relay;
 mod wire;
 
 use std::collections::{HashMap, HashSet};
@@ -60,8 +61,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tapestry::RelayEvent;
+use std::future::Future;
+use std::pin::Pin;
 use tokio::sync::{broadcast, mpsc, oneshot};
+
+use agent_client_protocol::v1::{ConnectionTo, Dispatch, Responder, ResponseRouter};
+use agent_client_protocol::UntypedMessage;
 
 use crate::chat::{self, kind, ChatBlockView, PermissionAuthor};
 use crate::db::{now_iso, Db};
@@ -70,8 +75,8 @@ use crate::Ctx;
 use weaver_api::{AcpCost, AcpUsage};
 use weaver_core::tags;
 use wire::{
-    method, Incoming, IncomingKind, PermissionOption, RequestPermissionParams, SessionNotification,
-    SessionUpdate, ToolCall, ToolCallContent, ToolCallLocation,
+    method, PermissionOption, RequestPermissionParams, SessionNotification, SessionUpdate,
+    ToolCall, ToolCallContent, ToolCallLocation,
 };
 
 /// Persisting the relay cursor on every streaming delta would turn a restart
@@ -99,16 +104,15 @@ const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const GOAL_TURN_GRACE: Duration = crate::conversation_inbox::NORMAL_INTERRUPT_DELAY;
 
 /// Whether an adapter's setup error is the transient "not ready yet" class.
-fn retryable_setup_error(error: &Value) -> bool {
-    let text = error.to_string();
-    text.contains("ServiceUnavailableError")
-        || text.contains("Location plugins did not finish activating")
-}
-
-fn retryable_setup_error_anyhow(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}");
-    text.contains("ServiceUnavailableError")
-        || text.contains("Location plugins did not finish activating")
+/// A builtin consults its harness descriptor; a custom adapter command may
+/// still be the claude adapter under an operator's name, so its setup-error
+/// class applies as the fallback.
+fn retryable_setup_error(harness: &str, error_text: &str) -> bool {
+    match crate::harnesses::for_kind_str(harness) {
+        Some(harness) => harness.retryable_setup_error(error_text),
+        None => crate::harnesses::for_kind(crate::agent_kind::BuiltinAgentKind::Claude)
+            .retryable_setup_error(error_text),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -292,7 +296,11 @@ pub async fn validate_launch(
 
     let operation = async {
         let stream = crate::backend::subscribe_relay(&relay_name, 0).await?;
-        AcpPromptClient::new(stream).validate(&launch).await
+        run_transient(stream, |cx, _output| {
+            let launch = launch.clone();
+            async move { validate_session(&cx, &launch).await }
+        })
+        .await
     };
     let result = match tokio::time::timeout(timeout, operation).await {
         Ok(result) => result,
@@ -348,9 +356,12 @@ pub async fn prompt_once(
 
     let operation = async {
         let stream = crate::backend::subscribe_relay(&relay_name, 0).await?;
-        AcpPromptClient::new(stream)
-            .run(&launch, prompt, model, effort)
-            .await
+        run_transient(stream, |cx, output| {
+            let launch = launch.clone();
+            let prompt = prompt.to_string();
+            async move { run_prompt(&cx, &launch, &prompt, model, effort, output).await }
+        })
+        .await
     };
     let result = match tokio::time::timeout(timeout, operation).await {
         Ok(result) => result,
@@ -369,14 +380,6 @@ pub async fn prompt_once(
     }
 }
 
-struct AcpPromptClient {
-    stream: tapestry::RelayStream,
-    next_id: u64,
-    session_id: String,
-    output: String,
-    output_oversized: bool,
-}
-
 fn validate_mcp_capabilities(
     launch: &AcpLaunch,
     capabilities: &wire::AgentCapabilities,
@@ -391,277 +394,394 @@ fn validate_mcp_capabilities(
     Ok(())
 }
 
-impl AcpPromptClient {
-    fn new(stream: tapestry::RelayStream) -> Self {
-        Self {
-            stream,
-            next_id: 0,
-            session_id: String::new(),
-            output: String::new(),
-            output_oversized: false,
-        }
-    }
+/// Agent prose a one-shot prompt has collected so far, filled by the
+/// connection's dispatch handler and read once the prompt settles.
+#[derive(Default)]
+struct TransientOutput {
+    text: String,
+    oversized: bool,
+}
 
-    async fn open_new_session(&mut self, launch: &AcpLaunch) -> Result<wire::NewSessionResult> {
-        let initialized = self
-            .request(method::INITIALIZE, wire::initialize_params(&launch.harness))
-            .await?;
-        let initialized: wire::InitializeResult =
-            serde_json::from_value(initialized).context("invalid ACP initialize response")?;
-        validate_mcp_capabilities(launch, &initialized.agent_capabilities)?;
-        let (cwd, meta) = match &launch.new_or_load {
-            NewOrLoad::New { cwd, meta } => (cwd, meta.as_ref()),
-            NewOrLoad::Load { .. } => bail!("transient ACP operation requires a fresh session"),
-        };
-        let opened = self
-            .request(
-                method::SESSION_NEW,
-                wire::new_session_params(
-                    &cwd.to_string_lossy(),
-                    &launch.mcp_servers,
-                    &launch.additional_directories,
-                    meta,
-                ),
-            )
-            .await?;
-        let opened: wire::NewSessionResult =
-            serde_json::from_value(opened).context("invalid ACP session/new response")?;
-        self.session_id.clone_from(&opened.session_id);
-        Ok(opened)
-    }
-
-    async fn validate(mut self, launch: &AcpLaunch) -> Result<()> {
-        let opened = self.open_new_session(launch).await?;
-        let mut options = opened.config_options.unwrap_or_default();
-
-        // `validate` only runs for a fresh session (asserted above).
-        for (kind, desired) in launch_config_steps(launch) {
-            let Some(selector) = launch_selector(kind) else {
-                continue;
-            };
-            let Some(desired) = launch_config_value(launch, &options, selector, desired) else {
-                continue;
-            };
-            let Some(matched) = crate::catalog::selectors::find(&options, selector) else {
-                // Some adapters apply launch selectors out of band and do not
-                // advertise a matching ACP control. session/new is authoritative
-                // for those runtimes, just as it is during the durable handshake.
-                continue;
-            };
-            if matched.current.as_deref() == Some(desired.as_str()) {
-                continue;
-            }
-            let Some(raw) = crate::catalog::selectors::raw_value(&options, selector, &desired)
-            else {
-                bail!(
-                    "launch {kind} '{desired}' is not an available value{}",
-                    advertised_suffix(&options, &matched.id, kind)
-                );
-            };
-            options = self
-                .set_config_option(&matched.id, raw)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to select launch {kind} '{desired}'{}",
-                        advertised_suffix(&options, &matched.id, kind)
-                    )
-                })?;
-        }
-
-        let available = opened
-            .modes
-            .as_ref()
-            .map(|modes| mode_ids(&modes.available_modes))
-            .unwrap_or_default();
-        if let Some(mode) = advertised_launch_mode(launch, &available) {
-            if !available.is_empty() && !available.iter().any(|candidate| candidate == mode) {
-                bail!(
-                    "launch mode '{mode}' is not available (available modes: {})",
-                    available.join(", ")
-                );
-            }
-            self.request(
-                method::SESSION_SET_MODE,
-                wire::set_mode_params(&self.session_id, mode),
-            )
-            .await
-            .with_context(|| format!("failed to select launch mode '{mode}'"))?;
-        }
-        Ok(())
-    }
-
-    async fn run(
-        mut self,
-        launch: &AcpLaunch,
-        prompt: &str,
-        model: AcpPromptModel<'_>,
-        effort: AcpPromptEffort<'_>,
-    ) -> Result<Option<AcpPromptOutput>> {
-        let opened = self.open_new_session(launch).await?;
-        let mut options = opened.config_options.unwrap_or_default();
-
-        let model = match model {
-            AcpPromptModel::Default => crate::catalog::selectors::current_model(&options),
-            AcpPromptModel::Exact(value) => {
-                let Some((model_config, model)) =
-                    preferred_config_value(&options, "model", &[value], false)
-                else {
-                    return Ok(None);
-                };
-                options = self
-                    .set_config_option(&model_config, Value::String(model.clone()))
-                    .await?;
-                Some(model)
-            }
-            AcpPromptModel::FirstContaining(preferences) => {
-                let Some((model_config, model)) =
-                    preferred_config_value(&options, "model", preferences, true)
-                else {
-                    return Ok(None);
-                };
-                options = self
-                    .set_config_option(&model_config, Value::String(model.clone()))
-                    .await?;
-                Some(model)
-            }
-        };
-        match effort {
-            AcpPromptEffort::Default => {}
-            AcpPromptEffort::Exact(value) => {
-                let Some((effort_config, effort)) =
-                    preferred_config_value(&options, "effort", &[value], false)
-                else {
-                    return Ok(None);
-                };
-                self.set_config_option(&effort_config, Value::String(effort))
-                    .await?;
-            }
-            AcpPromptEffort::Prefer(value) => {
-                if let Some((effort_config, effort)) =
-                    preferred_config_value(&options, "effort", &[value], false)
-                {
-                    self.set_config_option(&effort_config, Value::String(effort))
-                        .await?;
-                }
-            }
-        }
-        if let Some(mode) = opened
-            .modes
-            .as_ref()
-            .and_then(|modes| preferred_mode(&modes.available_modes))
-        {
-            self.request(
-                method::SESSION_SET_MODE,
-                wire::set_mode_params(&self.session_id, &mode),
-            )
-            .await?;
-        } else if let Some((mode_config, mode)) =
-            preferred_config_value(&options, "mode", &["plan", "read-only"], false)
-        {
-            self.set_config_option(&mode_config, Value::String(mode))
-                .await?;
-        }
-
-        self.output.clear();
-        self.output_oversized = false;
-        let result = self
-            .request(
-                method::SESSION_PROMPT,
-                wire::prompt_params(&self.session_id, prompt, &[]),
-            )
-            .await?;
-        let result: wire::PromptResult =
-            serde_json::from_value(result).context("invalid ACP session/prompt response")?;
-        if result.stop_reason == "cancelled" || self.output_oversized {
-            return Ok(None);
-        }
-        let text = self.output.trim();
-        if text.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(AcpPromptOutput {
-            text: text.to_string(),
-            model,
-        }))
-    }
-
-    async fn set_config_option(&mut self, id: &str, value: Value) -> Result<Vec<Value>> {
-        let result = self
-            .request(
-                method::SESSION_SET_CONFIG_OPTION,
-                wire::set_config_option_params(&self.session_id, id, value),
-            )
-            .await?;
-        let result: wire::SetConfigOptionResult = serde_json::from_value(result)
-            .context("invalid ACP session/set_config_option response")?;
-        Ok(result.config_options)
-    }
-
-    async fn request(&mut self, method_name: &str, params: Value) -> Result<Value> {
-        self.next_id += 1;
-        let request_id = self.next_id;
-        self.stream
-            .write(&wire::request_line(request_id, method_name, params))
-            .await?;
-        loop {
-            match self.stream.recv().await {
-                Some(RelayEvent::Frame { seq, payload }) => {
-                    let incoming: Incoming = serde_json::from_slice(&payload)
-                        .context("invalid JSON-RPC frame from ACP prompt adapter")?;
-                    if incoming.kind() == IncomingKind::Response
-                        && incoming.id.as_ref().and_then(Value::as_u64) == Some(request_id)
-                    {
-                        self.stream.ack(seq).await?;
-                        if let Some(error) = incoming.error {
-                            bail!("ACP {method_name} failed: {error}");
-                        }
-                        return incoming
-                            .result
-                            .ok_or_else(|| anyhow!("ACP {method_name} returned no result"));
-                    }
-                    self.handle_incoming(incoming).await?;
-                    self.stream.ack(seq).await?;
-                }
-                Some(RelayEvent::Exit { status }) => {
-                    bail!("ACP prompt adapter exited with status {status:?}")
-                }
-                None => bail!("ACP prompt relay closed"),
-            }
-        }
-    }
-
-    async fn handle_incoming(&mut self, incoming: Incoming) -> Result<()> {
-        match incoming.kind() {
-            IncomingKind::Notification
-                if incoming.method.as_deref() == Some(method::SESSION_UPDATE) =>
-            {
-                let notification: SessionNotification =
-                    serde_json::from_value(incoming.params.unwrap_or(Value::Null))?;
-                if let SessionUpdate::AgentMessageChunk { content } = notification.update {
-                    if let Some(text) = content.text() {
-                        if self.output.len() + text.len() <= ONE_SHOT_OUTPUT_MAX_BYTES {
-                            self.output.push_str(text);
+/// One transient relay session driven through the `agent-client-protocol`
+/// crate: [`relay::bridge`] maps the relay onto the crate's line transport,
+/// and the dispatch handler cancels permission requests, names other agent
+/// requests unsupported, and collects agent prose into the shared output.
+///
+/// Frames are acked as their handler completes: a transient session never
+/// re-attaches, so there is no journal to hold acks back for.
+async fn run_transient<T, F, Fut>(stream: tapestry::RelayStream, body: F) -> Result<T>
+where
+    F: FnOnce(ConnectionTo<agent_client_protocol::Agent>, Arc<Mutex<TransientOutput>>) -> Fut,
+    Fut: Future<Output = Result<T>> + Send,
+    T: Send,
+{
+    let (bridge, transport, driver) = relay::bridge(stream);
+    let seqs = bridge.seqs.clone();
+    let output = Arc::new(Mutex::new(TransientOutput::default()));
+    let handler_output = output.clone();
+    weaver_core::spawn_boxed(Box::pin(driver.run()));
+    let (result_tx, result_rx) = oneshot::channel::<Result<T>>();
+    let connected = agent_client_protocol::Client
+        .v1()
+        .name("loom")
+        .on_receive_dispatch(
+            async move |dispatch: Dispatch<UntypedMessage, UntypedMessage>, _cx| {
+                let outcome: Result<(), agent_client_protocol::Error> = match dispatch {
+                    Dispatch::Request(request, responder) => {
+                        // A transient prompt surfaces permission requests to
+                        // nobody: cancel rather than reply with a shapeless
+                        // empty result, and name any other request
+                        // unsupported. The payload rides wire's pinned
+                        // nested shape: a strict adapter deserializes the
+                        // response as RequestPermissionResponse.
+                        if request.method == method::SESSION_REQUEST_PERMISSION {
+                            responder.respond(wire::permission_cancelled())
                         } else {
-                            self.output_oversized = true;
+                            responder.respond_with_error(
+                                agent_client_protocol::Error::method_not_found(),
+                            )
                         }
                     }
+                    Dispatch::Notification(notification) => {
+                        collect_agent_text(&handler_output, notification);
+                        Ok(())
+                    }
+                    Dispatch::Response(result, router) => router.route_with_result(result),
+                };
+                if let Some(seq) = seqs.pop() {
+                    let _ = bridge.ack(seq);
                 }
+                outcome
+            },
+            agent_client_protocol::on_receive_dispatch!(),
+        )
+        .connect_with(transport, move |cx| {
+            let run = body(cx, output);
+            async move {
+                // The body's own error carries the anyhow context chain the
+                // caller reports; hand it out intact and let the connection
+                // wind down cleanly rather than routing it through the
+                // transport error type, which flattens it.
+                let _ = result_tx.send(run.await);
+                Ok::<(), agent_client_protocol::Error>(())
             }
-            IncomingKind::Request
-                if incoming.method.as_deref() == Some(method::SESSION_REQUEST_PERMISSION) =>
-            {
-                let id = incoming
-                    .id
-                    .ok_or_else(|| anyhow!("ACP permission request had no id"))?;
-                self.stream
-                    .write(&wire::response_line(&id, wire::permission_cancelled()))
-                    .await?;
-            }
-            _ => {}
-        }
-        Ok(())
+        })
+        .await;
+    match result_rx.await {
+        Ok(result) => result,
+        // The channel only drops without a result when the connection died
+        // before the body finished; surface the transport-level cause.
+        Err(_) => match connected {
+            Err(error) => Err(anyhow!("transient ACP session failed: {error}")),
+            Ok(()) => Err(anyhow!("transient ACP session ended before it finished")),
+        },
     }
+}
+
+/// Append one `session/update` notification's agent prose to the output.
+fn collect_agent_text(
+    output: &Mutex<TransientOutput>,
+    notification: agent_client_protocol::UntypedMessage,
+) {
+    if notification.method != method::SESSION_UPDATE {
+        return;
+    }
+    let Ok(update) =
+        serde_json::from_value::<wire::SessionNotification>(notification.params.clone())
+    else {
+        return;
+    };
+    if let wire::SessionUpdate::AgentMessageChunk { content } = update.update {
+        let Some(text) = content.text() else {
+            return;
+        };
+        let mut output = output.lock().unwrap();
+        if output.text.len() + text.len() <= ONE_SHOT_OUTPUT_MAX_BYTES {
+            output.text.push_str(text);
+        } else {
+            output.oversized = true;
+        }
+    }
+}
+
+/// Send one request and await its response. `timeout` bounds the wait; `None`
+/// defers to the caller's overall budget.
+async fn acp_request(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    method_name: &str,
+    params: Value,
+    timeout: Option<Duration>,
+) -> Result<Value> {
+    let sent = cx
+        .send_request::<UntypedMessage>(UntypedMessage::new(method_name, params)?)
+        .block_task();
+    let result = match timeout {
+        Some(timeout) => match tokio::time::timeout(timeout, sent).await {
+            Ok(result) => result,
+            Err(_) => bail!("timed out waiting for ACP {method_name} after {timeout:?}"),
+        },
+        None => sent.await,
+    };
+    result.with_context(|| format!("ACP {method_name} failed"))
+}
+
+/// Initialize the adapter and open a fresh session. `validate` only runs for a
+/// fresh session (asserted by its callers).
+async fn open_new_session(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    launch: &AcpLaunch,
+) -> Result<wire::NewSessionResult> {
+    let initialized = acp_request(
+        cx,
+        method::INITIALIZE,
+        wire::initialize_params(&launch.harness),
+        Some(launch.setup_timeout),
+    )
+    .await?;
+    let initialized: wire::InitializeResult =
+        serde_json::from_value(initialized).context("invalid ACP initialize response")?;
+    validate_mcp_capabilities(launch, &initialized.agent_capabilities)?;
+    let (cwd, meta) = match &launch.new_or_load {
+        NewOrLoad::New { cwd, meta } => (cwd, meta.as_ref()),
+        NewOrLoad::Load { .. } => bail!("transient ACP operation requires a fresh session"),
+    };
+    let opened = acp_request(
+        cx,
+        method::SESSION_NEW,
+        wire::new_session_params(
+            &cwd.to_string_lossy(),
+            &launch.mcp_servers,
+            &launch.additional_directories,
+            meta,
+        ),
+        Some(launch.setup_timeout),
+    )
+    .await?;
+    let opened: wire::NewSessionResult =
+        serde_json::from_value(opened).context("invalid ACP session/new response")?;
+    Ok(opened)
+}
+
+async fn set_config_option(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    session_id: &str,
+    id: &str,
+    raw: Value,
+    timeout: Duration,
+) -> Result<Vec<Value>> {
+    let result = acp_request(
+        cx,
+        method::SESSION_SET_CONFIG_OPTION,
+        wire::set_config_option_params(session_id, id, raw),
+        Some(timeout),
+    )
+    .await?;
+    let result: wire::SetConfigOptionResult =
+        serde_json::from_value(result).context("invalid ACP session/set_config_option response")?;
+    Ok(result.config_options)
+}
+
+/// Validate a launch's model/effort/mode selectors against the real adapter
+/// handshake, since entitlements aren't reliably known from static metadata.
+async fn validate_session(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    launch: &AcpLaunch,
+) -> Result<()> {
+    let opened = open_new_session(cx, launch).await?;
+    let mut options = opened.config_options.unwrap_or_default();
+    let session_id = opened.session_id.clone();
+
+    for (kind, desired) in launch_config_steps(launch) {
+        let Some(selector) = launch_selector(kind) else {
+            continue;
+        };
+        let Some(desired) = launch_config_value(launch, &options, selector, desired) else {
+            continue;
+        };
+        let Some(matched) = crate::catalog::selectors::find(&options, selector) else {
+            // Some adapters apply launch selectors out of band and do not
+            // advertise a matching ACP control. session/new is authoritative
+            // for those runtimes, just as it is during the durable handshake.
+            continue;
+        };
+        if matched.current.as_deref() == Some(desired.as_str()) {
+            continue;
+        }
+        let Some(raw) = crate::catalog::selectors::raw_value(&options, selector, &desired) else {
+            bail!(
+                "launch {kind} '{desired}' is not an available value{}",
+                advertised_suffix(&options, &matched.id, kind)
+            );
+        };
+        options = set_config_option(cx, &session_id, &matched.id, raw, launch.setup_timeout)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to select launch {kind} '{desired}'{}",
+                    advertised_suffix(&options, &matched.id, kind)
+                )
+            })?;
+    }
+
+    let available = opened
+        .modes
+        .as_ref()
+        .map(|modes| mode_ids(&modes.available_modes))
+        .unwrap_or_default();
+    if let Some(mode) = advertised_launch_mode(launch, &available) {
+        if !available.is_empty() && !available.iter().any(|candidate| candidate == mode) {
+            bail!(
+                "launch mode '{mode}' is not available (available modes: {})",
+                available.join(", ")
+            );
+        }
+        acp_request(
+            cx,
+            method::SESSION_SET_MODE,
+            wire::set_mode_params(&session_id, mode),
+            Some(launch.setup_timeout),
+        )
+        .await
+        .with_context(|| format!("failed to select launch mode '{mode}'"))?;
+    }
+    Ok(())
+}
+
+/// Run one isolated prompt to completion. Model and effort are selected
+/// through the adapter's live `configOptions`, never a provider CLI.
+async fn run_prompt(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    launch: &AcpLaunch,
+    prompt: &str,
+    model: AcpPromptModel<'_>,
+    effort: AcpPromptEffort<'_>,
+    output: Arc<Mutex<TransientOutput>>,
+) -> Result<Option<AcpPromptOutput>> {
+    let opened = open_new_session(cx, launch).await?;
+    let session_id = opened.session_id.clone();
+    let mut options = opened.config_options.unwrap_or_default();
+
+    let model = match model {
+        AcpPromptModel::Default => crate::catalog::selectors::current_model(&options),
+        AcpPromptModel::Exact(value) => {
+            let Some((model_config, model)) =
+                preferred_config_value(&options, "model", &[value], false)
+            else {
+                return Ok(None);
+            };
+            options = set_config_option(
+                cx,
+                &session_id,
+                &model_config,
+                Value::String(model.clone()),
+                launch.setup_timeout,
+            )
+            .await?;
+            Some(model)
+        }
+        AcpPromptModel::FirstContaining(preferences) => {
+            let Some((model_config, model)) =
+                preferred_config_value(&options, "model", preferences, true)
+            else {
+                return Ok(None);
+            };
+            options = set_config_option(
+                cx,
+                &session_id,
+                &model_config,
+                Value::String(model.clone()),
+                launch.setup_timeout,
+            )
+            .await?;
+            Some(model)
+        }
+    };
+    match effort {
+        AcpPromptEffort::Default => {}
+        AcpPromptEffort::Exact(value) => {
+            let Some((effort_config, effort)) =
+                preferred_config_value(&options, "effort", &[value], false)
+            else {
+                return Ok(None);
+            };
+            set_config_option(
+                cx,
+                &session_id,
+                &effort_config,
+                Value::String(effort),
+                launch.setup_timeout,
+            )
+            .await?;
+        }
+        AcpPromptEffort::Prefer(value) => {
+            if let Some((effort_config, effort)) =
+                preferred_config_value(&options, "effort", &[value], false)
+            {
+                set_config_option(
+                    cx,
+                    &session_id,
+                    &effort_config,
+                    Value::String(effort),
+                    launch.setup_timeout,
+                )
+                .await?;
+            }
+        }
+    }
+    if let Some(mode) = opened
+        .modes
+        .as_ref()
+        .and_then(|modes| preferred_mode(&modes.available_modes))
+    {
+        acp_request(
+            cx,
+            method::SESSION_SET_MODE,
+            wire::set_mode_params(&session_id, &mode),
+            Some(launch.setup_timeout),
+        )
+        .await?;
+    } else if let Some((mode_config, mode)) =
+        preferred_config_value(&options, "mode", &["plan", "read-only"], false)
+    {
+        set_config_option(
+            cx,
+            &session_id,
+            &mode_config,
+            Value::String(mode),
+            launch.setup_timeout,
+        )
+        .await?;
+    }
+
+    {
+        let mut buffer = output.lock().unwrap();
+        buffer.text.clear();
+        buffer.oversized = false;
+    }
+    let result = acp_request(
+        cx,
+        method::SESSION_PROMPT,
+        wire::prompt_params(&session_id, prompt, &[]),
+        None,
+    )
+    .await?;
+    let result: wire::PromptResult =
+        serde_json::from_value(result).context("invalid ACP session/prompt response")?;
+    let (text, oversized) = {
+        let buffer = output.lock().unwrap();
+        (buffer.text.clone(), buffer.oversized)
+    };
+    if result.stop_reason == "cancelled" || oversized {
+        return Ok(None);
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(AcpPromptOutput {
+        text: text.to_string(),
+        model,
+    }))
 }
 
 /// The parenthetical the launch error uses when the adapter listed choices.
@@ -725,64 +845,28 @@ fn launch_config_value(
     selector: crate::catalog::selectors::Selector,
     desired: String,
 ) -> Option<String> {
-    use crate::catalog::selectors::{self, Selector};
-
-    if launch.harness != "antigravity" {
-        return Some(desired);
+    match crate::harnesses::for_kind_str(&launch.harness) {
+        Some(harness) => harness.launch_config_value(
+            launch.initial_model.as_deref(),
+            launch.initial_effort.as_deref(),
+            selector,
+            &desired,
+            options,
+        ),
+        // A custom adapter takes launch selectors as written.
+        None => Some(desired),
     }
-    if selector == Selector::Model {
-        // Some accounts expose a separate thinking selector and others name
-        // each thinking level in the model id.
-        let models = selectors::model_choices(options);
-        if !models.iter().any(|model| model.id == desired) {
-            for level in ["high", "medium", "low", "xhigh", "max"] {
-                if launch
-                    .initial_effort
-                    .as_deref()
-                    .is_some_and(|effort| effort != level)
-                {
-                    continue;
-                }
-                let combined = format!("{desired}-{level}");
-                if models.iter().any(|model| model.id == combined) {
-                    return Some(combined);
-                }
-            }
-        }
-    }
-    if selector == Selector::Effort {
-        if let Some(model) = &launch.initial_model {
-            if selectors::current_model(options)
-                .as_deref()
-                .and_then(|current| current.strip_prefix(model))
-                .and_then(|suffix| suffix.strip_prefix('-'))
-                == Some(desired.as_str())
-            {
-                return None;
-            }
-        }
-        if desired == "xhigh" {
-            let efforts = selectors::normalize(options).effort;
-            if !efforts.iter().any(|effort| effort.id == "xhigh")
-                && efforts.iter().any(|effort| effort.id == "extra")
-            {
-                return Some("extra".to_string());
-            }
-        }
-    }
-    Some(desired)
 }
 
 fn advertised_launch_mode<'a>(launch: &'a AcpLaunch, available: &[String]) -> Option<&'a str> {
-    let mode = launch.mode.as_deref()?.trim();
-    if launch.harness == "antigravity"
-        && mode == "auto"
-        && !available.iter().any(|mode| mode == "auto")
-        && available.iter().any(|mode| mode == "default")
-    {
-        return Some("default");
+    match crate::harnesses::for_kind_str(&launch.harness) {
+        Some(harness) => harness.advertised_launch_mode(launch.mode.as_deref()?, available),
+        // A custom adapter's mode namespace is its own: pass the id through.
+        None => {
+            let mode = launch.mode.as_deref()?.trim();
+            (!mode.is_empty()).then_some(mode)
+        }
     }
-    (!mode.is_empty()).then_some(mode)
 }
 
 fn mode_ids(modes: &[Value]) -> Vec<String> {
@@ -852,6 +936,84 @@ pub struct PromptAck {
     pub queued: bool,
     pub turn: Option<i64>,
 }
+
+// ---------------------------------------------------------------------------
+// Connection frames
+//
+// The crate's event loop dispatches every incoming message through one
+// handler; that handler forwards each one to the task over the frames channel
+// and waits for the task's `done` signal, so the task still processes frames
+// strictly one at a time — the same serial ordering the relay-pump loop had.
+// ---------------------------------------------------------------------------
+
+/// One accepted message, waiting for the task to process it.
+struct Frame {
+    seq: u64,
+    message: FrameMessage,
+    done: oneshot::Sender<()>,
+}
+
+enum FrameMessage {
+    /// An agent→client request. Only permission requests reach the task;
+    /// anything else is answered `method not found` in the handler.
+    Request {
+        id: Value,
+        params: Value,
+        responder: Responder<Value>,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    /// A response to one of this connection's requests, or — replayed from a
+    /// previous process — to a request the bridge diverted. A live response
+    /// carries the router that wakes its awaiter; the raw result keeps the
+    /// peer's error verbatim (harnesses classify setup failures by markers
+    /// in its `data`).
+    Response {
+        id: Value,
+        raw: Result<Value, agent_client_protocol::Error>,
+        router: Option<ResponseRouter<Value>>,
+    },
+    /// The bridge's end-of-stream sentinel: the last frame the pipeline can
+    /// deliver. Reaching it proves every preceding frame's journal handling
+    /// completed, so the task may end itself without losing trailing frames.
+    Ended,
+}
+
+/// A response held until its turn settles (steering/queueing deferrals). Its
+/// awaiter was already routed by the time it is deferred, so only the
+/// result/error pair travels.
+#[derive(Clone)]
+struct DeferredResponse {
+    result: Option<Value>,
+    error: Option<Value>,
+}
+
+impl DeferredResponse {
+    /// The `(result, error)` pair the turn-boundary code consumes.
+    fn split(&self) -> (Option<Value>, Option<Value>) {
+        (self.result.clone(), self.error.clone())
+    }
+}
+
+/// The error object the old wire frames carried, for messages that report one.
+fn acp_error_value(error: &agent_client_protocol::Error) -> Value {
+    let mut value = json!({ "code": error.code, "message": error.message });
+    // Harnesses classify setup failures by markers that travel in `data`
+    // (e.g. Claude's `ServiceUnavailableError`), so it must round-trip.
+    if let Some(data) = &error.data {
+        value["data"] = data.clone();
+    }
+    value
+}
+
+/// A response awaiter held until its frame is processed, so the peer never
+/// sees a spurious cancellation for a request whose handling continues.
+type Awaiter = Pin<Box<dyn Future<Output = Result<Value, agent_client_protocol::Error>> + Send>>;
+
+/// A request reserved but not yet published.
+type Prepared = agent_client_protocol::v1::PreparedRequest<Value>;
 
 /// The outcome of answering a permission request over the HTTP API.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1444,6 +1606,181 @@ pub async fn start_handoff(
     start_inner(state, session_id, launch, Some(handoff)).await
 }
 
+/// Everything a session task needs from one relay subscription, minus the
+/// task itself: the socket driver (spawn this), the bridged transport (the
+/// dispatch handler is built alongside), and the frames channel the task
+/// drains. The handler forwards every accepted message to the channel and
+/// holds the event loop until the task signals `done`, so the task processes
+/// frames strictly one at a time — the same serial ordering the relay-pump
+/// loop had. The bridge rewrites what the crate would drop before dispatch
+/// (a spool-replayed response to a request the *previous* process sent, an
+/// unparsable line) into synthetic notifications riding the same pipeline,
+/// and appends an end-of-stream sentinel at EOF — the frame the task ends
+/// itself on, which is what guarantees every earlier frame was processed.
+struct SessionConnection {
+    bridge: relay::RelayBridge,
+    driver: relay::BridgeDriver,
+    handler: SessionHandler,
+    frames_rx: mpsc::Receiver<Frame>,
+    transport: agent_client_protocol::Lines<relay::Outgoing, relay::Incoming>,
+}
+
+/// The dispatch handler for one session connection: forwards accepted
+/// messages over the frames channel, holding the event loop on each frame
+/// until the task processes it.
+struct SessionHandler {
+    frames_tx: mpsc::Sender<Frame>,
+    seqs: Arc<relay::SeqQueue>,
+}
+
+impl SessionHandler {
+    async fn handle(
+        &self,
+        dispatch: Dispatch<UntypedMessage, UntypedMessage>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        use agent_client_protocol::Error;
+        // Every dispatched message pairs with exactly one relay frame, so the
+        // seq pops up front — including for the request arms answered inline
+        // below, which never reach the task. A strand here would offset every
+        // later frame's pairing: the driver pushed one seq per frame, and the
+        // handler must pop exactly one per dispatched message, in order.
+        let seq = self.seqs.pop().unwrap_or(0);
+        let message = match dispatch {
+            // Loom implements only permission requests; answer anything else
+            // the agent asks for as unsupported so it never waits forever.
+            // The frame's seq is already consumed, so the pairing holds.
+            Dispatch::Request(request, responder) => {
+                if request.method != method::SESSION_REQUEST_PERMISSION {
+                    return responder.respond_with_error(Error::method_not_found());
+                }
+                let id = serde_json::to_value(responder.raw_id()).map_err(Error::from)?;
+                FrameMessage::Request {
+                    id,
+                    params: request.params,
+                    responder,
+                }
+            }
+            Dispatch::Notification(notification) => {
+                // A line the bridge rewrote because the crate would drop it
+                // before dispatch. The end-of-stream sentinel ends the task;
+                // the diverted response carries turn settlement for a request
+                // a previous process sent (its router is gone — no awaiter
+                // exists — so only the raw pair reaches the task); an
+                // unparsable line is dropped on the floor, its seq already
+                // consumed.
+                if notification.method == relay::RELAY_ENDED {
+                    FrameMessage::Ended
+                } else if notification.method == relay::UNPARSED {
+                    FrameMessage::Notification {
+                        method: notification.method,
+                        params: Value::Null,
+                    }
+                } else if notification.method == relay::DIVERTED_RESPONSE {
+                    let params = notification.params;
+                    let id = params.get("id").cloned().unwrap_or(Value::Null);
+                    let raw = match (params.get("result"), params.get("error")) {
+                        (Some(result), None) => Ok(result.clone()),
+                        (_, Some(error)) => Err(serde_json::from_value(error.clone())
+                            .unwrap_or_else(|_| agent_client_protocol::Error::internal_error())),
+                        (None, None) => Ok(Value::Null),
+                    };
+                    FrameMessage::Response {
+                        id,
+                        raw,
+                        router: None,
+                    }
+                } else {
+                    FrameMessage::Notification {
+                        method: notification.method,
+                        params: notification.params,
+                    }
+                }
+            }
+            Dispatch::Response(result, router) => {
+                let id = serde_json::to_value(router.raw_id()).map_err(Error::from)?;
+                FrameMessage::Response {
+                    id,
+                    raw: result,
+                    router: Some(router),
+                }
+            }
+        };
+        let (done_tx, done) = oneshot::channel();
+        self.frames_tx
+            .send(Frame {
+                seq,
+                message,
+                done: done_tx,
+            })
+            .await
+            .map_err(|_| Error::internal_error())?;
+        // Hold the event loop until the task has processed the frame, so
+        // frames journal strictly in arrival order.
+        let _ = done.await;
+        Ok(())
+    }
+}
+
+/// Bridge a relay for a session task. The socket driver must be spawned; the
+/// connection itself starts with [`SessionConnection::connect`].
+fn session_connection(stream: tapestry::RelayStream) -> SessionConnection {
+    let (frames_tx, frames_rx) = mpsc::channel::<Frame>(32);
+    let (bridge, transport, driver) = relay::bridge(stream);
+    let seqs = bridge.seqs.clone();
+
+    SessionConnection {
+        bridge,
+        driver,
+        handler: SessionHandler { frames_tx, seqs },
+        frames_rx,
+        transport,
+    }
+}
+
+impl SessionConnection {
+    /// Spawn the socket driver and the connection. `body` builds and runs the
+    /// session task inside the connection, receiving the connection handle,
+    /// the frames channel, and the relay bridge.
+    fn connect<B, Fut>(self, body: B)
+    where
+        B: FnOnce(
+                ConnectionTo<agent_client_protocol::Agent>,
+                mpsc::Receiver<Frame>,
+                relay::RelayBridge,
+            ) -> Fut
+            + Send
+            + 'static,
+        Fut: Future<Output = ()> + Send,
+    {
+        let SessionConnection {
+            bridge,
+            driver,
+            handler,
+            frames_rx,
+            transport,
+        } = self;
+        weaver_core::spawn_boxed(Box::pin(driver.run()));
+        weaver_core::spawn_boxed(Box::pin(async move {
+            let connected = agent_client_protocol::Client
+                .v1()
+                .name("loom")
+                .on_receive_dispatch(
+                    async move |dispatch, _cx| handler.handle(dispatch).await,
+                    agent_client_protocol::on_receive_dispatch!(),
+                )
+                .connect_with(transport, move |cx| {
+                    let run = body(cx, frames_rx, bridge);
+                    async move {
+                        run.await;
+                        Ok::<(), agent_client_protocol::Error>(())
+                    }
+                })
+                .await;
+            let _ = connected;
+        }));
+    }
+}
+
 async fn start_inner(
     state: &AcpCtx,
     session_id: &str,
@@ -1453,11 +1790,15 @@ async fn start_inner(
     let session = session::get(&state.db, session_id)
         .await?
         .ok_or_else(|| anyhow!("session {session_id} not found"))?;
-    if launch.harness == "antigravity" && matches!(launch.new_or_load, NewOrLoad::Load { .. }) {
+    // A harness whose adapter reopens with account defaults (the registry's
+    // `reapplies_selections_on_load`) must reapply the last acknowledged
+    // selections on a load launch.
+    if matches!(launch.new_or_load, NewOrLoad::Load { .. })
+        && crate::harnesses::for_kind_str(&launch.harness)
+            .is_some_and(|harness| harness.reapplies_selections_on_load())
+    {
         use crate::catalog::selectors::{self, Selector};
 
-        // agy can reopen the conversation with account defaults after a
-        // process restart. Reapply the last acknowledged selections.
         let metadata = Task::load_persisted_metadata(&state.db, session_id).await?;
         launch.initial_model = selectors::current_model(&metadata.config_options);
         launch.initial_effort = selectors::find(&metadata.config_options, Selector::Effort)
@@ -1483,47 +1824,78 @@ async fn start_inner(
     // From this point onward the detached relay exists. Any failure must tear it
     // down and clear partially-persisted provider state before returning, or the
     // caller gets a stuck row plus a relay name handoff cannot safely reuse.
-    let prepared: Result<(Task, mpsc::Receiver<Command>)> = async {
+    let prepared: Result<()> = async {
         // Claim the driver slot before subscribing — see [`attach`].
         let driver_epoch = session::claim_acp_driver(&state.db, session_id).await?;
         let stream = crate::backend::subscribe_relay(&relay_name, 0).await?;
-        let mut task = Task::fresh(
-            state,
-            &session,
-            relay_name.clone(),
-            stream,
-            events_tx.clone(),
-        )
-        .await?;
-        task.driver_epoch = driver_epoch;
-        // `session/load` may replay an unanswered permission request and wait
-        // for the client response before returning, so register the task
-        // before setup — otherwise the REST permission route can't reach it
-        // and the handshake deadlocks.
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(64);
-        task.generation = state.acp.register(
-            session_id,
-            AcpHandle {
-                cmd_tx,
-                events_tx: events_tx.clone(),
-                metadata: task.metadata.clone(),
-            },
-        );
-        if let Err(error) = task.handshake(&launch, handoff, &mut cmd_rx).await {
-            let _ = task.registry.remove_own(&task.session_id, task.generation);
-            return Err(error);
-        }
-        Ok((task, cmd_rx))
+        let connection = session_connection(stream);
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (started_tx, started_rx) = oneshot::channel::<Result<()>>();
+        let state = state.clone();
+        let session = session.clone();
+        let session_id = session_id.to_string();
+        let relay_name_for_task = relay_name.clone();
+        let launch = launch.clone();
+        let handoff = handoff.clone();
+        let events_tx_for_task = events_tx.clone();
+        connection.connect(move |cx, frames_rx, bridge| {
+            let mut cmd_rx = cmd_rx;
+            async move {
+                // Build the task, register it so REST can reach the setup phase
+                // (`session/load` may replay an unanswered permission request and
+                // wait for the client response before returning), then handshake.
+                let mut task = match Task::fresh(
+                    &state,
+                    &session,
+                    relay_name_for_task,
+                    cx,
+                    frames_rx,
+                    bridge,
+                    events_tx_for_task,
+                )
+                .await
+                {
+                    Ok(task) => task,
+                    Err(error) => {
+                        let _ = started_tx.send(Err(error));
+                        return;
+                    }
+                };
+                task.driver_epoch = driver_epoch;
+                let metadata = task.metadata.clone();
+                task.generation = state.acp.register(
+                    &session_id,
+                    AcpHandle {
+                        cmd_tx,
+                        events_tx,
+                        metadata,
+                    },
+                );
+                if let Err(error) = task
+                    .handshake(&launch, handoff.as_ref().cloned(), &mut cmd_rx)
+                    .await
+                {
+                    let _ = task.registry.remove_own(&task.session_id, task.generation);
+                    let _ = started_tx.send(Err(error));
+                    return;
+                }
+                let _ = started_tx.send(Ok(()));
+                task.run(cmd_rx).await;
+            }
+        });
+        started_rx
+            .await
+            .map_err(|_| anyhow!("the ACP connection ended during setup"))?
     }
     .await;
-    let (task, cmd_rx) = match prepared {
-        Ok(prepared) => prepared,
+    match prepared {
+        Ok(()) => Ok(()),
         Err(error) => {
             let latest = session::get(&state.db, session_id).await.ok().flatten();
             if let Some(turn) = latest.as_ref().and_then(session::acp_inflight_turn) {
                 let _ = chat::close_abandoned_turn(&state.db, session_id, turn).await;
             }
-            let retryable = retryable_setup_error_anyhow(&error);
+            let retryable = retryable_setup_error(&launch.harness, &format!("{error:#}"));
             // The abandoned turn claim must not outlive this cleanup even
             // when the kill below fails: the retry path that would re-attach
             // reads `acp_inflight` and would otherwise resurrect the
@@ -1551,12 +1923,9 @@ async fn start_inner(
             if !retryable {
                 let _ = session::clear_acp_state(&state.db, session_id).await;
             }
-            return Err(error);
+            Err(error)
         }
-    };
-
-    weaver_core::spawn_boxed(Box::pin(async move { task.run(cmd_rx).await }));
-    Ok(())
+    }
 }
 
 /// Re-attach to an ACP session whose relay outlived a loom restart: subscribe from
@@ -1584,31 +1953,54 @@ pub async fn attach(state: &AcpCtx, session_id: &str) -> Result<()> {
     let mut relay = tapestry::Client::connect(&relay_name).await?;
     let replay_through = relay.ping().await?.spooled;
     let stream = relay.subscribe(cursor).await?;
+    let connection = session_connection(stream);
 
+    // Responses to requests the previous process sent replay from the spool;
+    // the bridge diverts every response whose id is not one this connection
+    // published, so their turn settlement survives the crate's
+    // no-awaiter drop without any up-front registration.
     let (events_tx, _) = broadcast::channel(256);
-    let mut task = Task::recover(
-        state,
-        &session,
-        acp_session_id,
-        relay_name,
-        stream,
-        events_tx.clone(),
-    )
-    .await?;
-    task.driver_epoch = driver_epoch;
-    task.activity_replay_through = replay_through;
-
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
-    task.generation = state.acp.register(
-        session_id,
-        AcpHandle {
-            cmd_tx,
+    let (started_tx, started_rx) = oneshot::channel::<Result<()>>();
+    let state = state.clone();
+    let session_id = session_id.to_string();
+    let relay_name_for_task = relay_name;
+    connection.connect(move |cx, frames_rx, bridge| async move {
+        let mut task = match Task::recover(
+            &state,
+            &session,
+            acp_session_id,
+            relay_name_for_task,
+            cx,
+            frames_rx,
+            bridge,
             events_tx,
-            metadata: task.metadata.clone(),
-        },
-    );
-    weaver_core::spawn_boxed(Box::pin(async move { task.run(cmd_rx).await }));
-    Ok(())
+        )
+        .await
+        {
+            Ok(task) => task,
+            Err(error) => {
+                let _ = started_tx.send(Err(error));
+                return;
+            }
+        };
+        task.driver_epoch = driver_epoch;
+        task.activity_replay_through = replay_through;
+        let metadata = task.metadata.clone();
+        task.generation = state.acp.register(
+            &session_id,
+            AcpHandle {
+                cmd_tx,
+                events_tx: task.events_tx.clone(),
+                metadata,
+            },
+        );
+        let _ = started_tx.send(Ok(()));
+        task.run(cmd_rx).await;
+    });
+    started_rx
+        .await
+        .map_err(|_| anyhow!("the ACP connection ended during recovery"))?
 }
 
 // ---------------------------------------------------------------------------
@@ -1852,7 +2244,10 @@ impl LiveTool {
 /// An unanswered permission request awaiting a client answer: its JSON-RPC id (to
 /// echo in the response) and the frame seq (held un-acked until answered).
 struct PendingPerm {
-    jsonrpc_id: Value,
+    /// The responder the adapter is waiting on; held until a human (or the
+    /// auto-answer policy) decides, so the frame's journal handling stays
+    /// open without blocking the connection.
+    responder: Responder<Value>,
     frame_seq: u64,
     allow_once_option_id: Option<String>,
     match_key: Option<String>,
@@ -1929,20 +2324,25 @@ struct Task {
     relay_name: String,
     acp_session_id: String,
     events_tx: broadcast::Sender<SseEvent>,
-    stream: tapestry::RelayStream,
+    cx: ConnectionTo<agent_client_protocol::Agent>,
+    frames: mpsc::Receiver<Frame>,
+    bridge: relay::RelayBridge,
+    /// Response awaiters for published requests, keyed by wire id. Each is
+    /// dropped once its response is routed; all die with the connection.
+    /// Mutex so the boxed futures inside (not `Sync`) don't infect the task.
+    awaits: Mutex<HashMap<String, Awaiter>>,
 
-    next_req_id: u64,
     /// The in-flight `session/prompt` request id + its turn, mirrored on the
     /// session row so a replayed turn-end response is recognized after a restart.
-    inflight_prompt: Option<(u64, i64)>,
+    inflight_prompt: Option<(String, i64)>,
     /// A protected inbox claim stays recoverable until the matching ACP
     /// prompt response proves that the adapter accepted the attempted write.
     inflight_inbox: Option<InflightInbox>,
     inflight_delivery: Option<InflightDelivery>,
     /// A prompt response can race its steer response. Keep its frame unacked
     /// and its turn open until the steer's disposition is known.
-    deferred_prompt_response: Option<(u64, Incoming)>,
-    deferred_queued_response: Option<(u64, Incoming)>,
+    deferred_prompt_response: Option<(u64, DeferredResponse)>,
+    deferred_queued_response: Option<(u64, DeferredResponse)>,
     input_delivery_unavailable_turn: Option<i64>,
 
     current_turn: i64,
@@ -1966,7 +2366,9 @@ struct Task {
     message_buf: Option<ChunkBuf>,
     thought_buf: Option<ChunkBuf>,
     tools: HashMap<String, LiveTool>,
-    pending_perms: HashMap<String, PendingPerm>,
+    /// Held permission responders. `Responder` boxes a `FnOnce` that is not
+    /// `Sync`, so the map is mutexed like `awaits`.
+    pending_perms: Mutex<HashMap<String, PendingPerm>>,
     /// Client-side "Always allow" grants recorded for this session when an
     /// adapter only offers `allow_once` / `reject_once` (e.g. `agy acp`).
     always_allowed_perms: HashSet<String>,
@@ -1985,10 +2387,8 @@ struct Task {
     /// must not attest its fingerprint.
     profile: String,
     metadata: Arc<Mutex<AcpMetadata>>,
-    pending_mode: HashMap<u64, PendingMode>,
-    pending_config: HashMap<u64, oneshot::Sender<Result<AcpMetadata>>>,
-    #[allow(dead_code)]
-    load_session_cap: bool,
+    pending_mode: HashMap<String, PendingMode>,
+    pending_config: HashMap<String, oneshot::Sender<Result<AcpMetadata>>>,
     /// A recovered adapter-owned turn with no prompt response id. Normal turns
     /// are closed by their prompt response instead.
     external_turn: bool,
@@ -2035,7 +2435,9 @@ impl Task {
         state: &AcpCtx,
         session: &session::Session,
         relay_name: String,
-        stream: tapestry::RelayStream,
+        cx: ConnectionTo<agent_client_protocol::Agent>,
+        frames: mpsc::Receiver<Frame>,
+        bridge: relay::RelayBridge,
         events_tx: broadcast::Sender<SseEvent>,
     ) -> Result<Self> {
         // A replacement process cannot answer the retired adapter's requests.
@@ -2086,8 +2488,10 @@ impl Task {
             relay_name,
             acp_session_id: String::new(),
             events_tx,
-            stream,
-            next_req_id: 0,
+            cx,
+            frames,
+            bridge,
+            awaits: Mutex::new(HashMap::new()),
             inflight_prompt: None,
             inflight_inbox: None,
             inflight_delivery: None,
@@ -2103,16 +2507,21 @@ impl Task {
             message_buf: None,
             thought_buf: None,
             tools: HashMap::new(),
-            pending_perms: HashMap::new(),
+            pending_perms: Mutex::new(HashMap::new()),
             always_allowed_perms: HashSet::new(),
             effective_mode: None,
             current_mode: None,
-            harness: None,
-            profile: String::new(),
+            // A fresh task must speak the session's own harness vocabulary:
+            // mode ids only mean something within one harness (Cursor's
+            // ordinary mode id is `agent`, which the kind-agnostic reading
+            // treats as Codex's no-prompt posture and would auto-approve),
+            // and the handshake's catalogue write-through attests the
+            // profile. `recover` fills both the same way.
+            harness: crate::agent_kind::BuiltinAgentKind::parse(&session.agent_kind),
+            profile: session.profile.clone(),
             metadata: Arc::new(Mutex::new(AcpMetadata::default())),
             pending_mode: HashMap::new(),
             pending_config: HashMap::new(),
-            load_session_cap: false,
             external_turn: false,
             pending_interrupt_notice_through: None,
             automatic_dispatch_paused: false,
@@ -2125,12 +2534,15 @@ impl Task {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn recover(
         state: &AcpCtx,
         session: &session::Session,
         acp_session_id: String,
         relay_name: String,
-        stream: tapestry::RelayStream,
+        cx: ConnectionTo<agent_client_protocol::Agent>,
+        frames: mpsc::Receiver<Frame>,
+        bridge: relay::RelayBridge,
         events_tx: broadcast::Sender<SseEvent>,
     ) -> Result<Self> {
         let (max_turn, max_seq) = chat::max_turn_seq(&state.db, &session.id)
@@ -2154,9 +2566,15 @@ impl Task {
             .and_then(|v| v.get("compaction"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let inflight = inflight_value
-            .as_ref()
-            .and_then(|v| Some((v.get("prompt_id")?.as_u64()?, v.get("turn")?.as_i64()?)));
+        let inflight = inflight_value.as_ref().and_then(|v| {
+            Some((
+                // A pre-migration binary wrote the id as a JSON number
+                // (its u64 counter); a crash in that upgrade window must
+                // still recover its live turn.
+                json_id_string(v.get("prompt_id")?)?,
+                v.get("turn")?.as_i64()?,
+            ))
+        });
         let inbox_claim = inflight_value.as_ref().and_then(|value| {
             Some((
                 value.get("delivery_key")?.as_str()?.to_string(),
@@ -2199,12 +2617,6 @@ impl Task {
                     item,
                     active_claim: None,
                 });
-        let next_req_id = inflight.map_or(0, |(id, _)| id).max(
-            inflight_delivery
-                .as_ref()
-                .and_then(|steer| steer.item.input_request_id)
-                .unwrap_or(0) as u64,
-        );
         Ok(Self {
             db: state.db.clone(),
             bus: state.bus.clone(),
@@ -2217,8 +2629,10 @@ impl Task {
             relay_name,
             acp_session_id,
             events_tx,
-            stream,
-            next_req_id,
+            cx,
+            frames,
+            bridge,
+            awaits: Mutex::new(HashMap::new()),
             inflight_prompt: inflight,
             inflight_inbox,
             inflight_delivery,
@@ -2234,7 +2648,7 @@ impl Task {
             message_buf: None,
             thought_buf: None,
             tools: HashMap::new(),
-            pending_perms: HashMap::new(),
+            pending_perms: Mutex::new(HashMap::new()),
             always_allowed_perms: HashSet::new(),
             // Old in-flight records have no mode. Keep that unknown rather than
             // applying a newer session selection to an older turn.
@@ -2245,7 +2659,6 @@ impl Task {
             metadata: Arc::new(Mutex::new(metadata)),
             pending_mode: HashMap::new(),
             pending_config: HashMap::new(),
-            load_session_cap: false,
             external_turn,
             pending_interrupt_notice_through: None,
             automatic_dispatch_paused,
@@ -2256,11 +2669,6 @@ impl Task {
             last_activity_touch: None,
             activity_replay_through: 0,
         })
-    }
-
-    fn next_id(&mut self) -> u64 {
-        self.next_req_id += 1;
-        self.next_req_id
     }
 
     fn emit(&self, event: &str, data: Value) {
@@ -2381,17 +2789,13 @@ impl Task {
                 continue;
             }
 
-            let id = self.next_id();
-            self.stream
-                .write(&wire::request_line(
-                    id,
-                    method::SESSION_SET_CONFIG_OPTION,
-                    wire::set_config_option_params(&self.acp_session_id, &matched.id, raw),
-                ))
-                .await?;
+            let (prepared, _id) = self.prepare_request(
+                method::SESSION_SET_CONFIG_OPTION,
+                wire::set_config_option_params(&self.acp_session_id, &matched.id, raw),
+            )?;
             let (result, error) = self
-                .recv_until_response(
-                    id,
+                .await_response(
+                    Box::pin(prepared.block_task()),
                     method::SESSION_SET_CONFIG_OPTION,
                     launch.setup_timeout,
                     cmd_rx,
@@ -2432,22 +2836,20 @@ impl Task {
         handoff: Option<Value>,
         cmd_rx: &mut mpsc::Receiver<Command>,
     ) -> Result<()> {
-        let id = self.next_id();
-        self.stream
-            .write(&wire::request_line(
-                id,
-                method::INITIALIZE,
-                wire::initialize_params(&launch.harness),
-            ))
-            .await?;
+        let (prepared, _id) =
+            self.prepare_request(method::INITIALIZE, wire::initialize_params(&launch.harness))?;
         let (res, err) = self
-            .recv_until_response(id, method::INITIALIZE, launch.setup_timeout, cmd_rx)
+            .await_response(
+                Box::pin(prepared.block_task()),
+                method::INITIALIZE,
+                launch.setup_timeout,
+                cmd_rx,
+            )
             .await?;
         let res = res.ok_or_else(|| anyhow!("initialize failed: {err:?}"))?;
         let init: wire::InitializeResult =
             serde_json::from_value(res).context("invalid ACP initialize response")?;
         validate_mcp_capabilities(launch, &init.agent_capabilities)?;
-        self.load_session_cap = init.agent_capabilities.load_session;
         self.metadata.lock().unwrap().steering_supported = init.meta.steering.supported;
         self.metadata.lock().unwrap().prompt_queueing_supported =
             init.agent_capabilities.meta.claude_code.prompt_queueing;
@@ -2462,15 +2864,20 @@ impl Task {
                 );
                 let mut attempts = 0;
                 let (res, err) = loop {
-                    let id = self.next_id();
-                    self.stream
-                        .write(&wire::request_line(id, method::SESSION_NEW, params.clone()))
-                        .await?;
+                    let (prepared, _id) =
+                        self.prepare_request(method::SESSION_NEW, params.clone())?;
                     let (res, err) = self
-                        .recv_until_response(id, method::SESSION_NEW, launch.setup_timeout, cmd_rx)
+                        .await_response(
+                            Box::pin(prepared.block_task()),
+                            method::SESSION_NEW,
+                            launch.setup_timeout,
+                            cmd_rx,
+                        )
                         .await?;
                     if res.is_none()
-                        && err.as_ref().is_some_and(retryable_setup_error)
+                        && err.as_ref().is_some_and(|error| {
+                            retryable_setup_error(&launch.harness, &error.to_string())
+                        })
                         && attempts < SETUP_READINESS_RETRIES
                     {
                         attempts += 1;
@@ -2519,19 +2926,20 @@ impl Task {
                 let load_timeout = launch.setup_timeout.saturating_mul(4);
                 let mut attempts = 0;
                 let (res, err) = loop {
-                    let id = self.next_id();
-                    self.stream
-                        .write(&wire::request_line(
-                            id,
-                            method::SESSION_LOAD,
-                            params.clone(),
-                        ))
-                        .await?;
+                    let (prepared, _id) =
+                        self.prepare_request(method::SESSION_LOAD, params.clone())?;
                     let (res, err) = self
-                        .recv_until_response(id, method::SESSION_LOAD, load_timeout, cmd_rx)
+                        .await_response(
+                            Box::pin(prepared.block_task()),
+                            method::SESSION_LOAD,
+                            load_timeout,
+                            cmd_rx,
+                        )
                         .await?;
                     if res.is_none()
-                        && err.as_ref().is_some_and(retryable_setup_error)
+                        && err.as_ref().is_some_and(|error| {
+                            retryable_setup_error(&launch.harness, &error.to_string())
+                        })
                         && attempts < SETUP_READINESS_RETRIES
                     {
                         attempts += 1;
@@ -2571,16 +2979,17 @@ impl Task {
 
         let available = mode_ids(&self.metadata.lock().unwrap().modes);
         if let Some(mode) = advertised_launch_mode(launch, &available) {
-            let id = self.next_id();
-            self.stream
-                .write(&wire::request_line(
-                    id,
-                    method::SESSION_SET_MODE,
-                    wire::set_mode_params(&self.acp_session_id, mode),
-                ))
-                .await?;
+            let (prepared, _id) = self.prepare_request(
+                method::SESSION_SET_MODE,
+                wire::set_mode_params(&self.acp_session_id, mode),
+            )?;
             let (result, error) = self
-                .recv_until_response(id, method::SESSION_SET_MODE, launch.setup_timeout, cmd_rx)
+                .await_response(
+                    Box::pin(prepared.block_task()),
+                    method::SESSION_SET_MODE,
+                    launch.setup_timeout,
+                    cmd_rx,
+                )
                 .await?;
             if result.is_none() {
                 bail!("session/set_mode failed: {error:?}");
@@ -2605,43 +3014,43 @@ impl Task {
         Ok(())
     }
 
-    /// Drive frames until the response to `want` arrives, processing interleaved
-    /// notifications/requests normally. Used only during the synchronous handshake.
-    async fn recv_until_response(
+    /// Await the response to a published setup request, pumping frames and
+    /// setup commands while it is in flight. Interleaved notifications,
+    /// permission requests, and other responses process normally. Used only
+    /// during the synchronous handshake.
+    async fn await_response(
         &mut self,
-        want: u64,
+        sent: Awaiter,
         method_name: &str,
         timeout: Duration,
         cmd_rx: &mut mpsc::Receiver<Command>,
     ) -> Result<(Option<Value>, Option<Value>)> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut sent = sent;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 bail!("timed out waiting for ACP {method_name} response after {timeout:?}");
             }
             tokio::select! {
-                event = self.stream.recv() => match event {
-                    Some(RelayEvent::Frame { seq, payload }) => {
-                        self.highest_seq = seq;
-                        let inc: Incoming = match serde_json::from_slice(&payload) {
-                            Ok(i) => i,
-                            Err(_) => {
-                                self.maybe_ack().await?;
-                                continue;
-                            }
-                        };
-                        if inc.kind() == IncomingKind::Response
-                            && inc.id.as_ref().and_then(Value::as_u64) == Some(want)
-                        {
-                            self.maybe_ack().await?;
-                            return Ok((inc.result, inc.error));
+                result = &mut sent => {
+                    let _ = self.maybe_ack().await;
+                    return match result {
+                        Ok(value) => Ok((Some(value), None)),
+                        Err(error) => Ok((None, Some(acp_error_value(&error)))),
+                    };
+                }
+                frame = self.frames.recv() => match frame {
+                    Some(frame) => {
+                        if matches!(frame.message, FrameMessage::Ended) {
+                            let _ = frame.done.send(());
+                            bail!("relay closed during handshake");
                         }
-                        self.dispatch_frame(seq, inc).await;
-                        self.maybe_ack().await?;
-                    }
-                    Some(RelayEvent::Exit { status }) => {
-                        bail!("agent exited during handshake (status {status:?})")
+                        self.process_frame(frame).await;
+                        if self.journal_replay_needed() {
+                            bail!("journal replay is needed");
+                        }
+                        let _ = self.maybe_ack().await;
                     }
                     None => bail!("relay closed during handshake"),
                 },
@@ -2728,22 +3137,28 @@ impl Task {
                 break TaskStopReason::JournalFailure;
             }
             tokio::select! {
-                ev = self.stream.recv() => match ev {
-                    Some(RelayEvent::Frame { seq, payload }) => {
-                        self.highest_seq = seq;
-                        self.touch_activity(seq).await;
-                        match serde_json::from_slice::<Incoming>(&payload) {
-                            Ok(inc) => self.dispatch_frame(seq, inc).await,
-                            Err(e) => tracing::warn!(session = %self.session_id, error = %e, "unparseable acp frame"),
+                frame = self.frames.recv() => match frame {
+                    Some(frame) => {
+                        if matches!(frame.message, FrameMessage::Ended) {
+                            // The pipeline's last frame: everything before it
+                            // is journaled, and nothing can arrive after it.
+                            let _ = frame.done.send(());
+                            let status = *self.bridge.exit_status.lock().unwrap();
+                            break match status {
+                                Some(status) => TaskStopReason::AgentExit { status },
+                                None => TaskStopReason::RelayClosed,
+                            };
                         }
+                        self.touch_activity(frame.seq).await;
+                        self.process_frame(frame).await;
                         if self.journal_replay_needed() {
                             break TaskStopReason::JournalFailure;
                         }
                     }
-                    Some(RelayEvent::Exit { status }) => {
-                        break TaskStopReason::AgentExit { status };
-                    }
-                    None => break TaskStopReason::RelayClosed,
+                    None => match *self.bridge.exit_status.lock().unwrap() {
+                        Some(status) => break TaskStopReason::AgentExit { status },
+                        None => break TaskStopReason::RelayClosed,
+                    },
                 },
                 cmd = cmd_rx.recv() => match cmd {
                     Some(Command::PrepareHandoff { reply }) => {
@@ -2825,6 +3240,18 @@ impl Task {
             reason = ?stop_reason,
             "acp task stopped"
         );
+        // Dropping a published request's awaiter asks the peer to cancel the
+        // still-outstanding request, and some exits must not: a journal
+        // failure detaches precisely so the relay's backlog survives for
+        // Adopt to replay, and a cancel sent here would tell a healthy
+        // adapter to abandon the turn that replay is meant to settle. The
+        // responses no longer matter to this process, so leak the awaiters
+        // rather than let their drops speak — a handful of futures that die
+        // with the process anyway.
+        let leaked = std::mem::take(&mut self.awaits)
+            .into_inner()
+            .unwrap_or_default();
+        std::mem::forget(leaked);
     }
 
     /// Whether this task still owns the durable ACP driver claim.
@@ -2877,28 +3304,45 @@ impl Task {
         }
     }
 
-    async fn dispatch_frame(&mut self, seq: u64, inc: Incoming) {
-        match inc.kind() {
-            IncomingKind::Notification => {
-                if inc.method.as_deref() == Some(method::SESSION_UPDATE) {
-                    if let Err(e) = self
-                        .handle_notification(seq, inc.params.unwrap_or(Value::Null))
-                        .await
-                    {
+    /// Process one accepted connection frame, then release the connection's
+    /// event loop through the done signal so the next frame can flow.
+    async fn process_frame(&mut self, frame: Frame) {
+        let Frame { seq, message, done } = frame;
+        self.highest_seq = seq;
+        match message {
+            FrameMessage::Notification {
+                method: name,
+                params,
+            } => {
+                if name == method::SESSION_UPDATE {
+                    if let Err(e) = self.handle_notification(seq, params).await {
                         tracing::warn!(session = %self.session_id, error = %e, "bad session/update");
                     }
                 }
             }
-            IncomingKind::Request => {
-                if inc.method.as_deref() == Some(method::SESSION_REQUEST_PERMISSION) {
-                    if let Err(e) = self.handle_permission(seq, inc).await {
-                        tracing::warn!(session = %self.session_id, error = %e, "bad request_permission");
-                    }
+            FrameMessage::Request {
+                id,
+                params,
+                responder,
+                ..
+            } => {
+                // Only permission requests reach the task; the connection
+                // answers every other agent request as unsupported.
+                if let Err(e) = self.handle_permission(seq, id, params, responder).await {
+                    tracing::warn!(session = %self.session_id, error = %e, "bad request_permission");
                 }
             }
-            IncomingKind::Response => self.handle_response(seq, inc).await,
-            IncomingKind::Unknown => {}
+            FrameMessage::Response { id, raw, router } => {
+                let key = id_key(&id);
+                self.handle_response(seq, key, raw, router).await;
+            }
+            // The loops intercept the sentinel before dispatching it; an
+            // Ended frame reaching here would mean the pipeline reordered.
+            FrameMessage::Ended => {
+                tracing::error!(session = %self.session_id, "end-of-stream sentinel dispatched twice");
+            }
         }
+        let _ = done.send(());
     }
 
     // -- session/update handling -------------------------------------------
@@ -3123,44 +3567,57 @@ impl Task {
 
     // -- responses / turn state machine ------------------------------------
 
-    async fn handle_response(&mut self, seq: u64, inc: Incoming) {
-        let Some(id) = inc.id.as_ref().and_then(Value::as_u64) else {
-            return;
+    async fn handle_response(
+        &mut self,
+        seq: u64,
+        id: String,
+        raw: Result<Value, agent_client_protocol::Error>,
+        router: Option<ResponseRouter<Value>>,
+    ) {
+        // Wake the awaiter this response was routed to (if the request came
+        // from this connection), passing the peer's result through verbatim,
+        // and let the held future die completed.
+        if let Some(router) = router {
+            let _ = router.route_with_result(raw.clone());
+            self.awaits.lock().unwrap().remove(&id);
+        }
+        let (result, error) = match raw {
+            Ok(value) => (Some(value), None),
+            Err(error) => (None, Some(acp_error_value(&error))),
         };
         if self
             .inflight_delivery
             .as_ref()
-            .is_some_and(|steer| steer.item.input_request_id == Some(id as i64))
+            .is_some_and(|steer| steer.item.input_request_id.as_deref() == Some(id.as_str()))
         {
             if self
                 .inflight_delivery
                 .as_ref()
                 .is_some_and(is_agent_queued_prompt)
-                && inc.error.is_none()
+                && error.is_none()
             {
-                self.deferred_queued_response = Some((seq, inc));
+                self.deferred_queued_response = Some((seq, DeferredResponse { result, error }));
                 return;
             }
-            if let Err(error) = self.handle_input_delivery_response(inc).await {
+            if let Err(error) = self
+                .handle_input_delivery_response(result.clone(), error.clone())
+                .await
+            {
                 tracing::error!(session = %self.session_id, %error, "could not settle ACP steering");
                 self.journal_failed = true;
                 return;
             }
             if let Some((_, response)) = self.deferred_prompt_response.take() {
                 if let Some((_, turn)) = self.inflight_prompt {
-                    self.on_turn_end(
-                        turn,
-                        response.result,
-                        response.error,
-                        TurnEndSource::MatchingPromptResponse,
-                    )
-                    .await;
+                    let (result, error) = response.split();
+                    self.on_turn_end(turn, result, error, TurnEndSource::MatchingPromptResponse)
+                        .await;
                 }
             }
             return;
         }
         if let Some(pending) = self.pending_mode.remove(&id) {
-            let result = if let Some(error) = inc.error {
+            let result = if let Some(error) = &error {
                 Err(anyhow!("session/set_mode failed: {error}"))
             } else {
                 if self.current_mode.as_deref() != Some(pending.mode_id.as_str()) {
@@ -3180,11 +3637,11 @@ impl Task {
             return;
         }
         if let Some(reply) = self.pending_config.remove(&id) {
-            let result = if let Some(error) = inc.error {
+            let result = if let Some(error) = &error {
                 Err(anyhow!("session/set_config_option failed: {error}"))
             } else {
-                match inc
-                    .result
+                match result
+                    .clone()
                     .and_then(|v| serde_json::from_value::<wire::SetConfigOptionResult>(v).ok())
                 {
                     Some(updated) => {
@@ -3207,21 +3664,16 @@ impl Task {
             let _ = reply.send(result);
             return;
         }
-        if let Some((pid, turn)) = self.inflight_prompt {
+        if let Some((pid, turn)) = self.inflight_prompt.clone() {
             if id == pid {
                 if self.inflight_delivery.as_ref().is_some_and(|delivery| {
                     delivery.item.input_method.as_deref() == Some(method::SESSION_STEERING)
                 }) {
-                    self.deferred_prompt_response = Some((seq, inc));
+                    self.deferred_prompt_response = Some((seq, DeferredResponse { result, error }));
                     return;
                 }
-                self.on_turn_end(
-                    turn,
-                    inc.result,
-                    inc.error,
-                    TurnEndSource::MatchingPromptResponse,
-                )
-                .await;
+                self.on_turn_end(turn, result, error, TurnEndSource::MatchingPromptResponse)
+                    .await;
             }
         }
         // Other responses need no follow-up.
@@ -3630,7 +4082,8 @@ impl Task {
         let request_id = delivery
             .item
             .input_request_id
-            .context("queued request id is missing")? as u64;
+            .clone()
+            .context("queued request id is missing")?;
         let outcome = self
             .start_inbox_turn(&delivery.item, delivery.active_claim, Some(request_id))
             .await?;
@@ -3643,10 +4096,11 @@ impl Task {
         );
         self.emit_queue().await;
         if let Some((_, response)) = self.deferred_queued_response.take() {
+            let (result, error) = response.split();
             Box::pin(self.on_turn_end(
                 self.current_turn,
-                response.result,
-                response.error,
+                result,
+                error,
                 TurnEndSource::MatchingPromptResponse,
             ))
             .await;
@@ -3660,17 +4114,21 @@ impl Task {
         active_claim: ActiveInboxClaim,
     ) -> Result<bool> {
         let resources: Vec<Value> = serde_json::from_str(&item.resources)?;
-        let id = self.next_id();
         let method = if self.metadata.lock().unwrap().prompt_queueing_supported {
             method::SESSION_PROMPT
         } else {
             method::SESSION_STEERING
         };
+        let mut params = wire::prompt_params(&self.acp_session_id, &item.payload, &resources);
+        if method == method::SESSION_STEERING {
+            params["_meta"] = json!({ "steering": { "idleBehavior": "promptRequired" } });
+        }
+        let (prepared, id) = self.prepare_request(method, params)?;
         if !crate::conversation_inbox::prepare_input_delivery(
             &self.db,
             &item,
             &self.session_id,
-            id,
+            &id,
             self.current_turn,
             method,
         )
@@ -3684,13 +4142,9 @@ impl Task {
             .await?;
             return Ok(false);
         }
-        item.input_request_id = Some(id as i64);
+        item.input_request_id = Some(id.clone());
         item.input_turn = Some(self.current_turn);
         item.input_method = Some(method.to_string());
-        let mut params = wire::prompt_params(&self.acp_session_id, &item.payload, &resources);
-        if method == method::SESSION_STEERING {
-            params["_meta"] = json!({ "steering": { "idleBehavior": "promptRequired" } });
-        }
         // Once a write is attempted, a transport failure is ambiguous. Retain
         // the durable request rather than cancelling and replaying its input.
         self.inflight_delivery = Some(InflightDelivery {
@@ -3698,27 +4152,23 @@ impl Task {
             active_claim: Some(active_claim),
         });
         self.emit_queue().await;
-        if let Err(error) = self
-            .stream
-            .write(&wire::request_line(id, method, params))
-            .await
-        {
-            tracing::warn!(session = %self.session_id, %error, "input write unconfirmed; retaining pending delivery");
-        }
+        self.publish_request(id, prepared);
         Ok(true)
     }
 
-    async fn handle_input_delivery_response(&mut self, response: Incoming) -> Result<()> {
-        let disposition = match response
-            .result
+    async fn handle_input_delivery_response(
+        &mut self,
+        result: Option<Value>,
+        error: Option<Value>,
+    ) -> Result<()> {
+        let disposition = match result
             .and_then(|result| serde_json::from_value::<wire::SteeringResult>(result).ok())
         {
             Some(wire::SteeringResult::Injected | wire::SteeringResult::StartedNewTurn) => {
                 InputDeliveryDisposition::Injected
             }
             Some(wire::SteeringResult::PromptRequired) => InputDeliveryDisposition::Rejected,
-            _ if response
-                .error
+            _ if error
                 .as_ref()
                 .is_some_and(|error| matches!(error["code"].as_i64(), Some(-32601 | -32602))) =>
             {
@@ -3839,7 +4289,7 @@ impl Task {
         &mut self,
         item: &crate::conversation_inbox::InboxItem,
         active_claim: Option<ActiveInboxClaim>,
-        queued_request_id: Option<u64>,
+        queued_request_id: Option<String>,
     ) -> Result<crate::conversation_inbox::InboxTurnStartOutcome> {
         let resources: Vec<Value> = serde_json::from_str(&item.resources)?;
         let compaction = item.author.is_some() && is_compaction_prompt(&item.payload);
@@ -3857,7 +4307,16 @@ impl Task {
             self.next_seq
         };
         let effective_mode = self.current_mode.clone();
-        let id = queued_request_id.unwrap_or_else(|| self.next_id());
+        let (prepared, id) = match queued_request_id {
+            // A recovered agent-queued prompt was already sent by the process
+            // that crashed; its response replays from the spool.
+            Some(sent) => (None, sent),
+            None => {
+                let params = wire::prompt_params(&self.acp_session_id, &item.payload, &resources);
+                let (prepared, id) = self.prepare_request(method::SESSION_PROMPT, params)?;
+                (Some(prepared), id)
+            }
+        };
         let inflight = json!({
             "prompt_id": id,
             "turn": turn,
@@ -3879,16 +4338,14 @@ impl Task {
                 inflight: &inflight,
             },
             async {
-                if queued_request_id.is_some() {
+                let Some(prepared) = prepared else {
                     return Ok(());
-                }
-                self.stream
-                    .write(&wire::request_line(
-                        id,
-                        method::SESSION_PROMPT,
-                        wire::prompt_params(&self.acp_session_id, &item.payload, &resources),
-                    ))
-                    .await
+                };
+                self.awaits
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), Box::pin(prepared.block_task()));
+                Ok(())
             },
         )
         .await;
@@ -4022,7 +4479,10 @@ impl Task {
         } else {
             self.current_turn
         };
-        let id = self.next_id();
+        let (prepared, id) = self.prepare_request(
+            method::SESSION_PROMPT,
+            wire::prompt_params(&self.acp_session_id, &text, &resources),
+        )?;
         let inflight = json!({
             "prompt_id": id,
             "turn": turn,
@@ -4058,14 +4518,8 @@ impl Task {
         );
         self.journal_block(opening_kind, opening_payload).await;
 
-        self.inflight_prompt = Some((id, self.current_turn));
-        self.stream
-            .write(&wire::request_line(
-                id,
-                method::SESSION_PROMPT,
-                wire::prompt_params(&self.acp_session_id, &text, &resources),
-            ))
-            .await?;
+        self.inflight_prompt = Some((id.clone(), self.current_turn));
+        self.publish_request(id, prepared);
         // Turn start ⇒ the `working` lifecycle edge: status `running`, the calm
         // `idle` mark and the agent's `attention` tag cleared. Mirrors what the
         // terminal path's `UserPromptSubmit` hook does (see `crate::monitor`).
@@ -4075,11 +4529,15 @@ impl Task {
 
     // -- permissions --------------------------------------------------------
 
-    async fn handle_permission(&mut self, seq: u64, inc: Incoming) -> Result<()> {
-        let jsonrpc_id = inc.id.clone().unwrap_or(Value::Null);
-        let req_key = id_key(&jsonrpc_id);
-        let params: RequestPermissionParams =
-            serde_json::from_value(inc.params.unwrap_or(Value::Null))?;
+    async fn handle_permission(
+        &mut self,
+        seq: u64,
+        id: Value,
+        params: Value,
+        responder: Responder<Value>,
+    ) -> Result<()> {
+        let req_key = id_key(&id);
+        let params: RequestPermissionParams = serde_json::from_value(params)?;
         self.flush_buf().await;
         let restricted = session::get(&self.db, &self.session_id)
             .await?
@@ -4105,17 +4563,12 @@ impl Task {
                     option_id
                 };
                 // Already answered before a crash: re-send the stored answer.
-                return self
-                    .send_permission_response(
-                        &jsonrpc_id,
-                        wire::permission_selected(&wire_option_id),
-                    )
-                    .await;
+                let _ = responder.respond(wire::permission_selected(&wire_option_id));
+                return Ok(());
             }
             chat::PermissionOutcome::Cancelled => {
-                return self
-                    .send_permission_response(&jsonrpc_id, wire::permission_cancelled())
-                    .await;
+                let _ = responder.respond(wire::permission_cancelled());
+                return Ok(());
             }
             chat::PermissionOutcome::Open => true,
             chat::PermissionOutcome::Unknown => false,
@@ -4129,7 +4582,7 @@ impl Task {
             .is_some_and(|key| self.always_allowed_perms.contains(key));
         let auto_approve = is_loom_mcp_tool_call(&params.tool_call)
             || self.effective_mode.as_deref().is_some_and(|mode| {
-                crate::agent_kind::auto_approves_permissions_for(self.harness, mode)
+                crate::harnesses::auto_approves_permissions_for(self.harness, mode)
             });
         let automatic = match (
             restricted,
@@ -4177,18 +4630,19 @@ impl Task {
         }
 
         if let Some((option_id, _)) = automatic {
-            self.pending_perms.remove(&req_key);
             let response = match option_id {
                 Some(id) => wire::permission_selected(&id),
                 None => wire::permission_cancelled(),
             };
-            return self.send_permission_response(&jsonrpc_id, response).await;
+            let _ = responder.respond(response);
+            let _ = self.maybe_ack().await;
+            return Ok(());
         }
 
-        self.pending_perms.insert(
+        self.pending_perms.lock().unwrap().insert(
             req_key,
             PendingPerm {
-                jsonrpc_id,
+                responder,
                 frame_seq: seq,
                 allow_once_option_id,
                 match_key,
@@ -4196,16 +4650,6 @@ impl Task {
             },
         );
         Ok(())
-    }
-
-    async fn send_permission_response(
-        &mut self,
-        jsonrpc_id: &Value,
-        response: Value,
-    ) -> Result<()> {
-        self.stream
-            .write(&wire::response_line(jsonrpc_id, response))
-            .await
     }
 
     async fn resolve_open_permission(
@@ -4231,7 +4675,7 @@ impl Task {
         option_id: &str,
         by: &str,
     ) -> Result<PermAnswer> {
-        let Some(pending) = self.pending_perms.remove(request_id) else {
+        let Some(pending) = self.pending_perms.lock().unwrap().remove(request_id) else {
             return Ok(
                 match chat::permission_outcome(&self.db, &self.session_id, request_id).await? {
                     chat::PermissionOutcome::Resolved(_) => PermAnswer::AlreadyResolved,
@@ -4248,35 +4692,37 @@ impl Task {
         };
         self.resolve_open_permission(request_id, Some(option_id), PermissionAuthor::Person(by))
             .await?;
-        self.send_permission_response(
-            &pending.jsonrpc_id,
-            wire::permission_selected(wire_option_id),
-        )
-        .await?;
+        let _ = pending
+            .responder
+            .respond(wire::permission_selected(wire_option_id));
 
         if let Some(key) = pending.match_key.filter(|_| synthetic_grant) {
             self.always_allowed_perms.insert(key.clone());
-            let matching_ids: Vec<_> = self
-                .pending_perms
-                .iter()
-                .filter(|(_, pending)| pending.match_key.as_deref() == Some(key.as_str()))
-                .filter_map(|(id, pending)| {
-                    Some((id.clone(), pending.allow_once_option_id.clone()?))
-                })
-                .collect();
+            let matching_ids: Vec<_> = {
+                let pending_perms = self.pending_perms.lock().unwrap();
+                pending_perms
+                    .iter()
+                    .filter(|(_, pending)| pending.match_key.as_deref() == Some(key.as_str()))
+                    .filter_map(|(id, pending)| {
+                        Some((id.clone(), pending.allow_once_option_id.clone()?))
+                    })
+                    .collect()
+            };
             for (id, option_id) in matching_ids {
-                if let Some(pending) = self.pending_perms.remove(&id) {
+                // Bind the removal before the `if let`: the guard's temporary
+                // would otherwise outlive the arm and pin `self` against the
+                // resolve below.
+                let answered = self.pending_perms.lock().unwrap().remove(&id);
+                if let Some(pending) = answered {
                     self.resolve_open_permission(
                         &id,
                         Some(&option_id),
                         PermissionAuthor::AlwaysAllow,
                     )
                     .await?;
-                    self.send_permission_response(
-                        &pending.jsonrpc_id,
-                        wire::permission_selected(&option_id),
-                    )
-                    .await?;
+                    let _ = pending
+                        .responder
+                        .respond(wire::permission_selected(&option_id));
                 }
             }
         }
@@ -4294,12 +4740,11 @@ impl Task {
                 .await?;
         }
         let result = self
-            .stream
-            .write(&wire::notification_line(
+            .cx
+            .send_notification::<UntypedMessage>(UntypedMessage::new(
                 method::SESSION_CANCEL,
                 wire::cancel_params(&self.acp_session_id),
-            ))
-            .await;
+            )?);
         if result.is_ok() && self.turn_live {
             self.automatic_dispatch_paused = source != TurnEndSource::UpdatePolicyCancellation;
             // The adapter's interrupt notice belongs to the cancelled turn
@@ -4328,20 +4773,20 @@ impl Task {
         // ACP requires the client to answer every pending permission request
         // with the `cancelled` outcome when it cancels a turn.
         self.cancel_pending_permissions().await;
-        result
+        Ok(result?)
     }
 
     /// Answer every pending permission with the `cancelled` outcome.
     async fn cancel_pending_permissions(&mut self) {
-        let pending: Vec<_> = self.pending_perms.drain().map(|(_, pp)| pp).collect();
-        for pp in pending {
-            let _ = self
-                .stream
-                .write(&wire::response_line(
-                    &pp.jsonrpc_id,
-                    wire::permission_cancelled(),
-                ))
-                .await;
+        let pending: Vec<_> = self
+            .pending_perms
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, pp)| pp)
+            .collect();
+        for pending in pending {
+            let _ = pending.responder.respond(wire::permission_cancelled());
         }
     }
 
@@ -4363,22 +4808,29 @@ impl Task {
                 break;
             }
             tokio::select! {
-                event = self.stream.recv() => match event {
-                    Some(RelayEvent::Frame { seq, payload }) => {
-                        self.highest_seq = seq;
-                        self.touch_activity(seq).await;
-                        if let Ok(inc) = serde_json::from_slice::<Incoming>(&payload) {
-                            let target = inc.kind() == IncomingKind::Response
-                                && inc.id.as_ref().and_then(Value::as_u64) == Some(want);
-                            if target {
-                                break;
-                            }
-                            self.dispatch_frame(seq, inc).await;
+                frame = self.frames.recv() => match frame {
+                    Some(frame) => {
+                        if matches!(frame.message, FrameMessage::Ended) {
+                            let _ = frame.done.send(());
+                            break;
                         }
+                        self.touch_activity(frame.seq).await;
+                        let target = matches!(
+                            &frame.message,
+                            FrameMessage::Response { id, .. } if id_key(id) == want
+                        );
+                        if target {
+                            // Consume the cancelled prompt's response without
+                            // dispatching it: the later synthetic `on_turn_end`
+                            // is the only boundary.
+                            let _ = frame.done.send(());
+                            break;
+                        }
+                        self.process_frame(frame).await;
                         self.cancel_pending_permissions().await;
                         let _ = self.maybe_ack().await;
                     }
-                    Some(RelayEvent::Exit { .. }) | None => break,
+                    None => break,
                 },
                 _ = tokio::time::sleep_until(deadline) => break,
             }
@@ -4532,51 +4984,37 @@ impl Task {
                 let _ = reply.send(ans);
             }
             Command::SetMode { mode_id, by, reply } => {
-                let id = self.next_id();
-                let write = self
-                    .stream
-                    .write(&wire::request_line(
-                        id,
-                        method::SESSION_SET_MODE,
-                        wire::set_mode_params(&self.acp_session_id, &mode_id),
-                    ))
-                    .await;
-                match write {
-                    Ok(()) => {
-                        self.pending_mode
-                            .insert(id, PendingMode { mode_id, by, reply });
-                    }
+                let (prepared, id) = match self.prepare_request(
+                    method::SESSION_SET_MODE,
+                    wire::set_mode_params(&self.acp_session_id, &mode_id),
+                ) {
+                    Ok(pair) => pair,
                     Err(error) => {
                         let _ = reply.send(Err(error));
+                        return;
                     }
-                }
+                };
+                self.pending_mode
+                    .insert(id.clone(), PendingMode { mode_id, by, reply });
+                self.publish_request(id, prepared);
             }
             Command::SetConfigOption {
                 config_id,
                 value,
                 reply,
             } => {
-                let id = self.next_id();
-                let write = self
-                    .stream
-                    .write(&wire::request_line(
-                        id,
-                        method::SESSION_SET_CONFIG_OPTION,
-                        wire::set_config_option_params(
-                            self.acp_session_id.as_str(),
-                            &config_id,
-                            value,
-                        ),
-                    ))
-                    .await;
-                match write {
-                    Ok(()) => {
-                        self.pending_config.insert(id, reply);
-                    }
+                let (prepared, id) = match self.prepare_request(
+                    method::SESSION_SET_CONFIG_OPTION,
+                    wire::set_config_option_params(self.acp_session_id.as_str(), &config_id, value),
+                ) {
+                    Ok(pair) => pair,
                     Err(error) => {
                         let _ = reply.send(Err(error));
+                        return;
                     }
-                }
+                };
+                self.pending_config.insert(id.clone(), reply);
+                self.publish_request(id, prepared);
             }
             // The run loop intercepts this variant so it can acknowledge only
             // after registry removal. Keep the match exhaustive defensively.
@@ -4695,7 +5133,7 @@ impl Task {
         for t in self.tools.values() {
             track(t.first_seq);
         }
-        for p in self.pending_perms.values() {
+        for p in self.pending_perms.lock().unwrap().values() {
             track(p.frame_seq);
         }
         match min_pending {
@@ -4710,7 +5148,7 @@ impl Task {
         }
         let w = self.safe_watermark();
         if w > self.acked {
-            self.stream.ack(w).await?;
+            self.bridge.ack(w)?;
             session::set_ack_seq(&self.db, &self.session_id, w as i64).await?;
             self.acked = w;
         }
@@ -4903,9 +5341,37 @@ fn permission_options_with_always_allow(
 
 /// A JSON-RPC id as a stable string key (numbers stringify, strings pass through).
 fn id_key(id: &Value) -> String {
-    match id {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+    relay::relay_id_key(id)
+}
+
+/// The id a durable record carried, spelled string or number: pre-migration
+/// binaries wrote request ids as JSON numbers.
+fn json_id_string(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| value.as_i64().map(|number| number.to_string()))
+}
+
+impl Task {
+    /// Reserve a request id without publishing it: the durable records that
+    /// fence a turn must commit before the request hits the wire, so every
+    /// request-with-records path prepares first and publishes after.
+    fn prepare_request(&self, method_name: &str, params: Value) -> Result<(Prepared, String)> {
+        let prepared = self
+            .cx
+            .prepare_request::<UntypedMessage>(UntypedMessage::new(method_name, params)?);
+        let id = id_key(&serde_json::to_value(prepared.raw_id())?);
+        Ok((prepared, id))
+    }
+
+    /// Publish a prepared request, holding its response awaiter so the peer
+    /// never sees a spurious cancellation. The response arrives as a frame.
+    fn publish_request(&mut self, id: String, prepared: Prepared) {
+        self.awaits
+            .lock()
+            .unwrap()
+            .insert(id, Box::pin(prepared.block_task()));
     }
 }
 
