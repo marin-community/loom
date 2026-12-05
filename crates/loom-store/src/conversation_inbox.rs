@@ -47,7 +47,10 @@ pub struct InboxItem {
     pub source_channel_id: Option<String>,
     pub source_message_id: Option<String>,
     #[sqlx(default)]
-    pub input_request_id: Option<i64>,
+    /// The ACP request id of the in-flight prompt/steering request. Wire ids
+    /// are strings (the crate's generated ids); a NULL marks an undispatched
+    /// input.
+    pub input_request_id: Option<String>,
     #[sqlx(default)]
     pub input_turn: Option<i64>,
     #[sqlx(default)]
@@ -400,7 +403,7 @@ pub async fn prepare_input_delivery(
     db: &crate::db::Db,
     item: &InboxItem,
     session: &str,
-    request_id: u64,
+    request_id: &str,
     turn: i64,
     method: &str,
 ) -> Result<bool> {
@@ -412,7 +415,7 @@ pub async fn prepare_input_delivery(
            )",
         crate::session::turn_fence_predicate()
     ))
-    .bind(request_id as i64)
+    .bind(request_id)
     .bind(turn)
     .bind(method)
     .bind(&item.delivery_key)
@@ -946,6 +949,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_legacy_integer_request_id_stores_and_decodes_as_text() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        // A pre-0046 row carried its request id in integer storage. The
+        // rebuilt column is TEXT-affinity: an integer bind converts to its
+        // text form on store, so a legacy id and the crate's UUID-shaped ids
+        // decode the same way — and stay matchable in TEXT-bound queries.
+        sqlx::query(
+            "INSERT INTO conversation_inbox
+                (delivery_key, branch_id, preferred_session_id, payload, input_request_id)
+             VALUES ('legacy-id', 'weaver/legacy', 'acp-legacy', 'hello', ?)",
+        )
+        .bind(17_i64)
+        .execute(&db)
+        .await
+        .unwrap();
+        let storage: String =
+            sqlx::query_scalar("SELECT typeof(input_request_id) FROM conversation_inbox")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(storage, "text", "the rebuilt column carries TEXT affinity");
+        let item: InboxItem =
+            sqlx::query_as("SELECT * FROM conversation_inbox WHERE delivery_key = 'legacy-id'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(
+            item.input_request_id.as_deref(),
+            Some("17"),
+            "the legacy integer id decodes as its text form"
+        );
+    }
+
+    #[tokio::test]
     async fn input_delivery_requires_a_user_message_in_the_owning_session() {
         for (journal_session, kind, delivered) in [
             ("other", "user_message", false),
@@ -977,9 +1014,18 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(
-                prepare_input_delivery(&db, &item, "acp-review", 7, 1, "session/prompt")
-                    .await
-                    .unwrap()
+                // A crate-assigned request id: UUID-shaped, never numeric
+                // (an INTEGER-affinity column would coerce a numeric string).
+                prepare_input_delivery(
+                    &db,
+                    &item,
+                    "acp-review",
+                    "4f8d7c2a-1b9e-4f6a-9c3d-8e2f1a0b5c7d",
+                    1,
+                    "session/prompt"
+                )
+                .await
+                .unwrap()
             );
             crate::chat::insert(
                 &db,

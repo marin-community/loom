@@ -58,6 +58,13 @@ impl Drop for EnvVarSet {
 /// Insert a fresh (branch, session) pair directly — the session row `acp::start`
 /// binds a relay to. `term_session` doubles as the relay name.
 async fn make_session(ts: &TestServer, id: &str) {
+    make_session_of_kind(ts, id, "claude").await;
+}
+
+/// [`make_session`] for a named agent kind: the fresh task resolves its mode
+/// vocabulary through this column, so tests of permission postures must pin
+/// the harness they mean.
+async fn make_session_of_kind(ts: &TestServer, id: &str, kind: &str) {
     let branch =
         weaver_core::branch::upsert(&ts.state.db, &ts.cwd(), &format!("weaver/{id}"), "main")
             .await
@@ -69,7 +76,7 @@ async fn make_session(ts: &TestServer, id: &str) {
             branch_id: branch.id,
             work_dir: ts.cwd(),
             term_session: format!("weaver-{id}"),
-            agent_kind: "claude".to_string(),
+            agent_kind: kind.to_string(),
             model: String::new(),
             effort: String::new(),
             status: "running".to_string(),
@@ -93,6 +100,23 @@ pub(super) async fn start_new(ts: &TestServer, id: &str, mode: Option<&str>, goa
     start_new_with_env(ts, id, mode, goal, vec![]).await;
 }
 
+/// [`start_new`] with an explicit agent kind on the session row: the fresh
+/// task resolves its permission posture through this column, so tests of
+/// mode vocabularies must pin the harness they mean.
+async fn start_new_of_kind(
+    ts: &TestServer,
+    id: &str,
+    mode: Option<&str>,
+    goal: Option<&str>,
+    kind: &str,
+) {
+    make_session_of_kind(ts, id, kind).await;
+    let launch = fresh_launch(ts, mode, goal, vec![]);
+    acp::start(&ts.state.acp_ctx(), id, launch)
+        .await
+        .expect("acp session starts");
+}
+
 async fn start_new_with_env(
     ts: &TestServer,
     id: &str,
@@ -101,8 +125,21 @@ async fn start_new_with_env(
     env: Vec<(String, String)>,
 ) {
     make_session(ts, id).await;
+    let launch = fresh_launch(ts, mode, goal, env);
+    acp::start(&ts.state.acp_ctx(), id, launch)
+        .await
+        .expect("acp session starts");
+}
+
+/// A fresh-session launch of the scripted fake adapter.
+fn fresh_launch(
+    ts: &TestServer,
+    mode: Option<&str>,
+    goal: Option<&str>,
+    env: Vec<(String, String)>,
+) -> AcpLaunch {
     let cwd = ts.repo_path().to_path_buf();
-    let launch = AcpLaunch {
+    AcpLaunch {
         additional_directories: Vec::new(),
         adapter_cmd: agent_cmd(),
         cwd: cwd.clone(),
@@ -117,10 +154,7 @@ async fn start_new_with_env(
         harness: String::new(),
         goal: goal.map(str::to_string),
         setup_timeout: Duration::from_secs(5),
-    };
-    acp::start(&ts.state.acp_ctx(), id, launch)
-        .await
-        .expect("acp session starts");
+    }
 }
 
 fn transient_launch(ts: &TestServer, env: Vec<(String, String)>) -> AcpLaunch {
@@ -821,6 +855,72 @@ async fn load_preserves_adapter_restored_model_and_effort() {
     }));
 }
 
+/// A cursor session's wake re-opens the adapter on the *account* default —
+/// whatever the account config last recorded, which the catalogue probe keeps
+/// steering — not on the session's last live choice. The load launch must
+/// re-apply the last acknowledged model, or every post-restart cursor session
+/// drifts to a model nobody chose for it (the composer chip and the session
+/// row disagreeing).
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_load_reapplies_the_persisted_model_over_the_adapter_default() {
+    let ts = TestServer::start().await;
+    make_session_of_kind(&ts, "acp-cursor-load-reapply", "cursor-agent").await;
+    // The last acknowledged composer metadata: the session sat on fake-deep
+    // while the restarted adapter would restore its own default, fake-fast.
+    let persisted = serde_json::json!({
+        "config_options": [
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "fake-deep",
+                "options": [],
+            }
+        ],
+    });
+    session_mod::set_acp_metadata(
+        &ts.state.db,
+        "acp-cursor-load-reapply",
+        &persisted.to_string(),
+    )
+    .await
+    .unwrap();
+    let cwd = ts.repo_path().to_path_buf();
+    let launch = AcpLaunch {
+        additional_directories: Vec::new(),
+        adapter_cmd: agent_cmd(),
+        cwd: cwd.clone(),
+        env: vec![],
+        env_clear: false,
+        mcp_servers: vec![],
+        new_or_load: NewOrLoad::Load {
+            acp_session_id: "fake-loaded".to_string(),
+            meta: None,
+        },
+        mode: None,
+        initial_model: None,
+        initial_effort: None,
+        initial_fast: None,
+        harness: "cursor-agent".to_string(),
+        goal: None,
+        setup_timeout: Duration::from_secs(5),
+    };
+    acp::start(&ts.state.acp_ctx(), "acp-cursor-load-reapply", launch)
+        .await
+        .expect("the cursor session loads");
+
+    let metadata = poll_metadata(&ts, "acp-cursor-load-reapply", Duration::from_secs(5)).await;
+    let options = metadata["config_options"].as_array().unwrap();
+    assert!(
+        options
+            .iter()
+            .any(|option| option["id"] == "model" && option["currentValue"] == "fake-deep"),
+        "the load re-applies the session's model instead of the adapter default: {options:?}"
+    );
+}
+
 /// 1. New session end to end: prompt → journal has user_message + agent_message +
 ///    turn_end; SSE delivered delta + block + turn events.
 #[serial]
@@ -1325,16 +1425,18 @@ async fn tool_call_live_then_journaled() {
 
 /// 3a. Permission auto-answer: under an explicit full-access mode or Codex's
 ///     Loom-reviewed `agent` mode, the request is answered by policy and the
-///     turn completes without a REST call.
+///     turn completes without a REST call. The `agent` case pins the harness
+///     vocabulary through the session's agent kind — a codex session, whose
+///     `agent` mode is the no-prompt posture Loom answers on its behalf.
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_auto_answered_under_no_prompt_modes() {
     let ts = TestServer::start().await;
-    for (id, mode) in [
-        ("acp-auto-full", "bypassPermissions"),
-        ("acp-auto-agent", "agent"),
+    for (id, mode, kind) in [
+        ("acp-auto-full", "bypassPermissions", "claude"),
+        ("acp-auto-agent", "agent", "codex"),
     ] {
-        start_new(&ts, id, Some(mode), None).await;
+        start_new_of_kind(&ts, id, Some(mode), None, kind).await;
         let mut rx = ts.state.acp.get(id).unwrap().subscribe();
 
         ts.client
@@ -1390,6 +1492,48 @@ async fn permission_auto_answered_under_no_prompt_modes() {
             "{mode} continued past the permission"
         );
     }
+}
+
+/// 3a'. The same mode id must not cross harness vocabularies: a *fresh*
+///      cursor-agent session in its ordinary `agent` mode routes tool approval
+///      through the client, so the permission stays open — the kind-agnostic
+///      reading would auto-answer it, because `agent` is Codex's no-prompt
+///      posture. A fresh task resolves the mode through the session's agent
+///      kind, exactly as a recovered task does.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_cursor_session_does_not_auto_approve_its_ordinary_mode() {
+    let ts = TestServer::start().await;
+    start_new_of_kind(&ts, "acp-cursor-agent", Some("agent"), None, "cursor-agent").await;
+
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "permission:cursor-file|say:never", "session": "acp-cursor-agent" }),
+        )
+        .await
+        .unwrap();
+
+    // The request appears as an open permission_request block: no auto-answer.
+    let chat = poll_chat(&ts, "acp-cursor-agent", Duration::from_secs(10), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "permission_request" && b["payload"]["outcome"].is_null())
+    })
+    .await;
+    let blocks = chat["blocks"].as_array().unwrap();
+    let perm = blocks
+        .iter()
+        .find(|b| b["kind"] == "permission_request")
+        .expect("the permission request is journaled");
+    assert!(
+        perm["payload"]["outcome"].is_null(),
+        "Cursor's ordinary 'agent' mode must route approval through the client"
+    );
+    assert!(
+        !blocks.iter().any(|b| b["kind"] == "turn_end"),
+        "the turn stays blocked on the open permission"
+    );
 }
 
 /// A restricted session never leaves an unmatched tool approval open for a
@@ -3992,6 +4136,118 @@ async fn prompt_forwards_validated_file_resources() {
     assert!(chat["blocks"].as_array().unwrap().iter().any(|b| {
         b["kind"] == "user_message" && b["payload"]["resources"][0]["name"] == "context.txt"
     }));
+}
+
+/// An adapter that streams a burst of prose and dies without answering the
+/// prompt: every chunk must reach the journal before the task ends the turn
+/// on the agent's exit. The bridge's end-of-stream sentinel is what orders
+/// that drain — a task that exited on the transport's EOF alone would lose
+/// whatever still sat between the pump and the journal.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adapter_exit_mid_burst_journals_every_trailing_frame() {
+    let ts = TestServer::start().await;
+    let id = "acp-burst-exit";
+    start_new(&ts, id, None, None).await;
+
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "burstexit:8|say:never", "session": id }),
+        )
+        .await
+        .unwrap();
+
+    // The task ends the turn on the agent's exit; the turn-end block proves
+    // the task observed the exit at all.
+    poll_chat(&ts, id, Duration::from_secs(10), |blocks| {
+        blocks.iter().any(|block| block["kind"] == "turn_end")
+    })
+    .await;
+
+    let chat = ts
+        .client
+        .post("/api/sessions/chat", json!({ "session": id }))
+        .await
+        .unwrap();
+    let blocks = chat["blocks"].as_array().unwrap();
+    let burst = blocks
+        .iter()
+        .find(|block| block["kind"] == "agent_message")
+        .expect("the burst's prose reached the journal");
+    assert_eq!(
+        burst["payload"]["text"].as_str().unwrap(),
+        "burst-0 burst-1 burst-2 burst-3 burst-4 burst-5 burst-6 burst-7 ",
+        "every trailing frame was journaled before the task ended"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block["kind"] == "turn_end" && block["payload"]["stop_reason"] == "error"),
+        "the agent's exit settled the live turn as an error"
+    );
+}
+
+/// 4b. An adapter request loom does not implement must be answered
+///     method-not-found — and, because the bridge pushed a seq for its
+///     frame, the answer path must consume that seq too: the content
+///     streamed after the request journals normally, and the ack cursor
+///     reaches the relay's last spooled frame instead of lagging one
+///     frame behind for the rest of the session.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsupported_agent_request_is_answered_without_desyncing_the_ack_pairing() {
+    let ts = TestServer::start().await;
+    let id = "acp-unsupported-request";
+    start_new(&ts, id, None, None).await;
+
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "unsupported|say:after-the-request", "session": id }),
+        )
+        .await
+        .unwrap();
+
+    let chat = poll_chat(&ts, id, Duration::from_secs(10), |blocks| {
+        blocks.iter().any(|b| b["kind"] == "turn_end")
+    })
+    .await;
+    let blocks = chat["blocks"].as_array().unwrap();
+    let message = blocks
+        .iter()
+        .find(|b| b["kind"] == "agent_message")
+        .expect("the prose around the request reached the journal");
+    let text = message["payload"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("unsupported answered"),
+        "the client answered the unsupported request: {text}"
+    );
+    assert!(
+        text.contains("after-the-request"),
+        "the content after the request streamed intact: {text}"
+    );
+
+    // The ack cursor must reach the relay's high-water mark: a stranded seq
+    // (a frame answered inline without consuming its queue entry) offsets
+    // every later pairing and leaves the cursor one frame behind forever.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (acked, spooled) = loop {
+        let session = session_mod::get(&ts.state.db, id).await.unwrap().unwrap();
+        let acked = session.acp_ack_seq.max(0) as u64;
+        let mut relay = tapestry::Client::connect(&format!("weaver-{id}"))
+            .await
+            .unwrap();
+        let spooled = relay.ping().await.unwrap().spooled;
+        if acked == spooled || tokio::time::Instant::now() >= deadline {
+            break (acked, spooled);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        acked, spooled,
+        "the ack cursor reaches the relay's last spooled frame"
+    );
 }
 
 /// 5. Crash recovery: stop the loom-side task mid-turn, re-attach, and the
