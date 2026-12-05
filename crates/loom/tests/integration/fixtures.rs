@@ -278,6 +278,7 @@ impl TestServer {
             trigger,
             acp: loom::acp::AcpRegistry::new(),
             launch_gate: loom::launch_gate::RepoLaunchGate::default(),
+            live_launches: Default::default(),
         };
         // The watch master switch ships on by default, but these tests
         // drive the engine directly and must not race the background loop that
@@ -349,6 +350,62 @@ impl TestServer {
     }
 }
 
+/// Backdate a session far enough that a `launching` row reads as a launch
+/// whose provisioning task died (the monitor's launching grace is 15 minutes).
+pub async fn age_past_launching_grace(db: &loom::db::Db, id: &str) {
+    let backdated = (chrono::Utc::now() - chrono::Duration::minutes(16))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let updated = sqlx::query("UPDATE sessions SET created_at = ? WHERE id = ?")
+        .bind(&backdated)
+        .bind(id)
+        .execute(db)
+        .await
+        .expect("backdating the session's creation time")
+        .rows_affected();
+    assert_eq!(
+        updated, 1,
+        "no session {id} to age past the launching grace"
+    );
+}
+
+/// A launch returns while the session is still `launching` — provisioning
+/// finishes in a background server task. Poll until that task settles the
+/// row (running, or failed) and return the session view.
+pub async fn wait_until_settled(ts: &TestServer, id: &str) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let ws = ts
+            .client
+            .post("/api/sessions/get", serde_json::json!({ "session": id }))
+            .await
+            .expect("session get");
+        let status = ws["status"].as_str().unwrap_or_default();
+        if status != "launching" {
+            return ws;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a launch is stuck in provisioning"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// A launch returns while the session is still `launching` — provisioning
+/// finishes in a background server task. Poll until the agent is live so a
+/// test can assert on the running session; a session that fails instead
+/// surfaces here with its status, not as a mystery later in the test.
+pub async fn wait_until_running(ts: &TestServer, id: &str) -> serde_json::Value {
+    let ws = wait_until_settled(ts, id).await;
+    assert_eq!(
+        ws["status"], "running",
+        "a launch never came up: {}",
+        ws["status"]
+    );
+    ws
+}
+
 /// Restores `$HOME` on drop, so a test that points it at a temp dir (to exercise
 /// transcript capture / the conversation view, which read `~/.claude`) can't leak
 /// that into siblings. The suite is `#[serial]`, so the swap is safe.
@@ -413,6 +470,14 @@ pub fn branch_tag<'a>(view: &'a serde_json::Value, key: &str) -> Option<&'a serd
 pub fn branch_tag_value<'a>(view: &'a serde_json::Value, key: &str) -> &'a str {
     branch_tag(view, key)
         .and_then(|t| t.get("value"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
+/// The note of a `branch.tags` tag by key, or `""` when absent.
+pub fn branch_tag_note<'a>(view: &'a serde_json::Value, key: &str) -> &'a str {
+    branch_tag(view, key)
+        .and_then(|t| t.get("note"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
 }

@@ -13,16 +13,19 @@ use tokio::io::AsyncWriteExt;
 
 use loom::backend;
 
-use crate::fixtures::TestServer;
+use crate::fixtures::{wait_until_running, TestServer};
 
 async fn launch_shell(ts: &TestServer, goal: &str) -> serde_json::Value {
-    ts.client
+    let ws = ts
+        .client
         .post(
             "/api/sessions/launch",
             json!({ "goal": goal, "cwd": ts.cwd(), "agent": "shell" }),
         )
         .await
-        .unwrap()
+        .unwrap();
+    let id = ws["id"].as_str().unwrap();
+    wait_until_running(ts, id).await
 }
 
 /// Plant the durable trace of an operation that died mid-transition, mirroring

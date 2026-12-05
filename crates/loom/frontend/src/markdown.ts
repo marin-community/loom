@@ -23,8 +23,6 @@ export interface RenderContext {
   /** Repo-relative path of the markdown file being rendered (its directory is
    *  the base for resolving relative image links). */
   filePath: string;
-  /** Absolute worktree root for file links in conversation. */
-  workDir?: string;
   /** Live status for `#N` issue references, keyed by id-as-string — the
    *  projection map (`ArtifactView.refs.issues`, or a client-built map for the
    *  goal). When present, smartdoc references become live chips/links; when
@@ -94,48 +92,6 @@ export function resolveUrl(ctx: RenderContext, url: string): string {
   return `${operationPath('sessions.raw')}?session=${encodeURIComponent(ctx.sessionId)}&path=${encodeURIComponent(path)}`;
 }
 
-const FILE_URL = /^file:/i;
-
-function worktreeHref(ctx: RenderContext, href: string): string | null {
-  if (!ctx.workDir) return null;
-  let path: string;
-  try {
-    if (/^file:\/\//i.test(href)) {
-      const url = new URL(href);
-      if (url.host) return null;
-      path = decodeURIComponent(url.pathname);
-    } else if (href.startsWith('/') && !href.startsWith('//')) {
-      path = decodeURIComponent(href.split(/[?#]/, 1)[0]);
-    } else {
-      return null;
-    }
-  } catch {
-    return null;
-  }
-
-  const root = `${ctx.workDir.replace(/\/+$/, '')}/`;
-  if (!path.startsWith(root)) return null;
-  const parts = path.slice(root.length).split('/');
-  if (parts.some((part) => !part || part === '.' || part === '..' || /[\\\0]/.test(part))) {
-    return null;
-  }
-  return `/s/${encodeURIComponent(ctx.sessionId)}/files/${parts.map(encodeURIComponent).join('/')}`;
-}
-
-function resolveFileLinks(tokens: Token[], ctx: RenderContext): void {
-  for (const block of tokens) {
-    for (const token of block.children ?? []) {
-      const attr = token.type === 'link_open' ? 'href' : token.type === 'image' ? 'src' : null;
-      if (!attr) continue;
-      const url = token.attrGet(attr);
-      if (!url) continue;
-      const href = attr === 'href' ? worktreeHref(ctx, url) : null;
-      if (href) token.attrSet(attr, href);
-      else if (FILE_URL.test(url)) token.attrs?.splice(token.attrIndex(attr), 1);
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // markdown-it instance (built once, lazily)
 // ---------------------------------------------------------------------------
@@ -175,11 +131,6 @@ async function getMarkdownIt(): Promise<MarkdownIt> {
         return `<pre class="hljs"><code>${md.utils.escapeHtml(code)}</code></pre>`;
       },
     });
-
-    // Parse file references so the token pass can replace their destinations
-    // with viewer URLs or remove them before anything reaches the browser.
-    const validateLink = md.validateLink;
-    md.validateLink = (url) => FILE_URL.test(url) || validateLink(url);
 
     // GitHub task lists (`- [ ]` / `- [x]`) render as disabled checkboxes.
     md.use(taskLists.default, { enabled: true, label: true });
@@ -364,9 +315,7 @@ function slugify(s: string): string {
  *  reads the refs map. */
 export async function parseMarkdown(src: string, ctx: RenderContext): Promise<Token[]> {
   const md = await getMarkdownIt();
-  const tokens = md.parse(src, { ctx });
-  resolveFileLinks(tokens, ctx);
-  return tokens;
+  return md.parse(src, { ctx });
 }
 
 /** Sanitises the raw-HTML islands the vnode renderer emits: markdown that embeds

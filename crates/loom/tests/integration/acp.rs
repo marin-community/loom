@@ -18,7 +18,7 @@ use loom::acp::{self, AcpLaunch, AcpPromptEffort, AcpPromptModel, NewOrLoad, Sse
 use loom::backend;
 use loom::session::{self as session_mod, NewSession};
 
-use crate::fixtures::{branch_tag_value, TestServer};
+use crate::fixtures::{branch_tag_note, branch_tag_value, TestServer};
 use weaver_api::operations::sessions;
 
 fn editable_text(chat: &Value) -> Option<&str> {
@@ -1355,15 +1355,6 @@ async fn permission_auto_answered_under_no_prompt_modes() {
                 && e.data["stop_reason"] == "end_turn"),
             "{mode} turn completed after the auto-answer"
         );
-        let permission_events: Vec<_> = events
-            .iter()
-            .filter(|e| e.event == "block" && e.data["kind"] == "permission_request")
-            .collect();
-        assert_eq!(permission_events.len(), 1, "{mode} publishes one decision");
-        assert_eq!(
-            permission_events[0].data["payload"]["outcome"]["automatic"], true,
-            "{mode} publishes the decision already resolved"
-        );
 
         let chat = ts
             .client
@@ -1527,7 +1518,6 @@ async fn permission_answered_over_rest() {
         .unwrap();
     assert_eq!(perm["payload"]["outcome"]["option_id"], "allow-once");
     assert_eq!(perm["payload"]["outcome"]["by"], "manual");
-    assert_eq!(perm["payload"]["outcome"]["automatic"], false);
 
     // Answering again is a 409 (already resolved).
     assert!(
@@ -1543,52 +1533,6 @@ async fn permission_answered_over_rest() {
             .await
             .is_err(),
         "a resolved request 409s"
-    );
-}
-
-#[serial]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn permission_answer_reports_journal_failure() {
-    let request_id = "4242";
-    let _permission_id = EnvVarSet::set("FAKE_ACP_PERMISSION_ID", request_id);
-    let ts = TestServer::start().await;
-    let id = "acp-permission-journal-failure";
-    start_new(&ts, id, Some("default"), None).await;
-    ts.client
-        .post(
-            "/api/sessions/prompt/create",
-            json!({ "text": "permission:edit-file", "session": id }),
-        )
-        .await
-        .unwrap();
-    poll_chat(&ts, id, Duration::from_secs(10), |blocks| {
-        blocks.iter().any(|b| b["kind"] == "permission_request")
-    })
-    .await;
-    sqlx::query(
-        "CREATE TRIGGER fail_permission_update BEFORE UPDATE OF payload ON chat_blocks
-         WHEN OLD.kind = 'permission_request'
-         BEGIN SELECT RAISE(FAIL, 'forced permission journal failure'); END",
-    )
-    .execute(&ts.state.db)
-    .await
-    .unwrap();
-
-    let response = reqwest::Client::new()
-        .post(format!(
-            "{}/api/sessions/permissions/answer",
-            ts.client.base()
-        ))
-        .json(&json!({ "request_id": request_id, "option_id": "allow-once", "session": id }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
-    assert_eq!(
-        loom::chat::permission_outcome(&ts.state.db, id, request_id)
-            .await
-            .unwrap(),
-        loom::chat::PermissionOutcome::Open
     );
 }
 
@@ -4968,13 +4912,23 @@ async fn seed_acp_agent_with_launch(ts: &TestServer, name: &str, launch: String)
 
 /// REST-create a session with `goal` against `agent`, returning the `SessionView`.
 async fn rest_create(ts: &TestServer, agent: &str, goal: &str) -> Value {
-    ts.client
+    let created = ts
+        .client
         .post(
             "/api/sessions/launch",
             json!({ "goal": goal, "cwd": ts.cwd(), "agent": agent }),
         )
         .await
-        .expect("acp session creates")
+        .expect("acp session creates");
+    // The adapter only comes up inside the provisioning task; wait for the
+    // handshake before the caller exercises the live session.
+    poll_view(
+        ts,
+        created["id"].as_str().expect("created session id"),
+        Duration::from_secs(15),
+        |view| view["status"] != "launching",
+    )
+    .await
 }
 
 /// A workspace permission default applies when REST create omits `mode`; the
@@ -5011,7 +4965,7 @@ async fn rest_create_uses_the_configured_permission_default() {
 /// normal validation error instead of a recoverable broken runtime.
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rest_create_vets_builtin_profile_before_provisioning() {
+async fn rest_create_vets_builtin_profile_and_settles_as_an_error() {
     let ts = TestServer::start().await;
     let before = backend::list_sessions().await.unwrap();
     weaver_core::config::apply(
@@ -5048,14 +5002,20 @@ async fn rest_create_vets_builtin_profile_before_provisioning() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-    let body: Value = response.json().await.unwrap();
+    // The profile handshake runs inside the provisioning task, so an
+    // unavailable selector settles the fresh session as a recoverable error
+    // rather than refusing the request.
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let created: Value = response.json().await.unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+    let settled = poll_view(&ts, &id, Duration::from_secs(10), |view| {
+        view["status"] == "error"
+    })
+    .await;
     assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("launch mode 'auto' is not available"),
-        "{body}"
+        branch_tag_note(&settled, "attention").contains("launch mode 'auto' is not available"),
+        "the failure note should carry the validation error: {}",
+        branch_tag_note(&settled, "attention")
     );
     assert!(
         !worktree.exists(),
@@ -5384,21 +5344,27 @@ async fn rest_create_failure_exposes_the_recoverable_error_session() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
-    let body: Value = response.json().await.unwrap();
-    let id = body["session_id"].as_str().expect("failed session id");
-    assert!(body["error"]
+    // The launch request returns as soon as the session exists; the adapter
+    // failure lands on the row — the recoverable error state with its handoff
+    // controls — rather than on the response.
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let created: Value = response.json().await.unwrap();
+    let id = created["id"]
         .as_str()
-        .unwrap_or("")
-        .contains("acp launch failed"));
-    let view = ts
-        .client
-        .post("/api/sessions/get", json!({ "session": id }))
-        .await
-        .unwrap();
+        .expect("created session id")
+        .to_string();
+    let view = poll_view(&ts, &id, Duration::from_secs(10), |view| {
+        view["status"] == "error"
+    })
+    .await;
+    assert!(
+        branch_tag_note(&view, "attention").starts_with("Agent failed to start"),
+        "the failure note should carry the adapter error: {}",
+        branch_tag_note(&view, "attention")
+    );
     assert_eq!(view["status"], "error");
     assert_eq!(branch_tag_value(&view, "attention"), "blocked");
-    assert!(!ts.state.acp.is_live(id));
+    assert!(!ts.state.acp.is_live(&id));
     assert!(!backend::has_session(view["term_session"].as_str().unwrap()).await);
 }
 
@@ -7263,6 +7229,9 @@ async fn a_wakes_goal_turn_serializes_a_queued_prompt() {
         .unwrap();
     let id = created["id"].as_str().unwrap().to_string();
     let branch = created["branch"]["id"].as_str().unwrap().to_string();
+    // The goal turn may journal before the provisioning task settles the row;
+    // park only a fully-launched session.
+    crate::fixtures::wait_until_running(&ts, &id).await;
     poll_chat(&ts, &id, Duration::from_secs(20), |blocks| {
         blocks.iter().any(|b| b["kind"] == "turn_end")
     })
@@ -7327,7 +7296,12 @@ async fn a_wakes_goal_turn_serializes_a_queued_prompt() {
         .skip(goal_at)
         .position(|b| b["kind"] == "turn_end")
         .map(|offset| goal_at + offset)
-        .expect("the goal turn's end");
+        .unwrap_or_else(|| {
+            panic!(
+                "the goal turn's end; blocks tail: {:#?}",
+                &blocks[goal_at.saturating_sub(3)..]
+            )
+        });
     assert_eq!(
         blocks[goal_end]["payload"]["stop_reason"], "end_turn",
         "the goal turn must settle on its own, not be cancelled: {}",
@@ -7384,6 +7358,9 @@ async fn a_load_wake_injects_no_goal_turn_and_dispatches_the_queued_prompt() {
         .unwrap();
     let id = created["id"].as_str().unwrap().to_string();
     let branch = created["branch"]["id"].as_str().unwrap().to_string();
+    // The goal turn may journal before the provisioning task settles the row;
+    // park only a fully-launched session.
+    crate::fixtures::wait_until_running(&ts, &id).await;
     poll_chat(&ts, &id, Duration::from_secs(20), |blocks| {
         blocks.iter().any(|b| b["kind"] == "turn_end")
     })

@@ -100,7 +100,7 @@ effort = "unknown-effort"
         .await
         .unwrap();
     assert_eq!(created["agent_kind"], "shell");
-    assert_eq!(created["status"], "running");
+    crate::fixtures::wait_until_running(&ts, created["id"].as_str().unwrap()).await;
     let work_dir = Path::new(created["work_dir"].as_str().unwrap());
     assert_eq!(
         observed_environment(work_dir).await,

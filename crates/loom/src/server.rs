@@ -109,6 +109,7 @@ pub async fn run(addr: &str) -> Result<()> {
         trigger,
         acp: crate::acp::AcpRegistry::new(),
         launch_gate: crate::launch_gate::RepoLaunchGate::default(),
+        live_launches: Default::default(),
     };
 
     // A process can exit between publishing a lifecycle transition and

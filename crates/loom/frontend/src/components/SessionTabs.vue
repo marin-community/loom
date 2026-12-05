@@ -76,7 +76,7 @@ const tabs = computed(() => {
       >
     </button>
     <!-- The tab row's right side is otherwise dead space — hosts compact,
-         always-relevant extras (the scratch file strip on the detail page). -->
+         always-relevant extras (the scratch attach strip on the detail page). -->
     <div class="ml-auto flex min-w-0 items-center">
       <slot name="right" />
     </div>

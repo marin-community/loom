@@ -28,6 +28,45 @@ test.describe('session detail view', () => {
     await expect(page.getByText(/couldn't acknowledge the channel/i)).toHaveCount(0);
   });
 
+  test('a launching session reads as in-progress until its agent is up', async ({
+    page,
+    weaver,
+  }) => {
+    const s = await weaver.seedSession({
+      goal: 'Still provisioning',
+      name: 'launching-state',
+    });
+    // Pin the detail reads to the `launching` state: a deferred launch's row
+    // exists before its clone/worktree/agent do, and the page must say so
+    // plainly rather than looking stuck or dead.
+    let pinned = true;
+    await page.route('**/api/sessions/get', async (route) => {
+      const operands = route.request().postDataJSON() as { session?: string };
+      if (operands?.session !== s.id || !pinned) return route.fallback();
+      const response = await route.fetch();
+      const current = (await response.json()) as Record<string, unknown>;
+      await route.fulfill({
+        response,
+        json: { ...current, status: 'launching' },
+      });
+    });
+    await page.goto(`${weaver.baseUrl}/s/${s.id}`);
+    await expect(page.getByRole('heading', { name: 'launching-state' })).toBeVisible();
+    await expect(page.getByTestId('conversation-state')).toHaveText(
+      /Launching — preparing the session/,
+    );
+
+    // Once provisioning finishes, the page settles into the live view: the
+    // state line lifts and the agent pane is reachable. (The status-change
+    // event landed while the reads were still pinned, so the reload stands in
+    // for the SSE-driven refresh.)
+    pinned = false;
+    await page.reload();
+    await expect(page.getByTestId('conversation-state')).toHaveText(/Working/, {
+      timeout: 15000,
+    });
+  });
+
   test('session exit commands are discoverable without stealing text input', async ({
     page,
     weaver,
@@ -446,27 +485,33 @@ test.describe('session detail view', () => {
       .toBe(false);
   });
 
-  test('scratch files list and remove from the tab row', async ({ page, weaver }) => {
+  test('scratch attachments share one bounded browse and drop target', async ({ page, weaver }) => {
     const s = await weaver.seedSession({
       goal: 'Hold my files',
       name: 'scratch-task',
     });
 
-    // Files arrive through the composer's Attach control or its drop target;
-    // the tab-row view only lists and removes them.
-    for (const name of ['notes.txt', 'dropped.txt']) {
-      const response = await fetch(
-        `${weaver.baseUrl}/api/sessions/scratch/write?session=${encodeURIComponent(s.id)}&name=${encodeURIComponent(name)}`,
-        { method: 'POST', body: Buffer.from('hello') },
-      );
-      expect(response.ok, await response.text()).toBe(true);
-    }
-
     await page.goto(`${weaver.baseUrl}/s/${s.id}`);
     const panel = page.getByTestId('scratch-panel');
-    await expect(panel.getByRole('button', { name: 'Attach' })).toHaveCount(0);
-    await expect(panel.getByTestId('scratch-dropzone')).toHaveCount(0);
+    await expect(panel.getByRole('button', { name: 'Attach' })).toBeVisible();
 
+    // The Attach affordance drives a hidden file input.
+    await panel.locator('input[type=file]').setInputFiles({
+      name: 'notes.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('hello'),
+    });
+    await expect(panel.getByText('notes.txt')).toBeVisible();
+
+    // The same bounded component accepts a drop from files.length even when
+    // DataTransfer.types does not advertise Files.
+    const dataTransfer = await page.evaluateHandle(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File(['drop'], 'dropped.txt', { type: 'text/plain' }));
+      Object.defineProperty(dt, 'types', { value: ['text/plain'] });
+      return dt;
+    });
+    await page.getByTestId('scratch-dropzone').dispatchEvent('drop', { dataTransfer });
     const scratchMenuButton = panel.getByRole('button', {
       name: 'Scratch files, 2 attached',
     });
@@ -474,7 +519,15 @@ test.describe('session detail view', () => {
     await scratchMenuButton.click();
     const scratchMenu = panel.getByTestId('scratch-menu');
     await expect(scratchMenu.getByText('dropped.txt')).toBeVisible();
-    await expect(scratchMenu.getByText('notes.txt')).toBeVisible();
+
+    // Both landed server-side in the worktree's scratch/.
+    const res = await fetch(`${weaver.baseUrl}/api/sessions/scratch/list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ session: s.id }),
+    });
+    const listed = ((await res.json()) as { name: string }[]).map((f) => f.name).sort();
+    expect(listed).toEqual(['dropped.txt', 'notes.txt']);
 
     // The collection menu's ✕ removes that file.
     await scratchMenu.getByRole('menuitem', { name: 'Remove notes.txt' }).click();

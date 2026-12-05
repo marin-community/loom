@@ -10,6 +10,7 @@ const props = defineProps<{ status: string }>();
 // to neutral.
 const palette: Record<string, string> = {
   created: 'bg-subtle text-muted',
+  launching: 'bg-info-soft text-info ring-1 ring-inset ring-info-line/30',
   running: 'bg-ok-soft text-ok ring-1 ring-inset ring-ok-line/30',
   orphaned: 'bg-subtle text-muted',
   suspended: 'bg-subtle text-muted',
