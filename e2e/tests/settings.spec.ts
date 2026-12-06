@@ -281,3 +281,47 @@ for line in sys.stdin:
     await expect(page).toHaveURL(`${weaver.baseUrl}/`);
   });
 });
+
+test.describe('settings · layout', () => {
+  test('scrolling stops at the shell instead of moving the document behind the status bar', async ({
+    page,
+    weaver,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto(`${weaver.baseUrl}/settings?tab=agents`);
+    await expect(page.getByTestId('profile-editor')).toBeVisible();
+
+    const shellMain = page.locator('main').first();
+    const metrics = await shellMain.evaluate((element) => ({
+      scrollHeight: element.scrollHeight,
+      clientHeight: element.clientHeight,
+    }));
+    // The Agents pane is taller than the viewport, so it is the shell's own
+    // scroll container — not the document — that should absorb the wheel.
+    expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight);
+    expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeLessThanOrEqual(
+      await page.evaluate(() => window.innerHeight),
+    );
+
+    const statusBar = page.getByTestId('status-bar');
+    const statusBox = await statusBar.boundingBox();
+    expect(statusBox).not.toBeNull();
+    await page.mouse.move(
+      statusBox!.x + statusBox!.width / 2,
+      statusBox!.y + statusBox!.height / 2,
+    );
+    await page.mouse.wheel(0, 600);
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+    await expect.poll(() => shellMain.evaluate((element) => element.scrollTop)).toBe(0);
+
+    const contentBox = await shellMain.boundingBox();
+    expect(contentBox).not.toBeNull();
+    await page.mouse.move(
+      contentBox!.x + contentBox!.width / 2,
+      contentBox!.y + contentBox!.height / 2,
+    );
+    await page.mouse.wheel(0, 600);
+    await expect.poll(() => shellMain.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+  });
+});
