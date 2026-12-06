@@ -2,6 +2,7 @@
 //! definitions merge into `agents.list`, and launching a session with one.
 
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::json;
 use serial_test::serial;
@@ -261,6 +262,71 @@ async fn launch_a_session_with_a_custom_agent() {
             "agent '{agent}' must be rejected at create time"
         );
     }
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adapter_starting_does_not_block_another_launch_in_the_same_repo() {
+    let ts = TestServer::start().await;
+    let barrier = tempfile::tempdir().unwrap();
+    let entered = barrier.path().join("entered");
+    let release = barrier.path().join("release");
+    let adapter = format!(
+        "touch \"{}\"; until test -f \"{}\"; do sleep 0.02; done; exec {}",
+        entered.display(),
+        release.display(),
+        crate::fixtures::fake_acp_agent_cmd(),
+    );
+    ts.client
+        .post(
+            "/api/agents/custom/create",
+            json!({
+                "name": "paused-adapter",
+                "label": "Paused adapter",
+                "protocol": "acp",
+                "launch": adapter,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let client = ts.client.clone();
+    let cwd = ts.cwd();
+    let mut starting = tokio::spawn(async move {
+        client
+            .post(
+                "/api/sessions/launch",
+                json!({ "name": "first", "cwd": cwd, "agent": "paused-adapter" }),
+            )
+            .await
+    });
+    tokio::select! {
+        result = &mut starting => panic!("adapter exited before reaching the barrier: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(10), async {
+            while !entered.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }) => result.expect("adapter reached the barrier"),
+    }
+
+    let independent = tokio::time::timeout(
+        Duration::from_secs(5),
+        ts.client.post(
+            "/api/sessions/launch",
+            json!({ "name": "second", "cwd": ts.cwd(), "agent": "shell" }),
+        ),
+    )
+    .await;
+    std::fs::write(&release, "").unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(10), starting)
+        .await
+        .expect("first launch completes after releasing the adapter")
+        .unwrap()
+        .unwrap();
+    let second = independent
+        .expect("second launch completes while the first adapter is paused")
+        .unwrap();
+    assert_ne!(first["id"], second["id"]);
 }
 
 #[serial]

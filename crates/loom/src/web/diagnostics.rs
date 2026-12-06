@@ -300,12 +300,10 @@ async fn automation_runs(db: &Db) -> Result<DiagnosticRunSummary> {
             },
         )
         .collect();
-    let stale_before = (chrono::Utc::now() - chrono::Duration::minutes(5))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let stale_creating = sqlx::query_scalar(
         "SELECT COUNT(*) FROM automation_runs WHERE status = 'creating' AND updated_at <= ?",
     )
-    .bind(stale_before)
+    .bind(crate::runs::stale_provisioning_cutoff())
     .fetch_one(db)
     .await?;
     let recent_failures = sqlx::query_as::<_, RunFailureRow>(
@@ -577,7 +575,7 @@ async fn render_metrics(db: &Db, view: &DiagnosticsView) -> Result<String> {
     append_help(
         &mut output,
         "loom_automation_runs_stale_creating",
-        "Automation runs left in creating state for more than five minutes.",
+        "Automation runs whose one-minute provisioning lease has expired.",
         "gauge",
     );
     writeln!(
