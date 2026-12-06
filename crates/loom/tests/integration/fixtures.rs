@@ -110,9 +110,18 @@ pub struct TestServer {
     pub state: AppState,
     repo: TempDir,
     _home: TempDir,
+    /// Held for the server's lifetime so a test that forgot `#[serial]` still
+    /// cannot rewrite the globals another live server depends on.
+    _serial: tokio::sync::MutexGuard<'static, ()>,
     /// Fails the test loudly on a deadlock instead of hanging the suite.
     _watchdog: Watchdog,
 }
+
+/// Serializes every live `TestServer`, not just construction. The harness
+/// rewrites process-global env (`WEAVER_HOME`, `WEAVER_API`,
+/// `WEAVER_TAPESTRY_BIN`), so two servers alive at once cross-wire their
+/// databases and terminal sockets.
+static TEST_SERVER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 enum GithubFixture {
     Production,
@@ -218,6 +227,9 @@ impl TestServer {
     }
 
     async fn start_inner(github: GithubFixture, initialize_repo: bool) -> Self {
+        // The env below is process-global, so no other server may be alive
+        // while this one reads it or runs.
+        let serial = TEST_SERVER_LOCK.lock().await;
         // Armed before any I/O, so a hang during setup is caught too.
         let watchdog = Watchdog::start();
         // Isolate weaver state in a temp home (its own db) for the lifetime of
@@ -329,6 +341,7 @@ impl TestServer {
             addr,
             ide,
             state: state_clone,
+            _serial: serial,
             _watchdog: watchdog,
             repo,
             _home: home,
