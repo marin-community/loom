@@ -806,6 +806,12 @@ create, immutable thereafter. The row's
 protocol — not the agent kind — is what every downstream path (launch, lifecycle,
 drive routes, adopt, archive) branches on.
 
+Each automation channel records its own provisioning reservation in the
+database. Launches share the checkout lock while fetching refs, allocating
+worktrees, and reserving a branch slot. Once the new session row reserves that
+slot and counts against its profile, an unrelated session can provision while
+the first agent starts.
+
 Codex ACP's `agent` mode uses the workspace-write sandbox. Loom sets
 `sandbox_workspace_write.network_access` and enables Codex's network proxy with
 only `127.0.0.1`, `localhost`, and the ContainerRunner's `loom` network alias

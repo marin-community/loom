@@ -1846,7 +1846,7 @@ async fn op_launches_resolve(
         name => name,
     };
     let _profile_permit = st.launch_gate.acquire_profile(profile_name).await;
-    let _resolver_permit = st.launch_gate.acquire_resolver().await;
+    let _resolver_permit = st.launch_gate.read_resolver().await;
     Ok(super::launches::resolve_launch(
         st,
         &input.selection,

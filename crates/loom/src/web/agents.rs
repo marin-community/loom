@@ -141,7 +141,7 @@ async fn custom_create_operation(
     input: ops::custom::create::Input,
 ) -> ApiResult<ops::custom::create::Output> {
     let st = context.state;
-    let _resolver = st.launch_gate.acquire_resolver().await;
+    let _resolver = st.launch_gate.write_resolver().await;
     let name = input.name.trim().to_string();
     custom_agents::validate_name(&name).map_err(AppError::bad_request)?;
     if custom_agents::exists(&st.db, &name).await? {
@@ -171,7 +171,7 @@ async fn custom_update_operation(
     input: ops::custom::update::Input,
 ) -> ApiResult<ops::custom::update::Output> {
     let st = context.state;
-    let _resolver = st.launch_gate.acquire_resolver().await;
+    let _resolver = st.launch_gate.write_resolver().await;
     if !custom_agents::exists(&st.db, &input.name).await? {
         return Err(AppError::not_found("custom agent"));
     }
@@ -196,7 +196,7 @@ async fn custom_delete_operation(
     input: ops::custom::delete::Input,
 ) -> ApiResult<ops::custom::delete::Output> {
     let st = context.state;
-    let _resolver = st.launch_gate.acquire_resolver().await;
+    let _resolver = st.launch_gate.write_resolver().await;
     custom_agents::remove(&st.db, &input.name).await?;
     custom_agents_view(&st.db).await
 }

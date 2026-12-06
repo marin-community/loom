@@ -308,29 +308,31 @@ async fn origin_default_branch(dir: &Path) -> Option<String> {
     None
 }
 
-/// The base a freshly-launched session should fork from: the repo's default
-/// branch on `origin`, **fetched fresh**, so new work always starts from the
-/// latest mainline rather than whatever the launching checkout happens to have
-/// checked out (and possibly stale). Returns the `origin/<default>` ref, which
-/// the diff machinery already treats as a first-class base (see
-/// [`merge_base_fresh`]).
+/// Whether the caller has already refreshed the remote-tracking refs.
+pub enum DefaultBaseRefresh {
+    Fetch,
+    AlreadyFetched,
+}
+
+/// Pick the default branch on `origin` as the launch base. Managed launches
+/// pass `AlreadyFetched` after refreshing refs with their repository credential.
 ///
 /// Degrades gracefully: with no `origin` remote (a local-only repo, or the test
 /// harness) it falls back to the local current branch, the historical default.
 /// A failed fetch (offline) is non-fatal — the existing `origin/<default>`
 /// tracking ref is used as-is; only if that ref doesn't resolve at all do we
 /// fall back to the current branch.
-pub async fn default_base(dir: &Path) -> Result<String> {
+pub async fn default_base(dir: &Path, refresh: DefaultBaseRefresh) -> Result<String> {
     if !has_remote(dir, "origin").await {
         tracing::debug!(dir = %dir.display(), "no origin remote; falling back to current branch");
         return current_branch(dir).await;
     }
     if let Some(default) = origin_default_branch(dir).await {
-        // Best-effort: refresh the tracking ref so the fork point is current.
-        // Ignore network failures — a stale ref still beats the local branch.
-        tracing::info!(dir = %dir.display(), branch = %default, "fetching origin to refresh default base");
-        let fetch_result = git(dir, &["fetch", "origin", &default]).await;
-        tracing::debug!(dir = %dir.display(), branch = %default, ok = fetch_result.is_ok(), "fetch of default branch completed");
+        if matches!(refresh, DefaultBaseRefresh::Fetch) {
+            tracing::info!(dir = %dir.display(), branch = %default, "fetching origin to refresh default base");
+            let fetch_result = git(dir, &["fetch", "origin", &default]).await;
+            tracing::debug!(dir = %dir.display(), branch = %default, ok = fetch_result.is_ok(), "fetch of default branch completed");
+        }
         let remote_ref = format!("origin/{default}");
         if revision_exists(dir, &remote_ref).await {
             tracing::debug!(dir = %dir.display(), base = %remote_ref, "using fresh origin default as launch base");
@@ -863,7 +865,10 @@ mod tests {
         run(dir, &["config", "user.email", "t@t.t"]).await;
         run(dir, &["config", "user.name", "t"]).await;
         commit(dir, "T0").await;
-        assert_eq!(default_base(dir).await.unwrap(), "main");
+        assert_eq!(
+            default_base(dir, DefaultBaseRefresh::Fetch).await.unwrap(),
+            "main"
+        );
     }
 
     /// With an `origin` remote, the launch base is the remote's default branch
@@ -886,7 +891,21 @@ mod tests {
         run(dir, &["fetch", "-q", "origin"]).await;
         run(dir, &["remote", "set-head", "origin", "main"]).await;
 
-        assert_eq!(default_base(dir).await.unwrap(), "origin/main");
+        let first = resolve_commit(dir, "origin/main").await.unwrap();
+        commit(dir, "T1").await;
+        let second = resolve_commit(dir, "main").await.unwrap();
+        run(dir, &["push", "-q", &remote_url, "main"]).await;
+        run(dir, &["update-ref", "refs/remotes/origin/main", &first]).await;
+
+        let base = default_base(dir, DefaultBaseRefresh::AlreadyFetched)
+            .await
+            .unwrap();
+        assert_eq!(base, "origin/main");
+        assert_eq!(resolve_commit(dir, &base).await.unwrap(), first);
+
+        let base = default_base(dir, DefaultBaseRefresh::Fetch).await.unwrap();
+        assert_eq!(base, "origin/main");
+        assert_eq!(resolve_commit(dir, &base).await.unwrap(), second);
     }
 
     /// A base that exists only on `origin` — never fetched into this checkout —
