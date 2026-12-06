@@ -12,3 +12,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# Feature-unifies with the main tokio dependency: the smoke tests drive the
+# fixture binaries as child processes under a timeout.
+tokio = { version = "1", features = ["io-util", "process", "time"] }
