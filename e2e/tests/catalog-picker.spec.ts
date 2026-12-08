@@ -34,16 +34,11 @@ test.describe('the catalogue-driven model picker', () => {
     // `cursor-agent` binary and the fixture adapter fill. Cursor opts into
     // the parameterized model picker at initialize, so the fixture serves
     // bare model ids with per-model options — the seam the live picker runs
-    // on. The fixture advertises only default/plan modes, so the session's
-    // mode must leave the profile's `auto` behind too.
+    // on — and answers in Cursor's own mode vocabulary, so the profile's
+    // default posture maps to Cursor's `agent` mode and validates as live.
     await page.getByTestId('launch-settings').locator('summary').click();
     await page.getByTestId('override-agent').click();
     await page.getByRole('option', { name: 'Cursor', exact: true }).click();
-    await page.getByTestId('override-mode').click();
-    await page
-      .getByTestId('model-options')
-      .getByRole('option', { name: 'default', exact: true })
-      .click();
 
     // The model combobox offers the catalogue the first-boot gate probed —
     // the fixture's models, not a code-shipped list.

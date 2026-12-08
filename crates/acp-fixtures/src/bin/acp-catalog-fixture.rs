@@ -267,6 +267,20 @@ impl CatalogFixture {
     }
 
     fn modes(&self, session: &Session) -> SessionModeState {
+        // A client that opted into the parameterized picker is Cursor-shaped,
+        // and Cursor brings its own mode vocabulary: `agent` (its default,
+        // routing every tool call through approval), `plan` and `ask`.
+        if *self.parameterized_picker.lock().unwrap() {
+            let current = session.mode.as_deref().unwrap_or("agent");
+            return SessionModeState::new(
+                SessionModeId::new(current),
+                vec![
+                    SessionMode::new(SessionModeId::new("agent"), "Agent"),
+                    SessionMode::new(SessionModeId::new("plan"), "Plan"),
+                    SessionMode::new(SessionModeId::new("ask"), "Ask"),
+                ],
+            );
+        }
         let current = session.mode.as_deref().unwrap_or("default");
         SessionModeState::new(
             SessionModeId::new(current),
