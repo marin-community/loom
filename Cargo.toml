@@ -17,6 +17,7 @@ members = [
     "crates/loom-deliver",
     "crates/loom",
     "crates/tapestry",
+    "crates/acp-fixtures",
 ]
 # weaver-py is the PyO3 extension module: a `cdylib` linking libpython, built by
 # maturin into a wheel — not a `cargo build --workspace` artifact. It is kept out
@@ -25,6 +26,14 @@ members = [
 # which is fine: deps pointing *into* members don't pull the excluded crate back
 # in.
 exclude = ["crates/weaver-py"]
+
+# `agent-client-protocol-test` is only published inside the rust-sdk git repo
+# (publish = false), so it is fetched as a git dependency. Without this patch
+# its in-repo `agent-client-protocol` would compile a second, separate copy of
+# the core crate; the pin unifies it with the crates.io release of the same
+# version every workspace crate uses.
+[patch."https://github.com/agentclientprotocol/rust-sdk"]
+agent-client-protocol = "5.6.1"
 
 # Workspace code is I/O-bound orchestration — git subprocesses, sqlite, HTTP —
 # so optimizing it for size rather than speed costs nothing observable and buys

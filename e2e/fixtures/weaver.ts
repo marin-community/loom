@@ -1,8 +1,8 @@
 import { test as base, expect } from '@playwright/test';
 import { type ChildProcess, execFileSync, spawn } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join, resolve } from 'path';
+import { delimiter, join, resolve } from 'path';
 
 // Repo layout: this file lives at <weaver>/e2e/fixtures/weaver.ts
 const WEAVER_ROOT = join(__dirname, '..', '..');
@@ -384,6 +384,166 @@ interface ServerHandle {
 
 interface WorkerFixtures {
   server: ServerHandle;
+  catalogServer: ServerHandle;
+}
+
+/** A booted server: the handle a test uses plus what teardown needs. */
+interface BootedServer extends ServerHandle {
+  server: ChildProcess;
+  tmpDir: string;
+}
+
+/** Boot one isolated loom server for a worker. `configure` may mutate the env
+ *  before the process spawns — a fixture flips catalogue behaviour there;
+ *  `bootTimeoutMs` bounds the wait for the listening line, because a boot that
+ *  runs the first-boot catalogue gate needs a budget past the gate's own cap. */
+async function bootLoomServer(
+  configure: (env: NodeJS.ProcessEnv, tmpDir: string) => void,
+  bootTimeoutMs = 20_000,
+): Promise<BootedServer> {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'weaver-e2e-'));
+  const weaverHome = join(tmpDir, 'home');
+  const dbPath = join(tmpDir, 'db.sqlite');
+  const repoPath = join(tmpDir, 'repo');
+  mkdirSync(weaverHome, { recursive: true });
+  makeRepo(repoPath);
+
+  // Per-worker env: every spawned Loom process sees the same
+  // WEAVER_HOME / WEAVER_DB so they share one database. The private WEAVER_HOME
+  // also scopes the Tapestry control sockets, so a worker's terminals never
+  // collide with another worker's or the user's real sessions. Set both the
+  // socket directory and local runner explicitly because a suite launched
+  // inside Loom inherits the production container's placement variables.
+  // WEAVER_TAPESTRY_BIN points loom at the sibling supervisor binary built
+  // alongside it.
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    WEAVER_HOME: weaverHome,
+    WEAVER_DB: dbPath,
+    WEAVER_TAPESTRY_DIR: join(weaverHome, 'sock'),
+    WEAVER_TAPESTRY_BIN: join(CARGO_TARGET_DIR, 'debug', 'tapestry'),
+    LOOM_RUNNER: 'local',
+    RUST_LOG: 'loom=warn,weaver_core=warn',
+    // Seed an operator: loom refuses to boot with no owner configured, and
+    // loopback trust authenticates every test request as this primary user
+    // (so the page is signed in without an OAuth round-trip).
+    LOOM_OWNER_GITHUB: 'loom-e2e-owner',
+  };
+  // A suite launched from inside a real Loom session inherits that
+  // session's scoped bearer. It belongs to another database and explicit
+  // invalid credentials correctly cannot fall through to loopback trust.
+  delete childEnv.LOOM_TOKEN;
+  // Same leak, other direction: the production container points loom at
+  // the deployed SPA bundle, which would shadow the freshly built bundle
+  // this suite exists to exercise.
+  delete childEnv.WEAVER_STATIC_DIR;
+  configure(childEnv, tmpDir);
+
+  // Bind to a random free port (0) and parse the actual port from stdout.
+  const server: ChildProcess = spawn(LOOM_BINARY, ['server', 'run', '--addr', '127.0.0.1:0'], {
+    env: childEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let baseUrl = '';
+  let serverLog = '';
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(
+      () =>
+        reject(
+          new Error(`loom did not start in ${bootTimeoutMs / 1000}s. Output:\n${serverLog}`),
+        ),
+      bootTimeoutMs,
+    );
+    const onData = (chunk: Buffer) => {
+      serverLog += chunk.toString();
+      const m = serverLog.match(/listening on (http:\/\/[\d.]+:\d+)/);
+      if (m && !baseUrl) {
+        baseUrl = m[1];
+        clearTimeout(timer);
+        resolve();
+      }
+    };
+    server.stdout!.on('data', onData);
+    server.stderr!.on('data', onData);
+    server.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    server.on('exit', (code) => {
+      if (!baseUrl) {
+        clearTimeout(timer);
+        reject(new Error(`loom exited with code ${code} before listening:\n${serverLog}`));
+      }
+    });
+  });
+
+  // Wait for the API to actually answer.
+  let healthy = false;
+  for (let i = 0; i < 50; i++) {
+    try {
+      const res = await fetch(`${baseUrl}/api/health`);
+      if (res.ok) {
+        healthy = true;
+        break;
+      }
+    } catch {
+      /* not ready */
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  if (!healthy) throw new Error(`loom /api/health never returned ok:\n${serverLog}`);
+
+  // Pin the Loom CLI subprocesses (setStatus, seedConversation, the
+  // artifact helpers) at THIS server. `childEnv` spreads `process.env`, so
+  // without this override they inherit any ambient `WEAVER_API` — e.g. when the
+  // suite runs from inside a Loom session — and hit the wrong server, 404ing on
+  // this server's branches.
+  childEnv.WEAVER_API = baseUrl;
+
+  // `shell` is no longer a builtin agent: define it as a command-less custom
+  // agent (execs a bare login shell, hookless → `running` immediately). This
+  // gives every test its cheap, deterministic no-op agent and must exist
+  // before the `agent.default` patch below validates against it.
+  await fetchJson(`${baseUrl}/api/agents/custom/create`, {
+    method: 'POST',
+    body: JSON.stringify({ name: 'shell', label: 'Shell' }),
+  });
+
+  // UI-created sessions should use a plain shell, never the real claude CLI.
+  await fetchJson(`${baseUrl}/api/settings/patch`, {
+    method: 'POST',
+    body: JSON.stringify({ changes: { 'agent.default': 'shell' } }),
+  });
+
+  return { baseUrl, repoPath, childEnv, server, tmpDir };
+}
+
+/** Worker teardown for a booted server: delete every session (which kills its
+ *  tapestry supervisor), stop the server, and remove temp dirs. Everything
+ *  here is scoped to this worker's private WEAVER_HOME, so the user's real
+ *  sessions are never touched. */
+async function stopLoomServer(booted: BootedServer): Promise<void> {
+  await deleteAllSessions(booted.baseUrl);
+  await new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        resolve();
+      }
+    };
+    const force = setTimeout(() => {
+      booted.server.kill('SIGKILL');
+      finish();
+    }, 5_000);
+    booted.server.on('exit', () => {
+      clearTimeout(force);
+      finish();
+    });
+    booted.server.kill('SIGTERM');
+  });
+  rmSync(booted.tmpDir, { recursive: true, force: true });
 }
 
 export const test = base.extend<{ weaver: WeaverFixture }, WorkerFixtures>({
@@ -394,148 +554,50 @@ export const test = base.extend<{ weaver: WeaverFixture }, WorkerFixtures>({
   // port — the home also scopes the tapestry terminal sockets), so they run in
   // parallel safely — see playwright.config.ts.
   server: [
-    async ({}, use, workerInfo) => {
-      const tmpDir = mkdtempSync(join(tmpdir(), 'weaver-e2e-'));
-      const weaverHome = join(tmpDir, 'home');
-      const dbPath = join(tmpDir, 'db.sqlite');
-      const repoPath = join(tmpDir, 'repo');
-      mkdirSync(weaverHome, { recursive: true });
-      makeRepo(repoPath);
-
-      // Per-worker env: every spawned Loom process sees the same
-      // WEAVER_HOME / WEAVER_DB so they share one database. The private WEAVER_HOME
-      // also scopes the Tapestry control sockets, so a worker's terminals never
-      // collide with another worker's or the user's real sessions. Set both the
-      // socket directory and local runner explicitly because a suite launched
-      // inside Loom inherits the production container's placement variables.
-      // WEAVER_TAPESTRY_BIN points loom at the sibling supervisor binary built
-      // alongside it.
-      const childEnv: NodeJS.ProcessEnv = {
-        ...process.env,
-        WEAVER_HOME: weaverHome,
-        WEAVER_DB: dbPath,
-        WEAVER_TAPESTRY_DIR: join(weaverHome, 'sock'),
-        WEAVER_TAPESTRY_BIN: join(CARGO_TARGET_DIR, 'debug', 'tapestry'),
-        LOOM_RUNNER: 'local',
+    async ({}, use) => {
+      const booted = await bootLoomServer((env) => {
         // Keep the model lists deterministic: a background probe landing
-        // mid-test would swap the catalogue a spec just read. The catalogue has
-        // its own Rust coverage.
-        LOOM_CATALOG_DISABLED: '1',
-        RUST_LOG: 'loom=warn,weaver_core=warn',
-        // Seed an operator: loom refuses to boot with no owner configured, and
-        // loopback trust authenticates every test request as this primary user
-        // (so the page is signed in without an OAuth round-trip).
-        LOOM_OWNER_GITHUB: 'loom-e2e-owner',
-      };
-      // A suite launched from inside a real Loom session inherits that
-      // session's scoped bearer. It belongs to another database and explicit
-      // invalid credentials correctly cannot fall through to loopback trust.
-      delete childEnv.LOOM_TOKEN;
-      // Same leak, other direction: the production container points loom at
-      // the deployed SPA bundle, which would shadow the freshly built bundle
-      // this suite exists to exercise.
-      delete childEnv.WEAVER_STATIC_DIR;
-
-      // Bind to a random free port (0) and parse the actual port from stdout.
-      const server: ChildProcess = spawn(LOOM_BINARY, ['server', 'run', '--addr', '127.0.0.1:0'], {
-        env: childEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        // mid-test would swap the catalogue a spec just read. The catalogue
+        // has its own Rust coverage, plus the `catalogServer` fixture below
+        // for the browser journey against a live probe.
+        env.LOOM_CATALOG_DISABLED = '1';
       });
+      await use(booted);
+      await stopLoomServer(booted);
+    },
+    { scope: 'worker' },
+  ],
 
-      let baseUrl = '';
-      let serverLog = '';
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(
-          () => reject(new Error(`loom did not start in 20s. Output:\n${serverLog}`)),
-          20_000,
-        );
-        const onData = (chunk: Buffer) => {
-          serverLog += chunk.toString();
-          const m = serverLog.match(/listening on (http:\/\/[\d.]+:\d+)/);
-          if (m && !baseUrl) {
-            baseUrl = m[1];
-            clearTimeout(timer);
-            resolve();
-          }
-        };
-        server.stdout!.on('data', onData);
-        server.stderr!.on('data', onData);
-        server.on('error', (err) => {
-          clearTimeout(timer);
-          reject(err);
-        });
-        server.on('exit', (code) => {
-          if (!baseUrl) {
-            clearTimeout(timer);
-            reject(new Error(`loom exited with code ${code} before listening:\n${serverLog}`));
-          }
-        });
-      });
-
-      // Wait for the API to actually answer.
-      let healthy = false;
-      for (let i = 0; i < 50; i++) {
-        try {
-          const res = await fetch(`${baseUrl}/api/health`);
-          if (res.ok) {
-            healthy = true;
-            break;
-          }
-        } catch {
-          /* not ready */
+  // A server with the catalogue enabled and every ACP harness pointed at the
+  // `acp-catalog-fixture` adapter: stub `claude` and `cursor-agent` binaries
+  // on PATH make those harnesses read as installed, and the per-harness ACP
+  // command overrides make even a host's real CLIs probe the controlled
+  // fixture, so the first-boot gate fills the catalogue hermetically before
+  // the port opens. The model-picker spec drives the whole gate → probe →
+  // picker → launch journey against it, through the cursor harness so the
+  // probe's `parameterizedModelPicker` opt-in is exercised exactly as it is
+  // live. The boot budget sits past the gate's 60s cap because a fall-through
+  // opens the port that late.
+  catalogServer: [
+    async ({}, use) => {
+      const adapter = join(CARGO_TARGET_DIR, 'debug', 'acp-catalog-fixture');
+      const booted = await bootLoomServer((env, tmpDir) => {
+        const stubDir = join(tmpDir, 'claude-stub');
+        mkdirSync(stubDir, { recursive: true });
+        for (const name of ['claude', 'cursor-agent']) {
+          const stub = join(stubDir, name);
+          writeFileSync(stub, '#!/bin/sh\nexec sleep 3600\n');
+          chmodSync(stub, 0o755);
         }
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      if (!healthy) throw new Error(`loom /api/health never returned ok:\n${serverLog}`);
-
-      // Pin the Loom CLI subprocesses (setStatus, seedConversation, the
-      // artifact helpers) at THIS server. `childEnv` spreads `process.env`, so
-      // without this override they inherit any ambient `WEAVER_API` — e.g. when the
-      // suite runs from inside a Loom session — and hit the wrong server, 404ing on
-      // this server's branches.
-      childEnv.WEAVER_API = baseUrl;
-
-      // `shell` is no longer a builtin agent: define it as a command-less custom
-      // agent (execs a bare login shell, hookless → `running` immediately). This
-      // gives every test its cheap, deterministic no-op agent and must exist
-      // before the `agent.default` patch below validates against it.
-      await fetchJson(`${baseUrl}/api/agents/custom/create`, {
-        method: 'POST',
-        body: JSON.stringify({ name: 'shell', label: 'Shell' }),
-      });
-
-      // UI-created sessions should use a plain shell, never the real claude CLI.
-      await fetchJson(`${baseUrl}/api/settings/patch`, {
-        method: 'POST',
-        body: JSON.stringify({ changes: { 'agent.default': 'shell' } }),
-      });
-
-      await use({ baseUrl, repoPath, childEnv });
-
-      // --- Worker teardown: delete every session (which kills its tapestry
-      // supervisor), stop the server, and remove temp dirs. Everything here is
-      // scoped to this worker's private WEAVER_HOME, so the user's real sessions
-      // are never touched.
-      await deleteAllSessions(baseUrl);
-      await new Promise<void>((resolve) => {
-        let done = false;
-        const finish = () => {
-          if (!done) {
-            done = true;
-            resolve();
-          }
-        };
-        const force = setTimeout(() => {
-          server.kill('SIGKILL');
-          finish();
-        }, 5_000);
-        server.on('exit', () => {
-          clearTimeout(force);
-          finish();
-        });
-        server.kill('SIGTERM');
-      });
-      rmSync(tmpDir, { recursive: true, force: true });
+        env.PATH = `${stubDir}${delimiter}${process.env.PATH}`;
+        env.WEAVER_CLAUDE_ACP_CMD = adapter;
+        env.WEAVER_CODEX_ACP_CMD = adapter;
+        env.WEAVER_OPENCODE_ACP_CMD = adapter;
+        env.WEAVER_CURSOR_ACP_CMD = adapter;
+        env.WEAVER_ANTIGRAVITY_ACP_CMD = adapter;
+      }, 90_000);
+      await use(booted);
+      await stopLoomServer(booted);
     },
     { scope: 'worker' },
   ],
