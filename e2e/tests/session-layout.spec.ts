@@ -71,7 +71,20 @@ async function seedAutomationSession(baseUrl: string, repoPath: string): Promise
     }),
   });
   expect(response.ok).toBe(true);
-  return (await response.json()) as { id: string };
+  const created = (await response.json()) as { id: string };
+  // A launch returns while provisioning still runs in the background; the
+  // layout fixtures below assume the live worktree.
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const settled = (await fetch(`${baseUrl}/api/sessions/get`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ session: created.id }),
+    }).then((r) => r.json())) as { status: string };
+    if (settled.status !== 'launching') return created;
+    if (Date.now() > deadline) throw new Error('seedAutomationSession: stuck launching');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
 
 // A waiter for the preferences patch that saves one workbench key, so a test
