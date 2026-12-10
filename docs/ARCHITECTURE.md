@@ -628,7 +628,9 @@ ingress signal wakes a suspended session transparently before driving it — a
 sent message or prompt (`sessions.send`, `sessions.prompt.create`), a channel
 delivery, an automation run, a GitHub `@loom` trigger, a submitted review —
 and `sessions.wake` (`loom sessions wake` / the Wake action in the row ⋯ and
-Details menus) does it manually.
+Details menus) does it manually. The dashboard parks an open worktree
+debug-shell socket while its session is dormant, so a browser reconnect cannot
+silently undo a suspend; the socket reattaches once the row is running again.
 Wake replays the adoption machinery (respawn + `session/load` reopen for ACP,
 `--continue` for terminal agents), so it costs seconds, not a rebuild: the
 deliberately missing supervisor is never mistaken for an orphaned session, and
