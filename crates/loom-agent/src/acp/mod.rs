@@ -133,7 +133,7 @@ pub enum NewOrLoad {
 }
 
 /// Everything [`start`] needs to bring an ACP session up.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AcpLaunch {
     /// The shell command the relay runs to launch the adapter over stdio.
     pub adapter_cmd: String,
@@ -143,7 +143,7 @@ pub struct AcpLaunch {
     /// supervisor, never on argv).
     pub env: Vec<(String, String)>,
     pub env_clear: bool,
-    /// Provider-neutral ACP v1 stdio MCP server descriptors.
+    /// Provider-neutral ACP v1 MCP server descriptors (stdio and HTTP).
     pub mcp_servers: Vec<Value>,
     /// Operator-approved writable directories outside the session workspace.
     pub additional_directories: Vec<String>,
@@ -171,6 +171,58 @@ pub struct AcpLaunch {
     /// Maximum time to wait for one ACP setup response. Kept on the launch so
     /// integration tests can exercise a silent adapter without a 30-second wait.
     pub setup_timeout: Duration,
+}
+
+fn redact_mcp_server_for_debug(server: &Value) -> Value {
+    let mut redacted = server.clone();
+    if let Some(obj) = redacted.as_object_mut() {
+        for field in ["headers", "env"] {
+            if let Some(entries) = obj.get_mut(field).and_then(Value::as_array_mut) {
+                for entry in entries {
+                    if let Some(entry_obj) = entry.as_object_mut() {
+                        if entry_obj.contains_key("value") {
+                            entry_obj.insert(
+                                "value".to_string(),
+                                Value::String("<redacted>".to_string()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    redacted
+}
+
+impl std::fmt::Debug for AcpLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_env: Vec<(&str, &str)> = self
+            .env
+            .iter()
+            .map(|(k, _)| (k.as_str(), "<redacted>"))
+            .collect();
+        let redacted_mcp_servers: Vec<Value> = self
+            .mcp_servers
+            .iter()
+            .map(redact_mcp_server_for_debug)
+            .collect();
+        f.debug_struct("AcpLaunch")
+            .field("adapter_cmd", &self.adapter_cmd)
+            .field("cwd", &self.cwd)
+            .field("env", &redacted_env)
+            .field("env_clear", &self.env_clear)
+            .field("mcp_servers", &redacted_mcp_servers)
+            .field("additional_directories", &self.additional_directories)
+            .field("new_or_load", &self.new_or_load)
+            .field("mode", &self.mode)
+            .field("initial_model", &self.initial_model)
+            .field("initial_effort", &self.initial_effort)
+            .field("initial_fast", &self.initial_fast)
+            .field("harness", &self.harness)
+            .field("goal", &self.goal)
+            .field("setup_timeout", &self.setup_timeout)
+            .finish()
+    }
 }
 
 const ONE_SHOT_INPUT_MAX_BYTES: usize = 128 * 1024;
@@ -5041,6 +5093,45 @@ mod tests {
             [("effort", "high".to_string())]
         );
         assert_eq!(launch_config_steps(&launch("", "", "")), []);
+    }
+
+    #[test]
+    fn acp_launch_debug_redacts_env_and_mcp_header_secrets() {
+        let launch = AcpLaunch {
+            adapter_cmd: "codex-acp".to_string(),
+            cwd: std::path::PathBuf::from("/tmp/work"),
+            env: vec![("LOOM_TOKEN".to_string(), "secret-loom-token".to_string())],
+            env_clear: true,
+            mcp_servers: vec![serde_json::json!({
+                "type": "http",
+                "name": "loom_remote_marina_read",
+                "url": "https://marina.oa.dev/api/marina/mcp/read/",
+                "headers": [
+                    {"name": "CF-Access-Client-Id", "value": "cf-id-secret-value.access"},
+                    {"name": "CF-Access-Client-Secret", "value": "cf-secret-token-value"},
+                ],
+            })],
+            additional_directories: Vec::new(),
+            new_or_load: NewOrLoad::New {
+                cwd: std::path::PathBuf::from("/tmp/work"),
+                meta: None,
+            },
+            mode: None,
+            initial_model: None,
+            initial_effort: None,
+            initial_fast: None,
+            harness: "codex".to_string(),
+            goal: None,
+            setup_timeout: std::time::Duration::from_secs(1),
+        };
+        let rendered = format!("{launch:?}");
+        assert!(rendered.contains("CF-Access-Client-Id"));
+        assert!(rendered.contains("CF-Access-Client-Secret"));
+        assert!(rendered.contains("LOOM_TOKEN"));
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("cf-id-secret-value.access"));
+        assert!(!rendered.contains("cf-secret-token-value"));
+        assert!(!rendered.contains("secret-loom-token"));
     }
 
     #[tokio::test]

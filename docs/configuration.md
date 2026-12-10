@@ -154,8 +154,9 @@ remote_mcps:
     description: Search and call Marina API operations.
     url: https://marina.example.com/api/marina/mcp/
     auth:
-      type: iap
-      audience: IAP_CLIENT_ID
+      type: cf_access_service_token
+      client_id_env: MARINA_CF_ACCESS_CLIENT_ID
+      client_secret_env: MARINA_CF_ACCESS_CLIENT_SECRET
     enabled: true
 federations: []
 prune: true
