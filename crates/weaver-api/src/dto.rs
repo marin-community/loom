@@ -901,6 +901,10 @@ pub enum RemoteMcpAuth {
     Iap {
         audience: String,
     },
+    CfAccessServiceToken {
+        client_id_env: String,
+        client_secret_env: String,
+    },
 }
 
 /// Body for creating or updating a remote Streamable HTTP MCP server.

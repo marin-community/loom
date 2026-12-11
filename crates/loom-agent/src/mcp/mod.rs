@@ -913,6 +913,26 @@ async fn iap_token_from(endpoint: &str, audience: &str) -> Result<String> {
     Ok(token)
 }
 
+const CF_ACCESS_CLIENT_ID_HEADER: &str = "CF-Access-Client-Id";
+const CF_ACCESS_CLIENT_SECRET_HEADER: &str = "CF-Access-Client-Secret";
+const RESERVED_REMOTE_MCP_ENV_NAMES: &[&str] =
+    &["RUST_BACKTRACE", "DOCKER_HOST", "RIGGING_SECRETS_DIR"];
+
+/// Validate an environment variable name referenced by remote MCP Cloudflare Access
+/// service-token auth. Rejects non-identifiers, overlong names, and Loom-reserved or
+/// boot-only control-plane variables.
+pub fn validate_cf_access_env_name(name: &str, field: &str) -> Result<()> {
+    if name.len() > 128 {
+        bail!("remote MCP auth {field} must be at most 128 bytes");
+    }
+    loom_store::agent_env::validate_name(name)
+        .map_err(|reason| anyhow::anyhow!("remote MCP auth {field}: {reason}"))?;
+    if RESERVED_REMOTE_MCP_ENV_NAMES.contains(&name) {
+        bail!("remote MCP auth {field} '{name}' is reserved by Loom");
+    }
+    Ok(())
+}
+
 fn environment_header(
     runtime_env: &[(String, String)],
     header: &str,
@@ -928,6 +948,81 @@ fn environment_header(
             format!("remote MCP header '{header}' requires environment variable {environment}")
         })?;
     Ok(serde_json::json!({ "name": header, "value": format!("{prefix}{value}") }))
+}
+
+fn resolve_cf_access_env<F>(
+    runtime_env: &[(String, String)],
+    header: &str,
+    env_name: &str,
+    field: &str,
+    process_env: &F,
+) -> Result<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    validate_cf_access_env_name(env_name, field)?;
+    let value = match runtime_env
+        .iter()
+        .rev()
+        .find(|(name, _)| name == env_name)
+        .map(|(_, value)| value.clone())
+    {
+        Some(value) => value,
+        None => process_env(env_name).with_context(|| {
+            format!("remote MCP header '{header}' requires environment variable {env_name}")
+        })?,
+    };
+    if value.trim().is_empty() {
+        bail!("remote MCP header '{header}' requires a non-empty environment variable {env_name}");
+    }
+    if value.contains(['\r', '\n', '\0']) {
+        bail!(
+            "remote MCP header '{header}' from environment variable {env_name} contains invalid control characters"
+        );
+    }
+    Ok(value)
+}
+
+fn cf_access_service_token_headers<F>(
+    runtime_env: &[(String, String)],
+    client_id_env: &str,
+    client_secret_env: &str,
+    process_env: F,
+) -> Result<Vec<Value>>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    validate_cf_access_env_name(client_id_env, "client_id_env")?;
+    validate_cf_access_env_name(client_secret_env, "client_secret_env")?;
+    if client_id_env == client_secret_env {
+        bail!(
+            "remote MCP Cloudflare Access client_id_env and client_secret_env must name distinct environment variables"
+        );
+    }
+    let client_id = resolve_cf_access_env(
+        runtime_env,
+        CF_ACCESS_CLIENT_ID_HEADER,
+        client_id_env,
+        "client_id_env",
+        &process_env,
+    )?;
+    let client_secret = resolve_cf_access_env(
+        runtime_env,
+        CF_ACCESS_CLIENT_SECRET_HEADER,
+        client_secret_env,
+        "client_secret_env",
+        &process_env,
+    )?;
+    Ok(vec![
+        serde_json::json!({
+            "name": CF_ACCESS_CLIENT_ID_HEADER,
+            "value": client_id,
+        }),
+        serde_json::json!({
+            "name": CF_ACCESS_CLIENT_SECRET_HEADER,
+            "value": client_secret,
+        }),
+    ])
 }
 
 fn loom_command() -> String {
@@ -959,6 +1054,10 @@ pub fn server_views(
                     RemoteMcpAuth::Iap { .. } => {
                         vec!["Authorization".to_string()]
                     }
+                    RemoteMcpAuth::CfAccessServiceToken { .. } => vec![
+                        CF_ACCESS_CLIENT_ID_HEADER.to_string(),
+                        CF_ACCESS_CLIENT_SECRET_HEADER.to_string(),
+                    ],
                 }
             } else {
                 Vec::new()
@@ -1010,6 +1109,15 @@ pub async fn acp_server_configs(
                     "name": "Authorization",
                     "value": format!("Bearer {}", iap_token(&audience).await?),
                 })],
+                RemoteMcpAuth::CfAccessServiceToken {
+                    client_id_env,
+                    client_secret_env,
+                } => cf_access_service_token_headers(
+                    runtime_env,
+                    &client_id_env,
+                    &client_secret_env,
+                    |name| std::env::var(name).ok(),
+                )?,
             };
             servers.push(serde_json::json!({
                 "type": "http",
@@ -1250,6 +1358,258 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(token, "signed-token");
+    }
+
+    #[tokio::test]
+    async fn cf_access_service_token_injects_headers_and_redacts_views() {
+        let snapshot = weaver_api::McpPolicySnapshot {
+            remote_servers: vec![weaver_api::RemoteMcpSnapshot {
+                identity: "/marina-read/api".to_string(),
+                group: "marina-read".to_string(),
+                revision: 1,
+                digest: "sha256:test".to_string(),
+                server_name: "loom_remote_marina_read".to_string(),
+                url: "https://marina.oa.dev/api/marina/mcp/read/".to_string(),
+                auth: weaver_api::RemoteMcpAuth::CfAccessServiceToken {
+                    client_id_env: "TEST_MARINA_CF_CLIENT_ID_VIEW".to_string(),
+                    client_secret_env: "TEST_MARINA_CF_CLIENT_SECRET_VIEW".to_string(),
+                },
+            }],
+            ..Default::default()
+        };
+        let rules = ["mcp__loom_remote_marina_read__*".to_string()];
+
+        // server_views exposes only header names, never reading env vars or secret values.
+        let views = super::server_views(&rules, Some(&snapshot)).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].transport, "http");
+        assert_eq!(
+            views[0].headers,
+            vec![
+                "CF-Access-Client-Id".to_string(),
+                "CF-Access-Client-Secret".to_string(),
+            ]
+        );
+        let auth_debug = format!("{:?}", snapshot.remote_servers[0].auth);
+        assert!(auth_debug.contains("TEST_MARINA_CF_CLIENT_ID_VIEW"));
+        assert!(auth_debug.contains("TEST_MARINA_CF_CLIENT_SECRET_VIEW"));
+
+        // acp_server_configs resolves headers from runtime_env when present.
+        let client_id = "id-value-12345.access";
+        let client_secret = "super-secret-cf-token-xyz";
+        let servers = super::acp_server_configs(
+            &rules,
+            Some(&snapshot),
+            &[
+                (
+                    "TEST_MARINA_CF_CLIENT_ID_VIEW".to_string(),
+                    client_id.to_string(),
+                ),
+                (
+                    "TEST_MARINA_CF_CLIENT_SECRET_VIEW".to_string(),
+                    client_secret.to_string(),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            servers,
+            [serde_json::json!({
+                "type": "http",
+                "name": "loom_remote_marina_read",
+                "url": "https://marina.oa.dev/api/marina/mcp/read/",
+                "headers": [
+                    {"name": "CF-Access-Client-Id", "value": client_id},
+                    {"name": "CF-Access-Client-Secret", "value": client_secret},
+                ],
+            })]
+        );
+    }
+
+    #[test]
+    fn cf_access_service_token_falls_back_to_process_env_and_fails_closed() {
+        let client_id = "proc-client-id.access";
+        let client_secret = "proc-super-secret-value";
+
+        // CoreWeave loom-cw injects MARINA_CF_ACCESS_* only onto the loom server
+        // container (process env), never into profile/session runtime_env.
+        let headers = super::cf_access_service_token_headers(
+            &[],
+            "MARINA_CF_ACCESS_CLIENT_ID",
+            "MARINA_CF_ACCESS_CLIENT_SECRET",
+            |name| match name {
+                "MARINA_CF_ACCESS_CLIENT_ID" => Some(client_id.to_string()),
+                "MARINA_CF_ACCESS_CLIENT_SECRET" => Some(client_secret.to_string()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            headers,
+            vec![
+                serde_json::json!({"name": "CF-Access-Client-Id", "value": client_id}),
+                serde_json::json!({"name": "CF-Access-Client-Secret", "value": client_secret}),
+            ]
+        );
+
+        // Missing client_id_env fails closed and never leaks client_secret.
+        let missing_id = super::cf_access_service_token_headers(
+            &[],
+            "MARINA_CF_ACCESS_CLIENT_ID",
+            "MARINA_CF_ACCESS_CLIENT_SECRET",
+            |name| match name {
+                "MARINA_CF_ACCESS_CLIENT_SECRET" => Some(client_secret.to_string()),
+                _ => None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(missing_id.contains("CF-Access-Client-Id"));
+        assert!(missing_id.contains("MARINA_CF_ACCESS_CLIENT_ID"));
+        assert!(!missing_id.contains(client_secret));
+
+        // Missing client_secret_env fails closed and never leaks client_id.
+        let missing_secret = super::cf_access_service_token_headers(
+            &[],
+            "MARINA_CF_ACCESS_CLIENT_ID",
+            "MARINA_CF_ACCESS_CLIENT_SECRET",
+            |name| match name {
+                "MARINA_CF_ACCESS_CLIENT_ID" => Some(client_id.to_string()),
+                _ => None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(missing_secret.contains("CF-Access-Client-Secret"));
+        assert!(missing_secret.contains("MARINA_CF_ACCESS_CLIENT_SECRET"));
+        assert!(!missing_secret.contains(client_id));
+
+        // Explicit empty/whitespace runtime_env fails closed instead of falling back to process env.
+        for blank in ["", "   \t "] {
+            let err = super::cf_access_service_token_headers(
+                &[(
+                    "MARINA_CF_ACCESS_CLIENT_SECRET".to_string(),
+                    blank.to_string(),
+                )],
+                "MARINA_CF_ACCESS_CLIENT_ID",
+                "MARINA_CF_ACCESS_CLIENT_SECRET",
+                |name| match name {
+                    "MARINA_CF_ACCESS_CLIENT_ID" => Some(client_id.to_string()),
+                    "MARINA_CF_ACCESS_CLIENT_SECRET" => Some(client_secret.to_string()),
+                    _ => None,
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("non-empty"));
+            assert!(err.contains("MARINA_CF_ACCESS_CLIENT_SECRET"));
+            assert!(!err.contains(client_id));
+            assert!(!err.contains(client_secret));
+        }
+
+        // Empty process env also fails closed without leaking the other credential.
+        let empty_proc_id = super::cf_access_service_token_headers(
+            &[],
+            "MARINA_CF_ACCESS_CLIENT_ID",
+            "MARINA_CF_ACCESS_CLIENT_SECRET",
+            |name| match name {
+                "MARINA_CF_ACCESS_CLIENT_ID" => Some(String::new()),
+                "MARINA_CF_ACCESS_CLIENT_SECRET" => Some(client_secret.to_string()),
+                _ => None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(empty_proc_id.contains("MARINA_CF_ACCESS_CLIENT_ID"));
+        assert!(!empty_proc_id.contains(client_secret));
+
+        // Control characters in header values are rejected without leaking the secret.
+        let crlf_secret = "leak-me\r\nX-Injected: bad";
+        let crlf_err = super::cf_access_service_token_headers(
+            &[],
+            "MARINA_CF_ACCESS_CLIENT_ID",
+            "MARINA_CF_ACCESS_CLIENT_SECRET",
+            |name| match name {
+                "MARINA_CF_ACCESS_CLIENT_ID" => Some(client_id.to_string()),
+                "MARINA_CF_ACCESS_CLIENT_SECRET" => Some(crlf_secret.to_string()),
+                _ => None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(crlf_err.contains("invalid control characters"));
+        assert!(crlf_err.contains("MARINA_CF_ACCESS_CLIENT_SECRET"));
+        assert!(!crlf_err.contains("leak-me"));
+        assert!(!crlf_err.contains("X-Injected"));
+        assert!(!crlf_err.contains(client_id));
+
+        // Reserved Loom env names are rejected at resolution time too (defense-in-depth).
+        let reserved_err = super::cf_access_service_token_headers(
+            &[],
+            "LOOM_GITHUB_CLIENT_ID",
+            "MARINA_CF_ACCESS_CLIENT_SECRET",
+            |_| Some("must-never-leak".to_string()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(reserved_err.contains("reserved"));
+        assert!(!reserved_err.contains("must-never-leak"));
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn acp_server_configs_reads_cf_access_service_token_from_process_env() {
+        const VALID_ID_VAR: &str = "TEST_MARINA_PROC_CF_ACCESS_CLIENT_ID";
+        const VALID_SECRET_VAR: &str = "TEST_MARINA_PROC_CF_ACCESS_CLIENT_SECRET";
+
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(self.0);
+            }
+        }
+        std::env::set_var(VALID_ID_VAR, "env-client-id.access");
+        std::env::set_var(VALID_SECRET_VAR, "env-client-secret-value");
+        let _g1 = EnvGuard(VALID_ID_VAR);
+        let _g2 = EnvGuard(VALID_SECRET_VAR);
+
+        let snapshot = weaver_api::McpPolicySnapshot {
+            remote_servers: vec![weaver_api::RemoteMcpSnapshot {
+                identity: "/marina/api".to_string(),
+                group: "marina".to_string(),
+                revision: 1,
+                digest: "sha256:test".to_string(),
+                server_name: "loom_remote_marina".to_string(),
+                url: "https://marina.oa.dev/api/marina/mcp/".to_string(),
+                auth: weaver_api::RemoteMcpAuth::CfAccessServiceToken {
+                    client_id_env: VALID_ID_VAR.to_string(),
+                    client_secret_env: VALID_SECRET_VAR.to_string(),
+                },
+            }],
+            ..Default::default()
+        };
+
+        let servers = super::acp_server_configs(
+            &["mcp__loom_remote_marina__*".to_string()],
+            Some(&snapshot),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            servers,
+            [serde_json::json!({
+                "type": "http",
+                "name": "loom_remote_marina",
+                "url": "https://marina.oa.dev/api/marina/mcp/",
+                "headers": [
+                    {"name": "CF-Access-Client-Id", "value": "env-client-id.access"},
+                    {"name": "CF-Access-Client-Secret", "value": "env-client-secret-value"},
+                ],
+            })]
+        );
     }
 
     #[test]

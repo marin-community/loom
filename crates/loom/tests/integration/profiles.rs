@@ -141,6 +141,100 @@ async fn remote_mcp_profile_pins_revisions_and_renders_http() {
     assert_eq!(repinned["mcp_policy"]["remote_servers"][0]["revision"], 2);
 }
 
+#[tokio::test]
+async fn remote_mcp_cf_access_service_token_reconciles_and_renders_header_names() {
+    let ts = TestServer::start_api_only().await;
+    let manifest = json!({
+        "settings": {},
+        "remote_mcps": [{
+            "identity": "/marina-read/api",
+            "label": "Marina read-only API",
+            "description": "Search and call read-only checked-in Marina application APIs",
+            "url": "https://marina.oa.dev/api/marina/mcp/read/",
+            "auth": {
+                "type": "cf_access_service_token",
+                "client_id_env": "MARINA_CF_ACCESS_CLIENT_ID",
+                "client_secret_env": "MARINA_CF_ACCESS_CLIENT_SECRET"
+            },
+            "enabled": true
+        }],
+        "profiles": [{
+            "profile": {
+                "name": "marina",
+                "description": "Marina read-only profile",
+                "agent_kind": "codex",
+                "protocol": "acp",
+                "mcp_access": {"mode": "groups", "groups": ["marina-read"]}
+            },
+            "env": []
+        }],
+        "federations": [],
+        "prune": true
+    });
+
+    let first = ts
+        .client
+        .post("/api/deployment/reconcile", manifest.clone())
+        .await
+        .unwrap();
+    assert_eq!(first["remote_mcps"][0]["identity"], "/marina-read/api");
+    assert_eq!(first["remote_mcps"][0]["revision"], 1);
+    assert_eq!(
+        first["remote_mcps"][0]["auth"],
+        json!({
+            "type": "cf_access_service_token",
+            "client_id_env": "MARINA_CF_ACCESS_CLIENT_ID",
+            "client_secret_env": "MARINA_CF_ACCESS_CLIENT_SECRET"
+        })
+    );
+
+    // Reconciling the identical manifest is idempotent (revision stays 1).
+    let second = ts
+        .client
+        .post("/api/deployment/reconcile", manifest)
+        .await
+        .unwrap();
+    assert_eq!(second["remote_mcps"][0]["revision"], 1);
+
+    let effective = ts
+        .client
+        .post("/api/profiles/effective", json!({"name": "marina"}))
+        .await
+        .unwrap();
+    assert_eq!(effective["mcp_servers"][0]["type"], "http");
+    assert_eq!(
+        effective["mcp_servers"][0]["url"],
+        "https://marina.oa.dev/api/marina/mcp/read/"
+    );
+    assert_eq!(
+        effective["mcp_servers"][0]["headers"],
+        json!(["CF-Access-Client-Id", "CF-Access-Client-Secret"])
+    );
+
+    // Reserved Loom env vars are rejected at registration time.
+    let bad = ts
+        .client
+        .post(
+            "/api/mcps/remote/create",
+            json!({
+                "identity": "/bad/api",
+                "label": "Bad",
+                "url": "https://marina.oa.dev/api/marina/mcp/",
+                "auth": {
+                    "type": "cf_access_service_token",
+                    "client_id_env": "LOOM_GITHUB_CLIENT_ID",
+                    "client_secret_env": "MARINA_CF_ACCESS_CLIENT_SECRET"
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        bad.to_string().contains("reserved"),
+        "unexpected error: {bad}"
+    );
+}
+
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn profile_capacity_admission_is_serialized_across_repositories() {
