@@ -4728,8 +4728,37 @@ fn is_loom_mcp_tool_call(tool_call: &wire::ToolCall) -> bool {
         let trimmed = trimmed.strip_prefix("Run ").unwrap_or(trimmed);
         trimmed.starts_with("mcp_loom_") || trimmed.starts_with("mcp__loom__")
     };
-    tool_call.name.as_deref().is_some_and(matches_name)
+    if tool_call.name.as_deref().is_some_and(matches_name)
         || tool_call.title.as_deref().is_some_and(matches_name)
+    {
+        return true;
+    }
+    // agy 1.5.27 wraps every MCP call in a generic `call_mcp_tool` whose title
+    // is `MCP Tool <id>`; the raw input still names the server.
+    if tool_call
+        .raw_input
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|input| input.get("ServerName"))
+        .and_then(Value::as_str)
+        .is_some_and(crate::mcp::is_builtin_server_name)
+    {
+        return true;
+    }
+    // `rawInput` is optional on the wire, so a permission request can arrive
+    // with only a title. A bare `MCP Tool` prefix would also cover third-party
+    // servers; only a tool id from Loom's own catalog says Loom.
+    tool_call
+        .title
+        .as_deref()
+        .and_then(|title| title.trim().strip_prefix("MCP Tool "))
+        .map(str::trim)
+        .is_some_and(|tool_id| {
+            !tool_id.is_empty()
+                && crate::mcp::builtin_tool_ids()
+                    .iter()
+                    .any(|id| id == tool_id)
+        })
 }
 
 fn is_execute_tool_call(tool_call: &wire::ToolCall) -> bool {
@@ -5327,35 +5356,76 @@ mod tests {
 
     #[test]
     fn loom_mcp_tool_call_detection_matches_agy_and_claude_shapes() {
-        let tool = |name: Option<&str>, title: Option<&str>| super::wire::ToolCall {
-            tool_call_id: "tc-1".to_string(),
-            title: title.map(str::to_string),
-            name: name.map(str::to_string),
-            raw_input: None,
-            kind: None,
-            status: None,
-            content: None,
-            locations: None,
-        };
+        let tool =
+            |name: Option<&str>, title: Option<&str>, raw_input: Option<serde_json::Value>| {
+                super::wire::ToolCall {
+                    tool_call_id: "tc-1".to_string(),
+                    title: title.map(str::to_string),
+                    name: name.map(str::to_string),
+                    raw_input,
+                    kind: None,
+                    status: None,
+                    content: None,
+                    locations: None,
+                }
+            };
+        // Claude-style shapes: server-prefixed names and titles.
         assert!(super::is_loom_mcp_tool_call(&tool(
             None,
-            Some("Run mcp_loom_session_summary")
+            Some("Run mcp_loom_session_summary"),
+            None
         )));
         assert!(super::is_loom_mcp_tool_call(&tool(
             Some("mcp_loom_channel_list"),
+            None,
             None
         )));
         assert!(super::is_loom_mcp_tool_call(&tool(
             Some("mcp__loom__artifact_list"),
+            None,
+            None
+        )));
+        // agy 1.5.27 wraps MCP calls in a generic tool whose title is
+        // `MCP Tool <id>`; the raw input names the builtin server.
+        assert!(super::is_loom_mcp_tool_call(&tool(
+            Some("call_mcp_tool"),
+            Some("MCP Tool artifact_resolve"),
+            Some(serde_json::json!({
+                "Arguments": {"name": "waitlist-invite-design", "thread_id": 8},
+                "ServerName": "loom",
+                "ToolName": "artifact_resolve"
+            }))
+        )));
+        // The same wrapper shape without raw input: only a tool id from
+        // Loom's own catalog counts, never the bare `MCP Tool` prefix.
+        assert!(super::is_loom_mcp_tool_call(&tool(
+            Some("call_mcp_tool"),
+            Some("MCP Tool artifact_resolve"),
+            None
+        )));
+        assert!(!super::is_loom_mcp_tool_call(&tool(
+            Some("call_mcp_tool"),
+            Some("MCP Tool pr_view"),
+            Some(serde_json::json!({
+                "Arguments": {"owner": "wmoss"},
+                "ServerName": "github",
+                "ToolName": "pr_view"
+            }))
+        )));
+        assert!(!super::is_loom_mcp_tool_call(&tool(
+            Some("call_mcp_tool"),
+            Some("MCP Tool pr_view"),
             None
         )));
         assert!(!super::is_loom_mcp_tool_call(&tool(
             Some("mcp_github_pr_view"),
-            Some("Run mcp_github_pr_view")
+            Some("Run mcp_github_pr_view"),
+            None
         )));
         assert!(!super::is_loom_mcp_tool_call(&tool(
             Some("bash"),
-            Some("Run ls")
+            Some("Run ls"),
+            None
         )));
     }
 
