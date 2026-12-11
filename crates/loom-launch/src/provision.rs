@@ -15,7 +15,9 @@ use weaver_core::BoxFut;
 
 use crate::auth::{Grant, Principal};
 use crate::runtime::{configure_session_github_auth, layer_launch_environment, set_env};
-use crate::scratch::{prepare_initial_scratch, scratch_note, write_prepared_initial_scratch};
+use crate::scratch::{
+    prepare_initial_scratch, scratch_note, write_prepared_initial_scratch, AGENT_SCRATCH_DIR,
+};
 use crate::session::{self as session_mod, NewSession, Session};
 use crate::{agent, db, events, git, github, repo, AppState};
 use weaver_api::operations::sessions;
@@ -877,6 +879,7 @@ async fn create_inner(
     // used by live upload/delete routes, before creating branch/work-item/session.
     let _scratch_permit = st.launch_gate.acquire_scratch(&work_dir).await;
     let scratch_names = write_prepared_initial_scratch(&work_dir, &prepared_scratch).await?;
+    crate::scratch::ensure_agent_scratch(&work_dir).await;
 
     // Get-or-create the branch row, then stamp its title/goal/description.
     let branch = branch_mod::upsert(&st.db, &repo_root_str, &branch_name, &base).await?;
@@ -1279,17 +1282,21 @@ fn map_launch_validation_error(
 /// command map reaches agents whose provider does not inject the primer.
 /// `loom summary` recovers context but is not a mandatory first turn.
 fn entrance_note(tracking_issue: Option<i64>) -> String {
-    let mut note = "You are working in a Loom session. Quick commands:\n\
+    let mut note = format!(
+        "You are working in a Loom session. Quick commands:\n\
                     - Discover: `loom help`; check access: `loom permissions show`.\n\
                     - Catch up after compaction: `loom summary`.\n\
                     - Report progress: `loom status set --tag ok --message \"tests running\"` (use `attention` or `blocked` when a person must act).\n\
                     - Communicate: `loom channels read`; `loom channels send \"question or update\"`.\n\
                     - Save or delegate: `loom artifacts write plan plan.md`; `loom sessions launch \"implement the parser\"`.\n\
+                    - Throwaway scratch work goes in your worktree's `{dir}/` directory (created gitignored; ephemeral, dies with the session).\n\
+                    - Embed an image inline in chat by writing it there and referencing `![alt]({dir}/<name>)`.\n\
                     - Link a worktree file: `loom sessions url --path reports/index.md` (uses the public Loom URL).\n\
                     - Read a child's result: `loom channels read --channel <child-id> --kinds result`. A typed child result also notifies its parent channel.\n\
                     - Wait for a result: `loom channels wait --channel <child-id> --kind result --after <last-seen-seq>` (0 for a new child's first result); `sessions wait` observes lifecycle.\n\
-                    - Finish delegated work: `loom channels send --kind result --idempotency-key <task-id>:result:1 \"<outcome or PR>\"`. Reuse the key on retries; increment the revision for changed results."
-        .to_string();
+                    - Finish delegated work: `loom channels send --kind result --idempotency-key <task-id>:result:1 \"<outcome or PR>\"`. Reuse the key on retries; increment the revision for changed results.",
+        dir = AGENT_SCRATCH_DIR
+    );
     if let Some(id) = tracking_issue {
         note.push_str(&format!(
             "\nThis session is tracked as Loom issue #{id}. Run `loom issues close {id}` \
@@ -1636,6 +1643,8 @@ mod tests {
         assert!(note.contains("Loom issue #42"));
         assert!(note.contains("loom issues close 42"));
         assert!(note.contains("loom status"));
+        assert!(note.contains(format!("{AGENT_SCRATCH_DIR}/").as_str()));
+        assert!(note.contains(&format!("![alt]({AGENT_SCRATCH_DIR}/<name>)")));
         // Untracked sessions get the orientation with no issue contract.
         let untracked = entrance_note(None);
         assert!(untracked.contains("loom summary"));
