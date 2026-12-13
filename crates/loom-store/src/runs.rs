@@ -8,7 +8,8 @@ use weaver_api::{RunListScope, RunView};
 
 use crate::db::{now_iso, Db};
 
-const PROVISIONING_TIMEOUT: &str = "session provisioning timed out after five minutes";
+const PROVISIONING_TIMEOUT: &str = "session provisioning timed out after one minute";
+const PREVIOUS_PROVISIONING_TIMEOUT: &str = "session provisioning timed out after five minutes";
 
 pub const ARCHIVED_LAUNCH_SUMMARY: &str = "launch attempt archived by user";
 
@@ -170,7 +171,7 @@ pub async fn route_channel(db: &Db, run_id: &str) -> Result<ChannelAction> {
 
     // The session row can exist before the launch owner finishes provisioning.
     let owner_is_provisioning = owner.as_ref().is_some_and(|owner| {
-        owner.run_status == "creating" && owner.run_updated_at > stale_before()
+        owner.run_status == "creating" && owner.run_updated_at > stale_provisioning_cutoff()
     });
     let action = match owner {
         None => {
@@ -406,7 +407,7 @@ pub async fn launched(db: &Db, id: &str, session_id: &str) -> Result<bool> {
 }
 
 /// Claim a reservation abandoned while provisioning. A live request keeps its
-/// five-minute lease (30 seconds for bounded scheduled agents); after that,
+/// one-minute lease (30 seconds for bounded scheduled agents); after that,
 /// exactly one retry may resume with the same preallocated session id.
 pub async fn claim_stale(db: &Db, id: &str) -> Result<bool> {
     Ok(sqlx::query(
@@ -416,7 +417,7 @@ pub async fn claim_stale(db: &Db, id: &str) -> Result<bool> {
     .bind(now_iso())
     .bind(id)
     .bind((chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-    .bind(stale_before())
+    .bind(stale_provisioning_cutoff())
     .execute(db)
     .await?
     .rows_affected()
@@ -430,7 +431,7 @@ pub async fn claim_stale_delivery(db: &Db, id: &str) -> Result<bool> {
     )
     .bind(now_iso())
     .bind(id)
-    .bind(stale_before())
+    .bind(stale_provisioning_cutoff())
     .execute(db)
     .await?
     .rows_affected()
@@ -466,8 +467,9 @@ pub async fn failed(db: &Db, id: &str, summary: &str) -> Result<bool> {
         == 1)
 }
 
-fn stale_before() -> String {
-    (chrono::Utc::now() - chrono::Duration::minutes(5))
+/// The timestamp at or before which an automation provisioning lease is stale.
+pub fn stale_provisioning_cutoff() -> String {
+    (chrono::Utc::now() - chrono::Duration::minutes(1))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
@@ -583,7 +585,7 @@ pub async fn invalidate_sessions_from_lost_launches(db: &Db) -> Result<Vec<Strin
                    SELECT 1 FROM automation_runs r
                    WHERE r.id = sessions.automation_run_id
                      AND (
-                         (r.status = 'failed' AND r.summary = ?)
+                         (r.status = 'failed' AND r.summary IN (?, ?))
                          OR (r.status = 'cancelled' AND r.summary IN (?, 'launch attempt removed by user'))
                      )
                )
@@ -591,6 +593,7 @@ pub async fn invalidate_sessions_from_lost_launches(db: &Db) -> Result<Vec<Strin
          RETURNING id",
     )
     .bind(PROVISIONING_TIMEOUT)
+    .bind(PREVIOUS_PROVISIONING_TIMEOUT)
     .bind(ARCHIVED_LAUNCH_SUMMARY)
     .fetch_all(db)
     .await?)
@@ -634,7 +637,7 @@ pub async fn reconcile_missing_sessions(db: &Db) -> Result<u64> {
          AND NOT EXISTS (
              SELECT 1 FROM sessions WHERE sessions.id = automation_runs.session_id
          )";
-    let cutoff = stale_before();
+    let cutoff = stale_provisioning_cutoff();
     let eligible: bool = sqlx::query_scalar(&format!(
         "SELECT EXISTS (SELECT 1 FROM automation_runs WHERE {CANDIDATES})"
     ))
@@ -807,23 +810,18 @@ mod tests {
         assert!(!claim_stale(&db, &run.id).await.unwrap());
     }
     #[tokio::test]
-    async fn channel_waits_for_its_owner_and_replaces_a_failed_launch() {
+    async fn a_provisioning_owner_blocks_only_its_own_channel() {
         let db = crate::db::connect_in_memory().await.unwrap();
-        let first = match reserve(
-            &db,
-            NewRun {
-                subject: "subject",
-                source: "grafana",
-                service_tag: "grafana",
-                profile: "default",
-                idempotency_key: "first",
-                channel: Some("operator"),
-                request_json: "{}",
-            },
-        )
-        .await
-        .unwrap()
-        {
+        let request = NewRun {
+            subject: "subject",
+            source: "grafana",
+            service_tag: "grafana",
+            profile: "default",
+            idempotency_key: "first",
+            channel: Some("operator"),
+            request_json: "{}",
+        };
+        let first = match reserve(&db, NewRun { ..request }).await.unwrap() {
             Reservation::Created(run) => run,
             Reservation::Existing(_) => unreachable!(),
         };
@@ -835,13 +833,8 @@ mod tests {
         let second = match reserve(
             &db,
             NewRun {
-                subject: "subject",
-                source: "grafana",
-                service_tag: "grafana",
-                profile: "default",
                 idempotency_key: "second",
-                channel: Some("operator"),
-                request_json: "{}",
+                ..request
             },
         )
         .await
@@ -853,6 +846,23 @@ mod tests {
         assert!(matches!(
             route_channel(&db, &second.id).await.unwrap(),
             ChannelAction::Busy(_)
+        ));
+
+        let Reservation::Created(other_channel) = reserve(
+            &db,
+            NewRun {
+                idempotency_key: "other-channel",
+                channel: Some("other"),
+                ..request
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("a different channel must get its own reservation");
+        };
+        assert!(matches!(
+            route_channel(&db, &other_channel.id).await.unwrap(),
+            ChannelAction::Launch(_)
         ));
 
         failed(&db, &first.id, "launch failed").await.unwrap();
@@ -1143,7 +1153,11 @@ mod tests {
         };
 
         assert_eq!(reconcile_missing_sessions(&db).await.unwrap(), 0);
-        sqlx::query("UPDATE automation_runs SET updated_at = '2000-01-01T00:00:00.000Z'")
+        let expired_at = (chrono::Utc::now() - chrono::Duration::seconds(75))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE automation_runs SET updated_at = ? WHERE id = ?")
+            .bind(expired_at)
+            .bind(&run.id)
             .execute(&db)
             .await
             .unwrap();

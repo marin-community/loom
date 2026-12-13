@@ -212,7 +212,7 @@ pub(super) async fn create_profile_operation(
     let name = input.name.trim().to_string();
     let profile_input = profile_input_from_create(input, name.clone());
     let _permit = st.launch_gate.acquire_profile(&name).await;
-    let _resolver_permit = st.launch_gate.acquire_resolver().await;
+    let _resolver_permit = st.launch_gate.write_resolver().await;
     match profile::create(&st.db, &profile_input)
         .await
         .map_err(|e| AppError::bad_request(e.to_string()))?
@@ -234,7 +234,7 @@ pub(super) async fn update_profile_operation(
     let expected_revision = input.expected_revision;
     let profile_input = profile_input_from_update(input, name.clone());
     let _permit = st.launch_gate.acquire_profile(&name).await;
-    let _resolver_permit = st.launch_gate.acquire_resolver().await;
+    let _resolver_permit = st.launch_gate.write_resolver().await;
     if let Some(expected) = expected_revision {
         return match profile::update_expected(&st.db, &profile_input, expected)
             .await
@@ -271,7 +271,7 @@ pub(super) async fn clone_profile_operation(
         .await;
     // The accepted resolver fingerprint, editable normalization, and atomic
     // insert must observe one custom-agent/custom-MCP registry generation.
-    let _resolver_permit = st.launch_gate.acquire_resolver().await;
+    let _resolver_permit = st.launch_gate.write_resolver().await;
     let source = profile::get(&st.db, &source_name)
         .await?
         .ok_or_else(|| AppError::not_found("profile"))?;

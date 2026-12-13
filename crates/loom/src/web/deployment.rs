@@ -113,7 +113,7 @@ async fn reconcile_deployment_core(
         .await;
     // Keep the common lock order (profiles, then registry generation). Profile
     // validation and persistence must observe one custom-agent/MCP generation.
-    let _resolver_permit = st.launch_gate.acquire_resolver().await;
+    let _resolver_permit = st.launch_gate.write_resolver().await;
 
     config::reconcile_deployment(&st.db, &setting_values, req.prune).await?;
 

@@ -59,7 +59,7 @@ async fn apply_settings_changes(
                 .await,
         )
     };
-    let _resolver_permit = st.launch_gate.acquire_resolver().await;
+    let _resolver_permit = st.launch_gate.write_resolver().await;
     if !legacy_agent_changes.is_empty() {
         apply_legacy_agent_patch(&st.db, &legacy_agent_changes)
             .await

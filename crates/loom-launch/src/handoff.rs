@@ -224,7 +224,7 @@ pub async fn resolve_session_handoff(
         name => name,
     };
     let _profile_permit = st.launch_gate.acquire_profile(profile_name).await;
-    let _resolver_permit = st.launch_gate.acquire_resolver().await;
+    let _resolver_permit = st.launch_gate.read_resolver().await;
     Ok(resolve_handoff_selection(st, session, selection)
         .await?
         .view)
@@ -512,7 +512,7 @@ async fn handoff_session_inner(
         .unwrap_or(session.profile.as_str())
         .to_string();
     let _profile_permit = st.launch_gate.acquire_profile(&permit_profile).await;
-    let _resolver_permit = st.launch_gate.acquire_resolver().await;
+    let _resolver_permit = st.launch_gate.read_resolver().await;
     let mut plan = if let Some(selection) = selection {
         let resolved = match resolve_handoff_selection(st, &session, &selection).await {
             Ok(resolved) => resolved,

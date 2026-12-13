@@ -1384,7 +1384,7 @@ async fn deployment_reconcile_rest_journey() {
         "pruning leaves clients registered by hand alone"
     );
 
-    let resolver = ts.state.launch_gate.acquire_resolver().await;
+    let resolver = ts.state.launch_gate.write_resolver().await;
     let reconcile_url = format!("http://{}/api/deployment/reconcile", ts.addr);
     let reconcile = tokio::spawn(async move {
         reqwest::Client::new()
