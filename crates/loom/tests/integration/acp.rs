@@ -2026,13 +2026,24 @@ async fn due_updates_interrupt_turns_started_by_earlier_updates() {
         assert!(!blocks.iter().any(|block| block["kind"] == "agent_message"
             && block["payload"]["text"] == "first-update-finished"));
         assert!(chat["pending_inputs"].as_array().unwrap().is_empty());
-        let states: Vec<String> = sqlx::query_scalar(
-            "SELECT state FROM conversation_inbox WHERE preferred_session_id = ? ORDER BY created_at, rowid",
-        )
-        .bind(id)
-        .fetch_all(&ts.state.db)
-        .await
-        .unwrap();
+        // The turn can end a beat before the last delivery is marked consumed,
+        // so wait for the inbox itself rather than sampling it once.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let states: Vec<String> = loop {
+            let states: Vec<String> = sqlx::query_scalar(
+                "SELECT state FROM conversation_inbox WHERE preferred_session_id = ? ORDER BY created_at, rowid",
+            )
+            .bind(id)
+            .fetch_all(&ts.state.db)
+            .await
+            .unwrap();
+            if (states.len() == 2 && states.iter().all(|state| state == "consumed"))
+                || tokio::time::Instant::now() >= deadline
+            {
+                break states;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
         assert_eq!(states, vec!["consumed", "consumed"]);
     }
 }
