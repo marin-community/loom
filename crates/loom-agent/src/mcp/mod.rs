@@ -666,6 +666,26 @@ fn builtin_tools() -> Value {
     Value::Array(tools)
 }
 
+/// Whether `name` is the builtin Loom MCP server, as adapter wire shapes
+/// record it (agy's `call_mcp_tool` raw input names the server this way).
+pub(crate) fn is_builtin_server_name(name: &str) -> bool {
+    name == BUILTIN_SERVER_NAME
+}
+
+/// Every tool id the builtin Loom MCP server can expose, across adapters.
+/// Some client permission shapes name a bare tool id without the server
+/// (agy 1.5.27 titles gated calls `MCP Tool <id>`), so catalog membership is
+/// the Loom discriminator for those.
+pub(crate) fn builtin_tool_ids() -> Vec<String> {
+    builtin_tools()
+        .as_array()
+        .expect("builtin MCP tools must be an array")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .map(str::to_string)
+        .collect()
+}
+
 fn call_builtin_boxed(name: &str, arguments: Value) -> ToolFuture {
     let name = name.to_string();
     Box::pin(async move { call_builtin_tool(&name, arguments).await })
@@ -1065,7 +1085,15 @@ fn push_unique(values: &mut Vec<String>, value: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{builtin_tools, expand_tool_sets, server_configs};
+    use super::{builtin_tool_ids, builtin_tools, expand_tool_sets, server_configs};
+
+    #[test]
+    fn builtin_tool_ids_are_adapter_qualified() {
+        let ids = builtin_tool_ids();
+        assert!(ids.contains(&"channel_list".to_string()));
+        assert!(ids.contains(&"artifact_resolve".to_string()));
+        assert!(!ids.iter().any(|id| id == "list"));
+    }
 
     #[test]
     fn expands_sets_and_preserves_ordinary_rules() {
