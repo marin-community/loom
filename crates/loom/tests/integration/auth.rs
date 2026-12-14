@@ -718,6 +718,7 @@ async fn workbench_filter_preferences_round_trip_per_user() {
 
     // The session-list selections save like terminal.theme does: per key, with
     // the cleared state represented by a `null` back to the inherited default.
+    // The launch checkbox is a Bool riding the same allowlist.
     let saved: Value = http
         .post(url(&ts, "/api/preferences/patch"))
         .bearer_auth(&user_token)
@@ -725,7 +726,8 @@ async fn workbench_filter_preferences_round_trip_per_user() {
             "workbench.status_filter": "error",
             "workbench.attention_filter": "needs",
             "workbench.creator_filter": "mine",
-            "workbench.sort": "name"
+            "workbench.sort": "name",
+            "launch.after": "back"
         } }))
         .send()
         .await
@@ -747,6 +749,7 @@ async fn workbench_filter_preferences_round_trip_per_user() {
         ("workbench.attention_filter", "needs"),
         ("workbench.creator_filter", "mine"),
         ("workbench.sort", "name"),
+        ("launch.after", "back"),
     ] {
         assert_eq!(preference(&saved, key)["value"], value);
         assert_eq!(preference(&saved, key)["is_overridden"], true);
@@ -786,6 +789,7 @@ async fn workbench_filter_preferences_round_trip_per_user() {
         ("workbench.attention_filter", ""),
         ("workbench.creator_filter", ""),
         ("workbench.sort", "manual"),
+        ("launch.after", "open"),
     ] {
         let row = preference(&bobs, key);
         assert_eq!(row["value"], inherited);
@@ -819,12 +823,21 @@ async fn workbench_filter_preferences_round_trip_per_user() {
         assert_eq!(row["is_overridden"], false);
     }
 
-    // The four keys are enums: a value outside the advertised options is
-    // refused rather than stored.
+    // The enum keys refuse a value outside the advertised options rather than
+    // storing it.
     let response = http
         .post(url(&ts, "/api/preferences/patch"))
         .bearer_auth(&user_token)
         .json(&json!({ "changes": { "workbench.sort": "bogus" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = http
+        .post(url(&ts, "/api/preferences/patch"))
+        .bearer_auth(&user_token)
+        .json(&json!({ "changes": { "launch.after": "bogus" } }))
         .send()
         .await
         .unwrap();
@@ -1611,6 +1624,9 @@ async fn session_token_reads_an_ended_child_by_its_branch_id() {
         )
         .await
         .unwrap();
+    for session in [&child, &foreign] {
+        crate::fixtures::wait_until_running(&ts, session["id"].as_str().unwrap()).await;
+    }
     for session in [&child, &foreign] {
         ts.client
             .post("/api/sessions/archive", json!({ "session": session["id"] }))

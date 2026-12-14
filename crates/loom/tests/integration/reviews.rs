@@ -845,6 +845,7 @@ async fn acp_delivery_has_one_protected_crash_boundary_and_can_rehome() {
         })
         .await
         .unwrap();
+    crate::fixtures::wait_until_running(&ts, &terminal.id).await;
     sqlx::query("UPDATE sessions SET branch_id = ? WHERE id = ?")
         .bind(&original.branch.id)
         .bind(&terminal.id)
@@ -880,6 +881,9 @@ async fn terminal_delivery_queues_offline_recovers_and_reports_real_failure() {
         })
         .await
         .unwrap();
+    // The launch returns before the worktree and agent exist; the seeded
+    // artifact and the SQL flip below both assume the live session.
+    crate::fixtures::wait_until_running(&ts, &session.id).await;
     seed_artifact(&ts, &session).await;
     let original_terminal: String =
         sqlx::query_scalar("SELECT term_session FROM sessions WHERE id = ?")

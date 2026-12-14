@@ -88,6 +88,7 @@ async fn send_runs_a_command_and_preview_reads_it() {
         .await
         .unwrap();
     let id = ws["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
 
     // Submit a command whose OUTPUT (the arithmetic result) differs from the
     // text typed — so finding it proves the line was actually executed, not
@@ -132,6 +133,7 @@ async fn send_without_submit_does_not_execute() {
         .await
         .unwrap();
     let id = ws["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
 
     let sent = client
         .post(
@@ -173,6 +175,7 @@ async fn interrupt_sends_a_break() {
         .await
         .unwrap();
     let id = ws["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
 
     let res = client
         .post("/api/sessions/interrupt", json!({ "session": id }))
@@ -201,6 +204,7 @@ async fn pane_endpoints_reject_a_dead_session() {
         .await
         .unwrap();
     let id = ws["id"].as_str().unwrap().to_string();
+    crate::fixtures::wait_until_running(&ts, &id).await;
     let session = ws["term_session"].as_str().unwrap().to_string();
 
     // Kill the terminal out from under loom — the session is now orphaned.

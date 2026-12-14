@@ -20,6 +20,7 @@ async fn session_file_previews_and_raw_bytes_stay_inside_the_worktree() {
         .await
         .unwrap();
     let id = session["id"].as_str().unwrap();
+    crate::fixtures::wait_until_running(&ts, id).await;
     let root = Path::new(session["work_dir"].as_str().unwrap());
     std::fs::create_dir(root.join("reports")).unwrap();
     let cases: &[(&str, &[u8], &str)] = &[

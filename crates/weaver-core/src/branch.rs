@@ -301,6 +301,19 @@ pub async fn upsert(db: &Db, repo_root: &str, branch: &str, base_branch: &str) -
     insert(db, &id, repo_root, branch, base_branch).await
 }
 
+/// Record the ref a branch was actually forked from. A deferred launch stamps
+/// the branch row with a provisional base before resolving the fork point, so
+/// the provisioning task corrects it once the worktree exists.
+pub async fn set_base_branch(db: &Db, id: &str, base_branch: &str) -> Result<()> {
+    sqlx::query("UPDATE branches SET base_branch = ?, updated_at = ? WHERE id = ?")
+        .bind(base_branch)
+        .bind(now_iso())
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Write the branch's goal: append a `goal` artifact revision (the source of
 /// truth) authored by `author` (`"user"` | `"agent"`), then refresh the
 /// denormalized `branches.goal` cache. Every goal setter should go through
