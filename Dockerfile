@@ -171,20 +171,25 @@ RUN set -eux; \
     chmod 440 /etc/sudoers.d/loom-packages
 
 # The agent runtimes loom's sessions launch — Claude Code (`claude`), the
-# OpenAI Codex CLI (`codex`), Opencode, and Cursor's CLI (`cursor-agent`) — are
-# deliberately NOT baked into the image. The container runs as a non-root user,
-# so a runtime installed into the read-only system dirs can neither self-update
-# nor be bumped live. Instead loom-entrypoint (below) installs the CLIs into
-# the app user's $HOME on the persisted loom_home volume, where they are
-# writable, update in place, and survive container recreates. LOOM_AGENTS (see
-# loom_config) selects which of the four to install — it defaults to
-# `claude,codex`, the original two, so an existing deploy's boot behavior
-# doesn't change; opt into the rest by listing them.
+# OpenAI Codex CLI (`codex`), Opencode, Cursor's CLI (`cursor-agent`), and
+# Antigravity's CLI (`agy`) — are deliberately NOT baked into the image. The
+# container runs as a non-root user, so a runtime installed into the
+# read-only system dirs can neither self-update nor be bumped live. Instead
+# loom-entrypoint (below) installs the CLIs into the app user's $HOME on the
+# persisted loom_home volume, where they are writable, update in place, and
+# survive container recreates. LOOM_AGENTS (see loom_config) selects which of
+# the five to install — it defaults to `claude,codex`, the original two, so an
+# existing deploy's boot behavior doesn't change; opt into the rest by listing
+# them. Each runtime is pinned to the version its `*_VERSION` environment
+# variable names, or floats to the latest release on every boot when no pin
+# is set (see loom-entrypoint below).
 # Cursor needs CURSOR_API_KEY and Opencode needs OPENCODE_CONFIG_CONTENT
 # (loom_config fields) to actually authenticate and configure itself once
 # installed. Opencode reads the config straight from that environment
 # variable; its credentials live in a database the server provisions at boot
 # from OPENCODE_CREDENTIALS_JSON (the `opencode auth export` format).
+# Antigravity (`agy`) authenticates with an interactive `agy acp --login`
+# persisted under ~/.gemini.
 
 # code-server — the per-session embedded VS Code that `crate::ide` spawns and
 # reverse-proxies (one rooted at each worktree, behind loom's auth). The `.deb`
@@ -454,13 +459,26 @@ EOF
 # then hand off to the CMD. All of it runs only for `loom server …` — one-shot
 # admin commands (`loom config set`, `loom setup`, the compose init service)
 # skip them.
+#
+# Each runtime's version comes from its `*_VERSION` environment variable (a
+# `loom.toml` field rendered into the deploy `.env` by `loom config
+# render-env`, or any other source of the container environment): set, that
+# exact version is required to boot; unset, the runtime floats — it is
+# refreshed to the latest release on every boot, keeping the installed one
+# (with a warning) when the refresh cannot reach the network. Only a missing
+# runtime fails startup. Antigravity's installer publishes no version, so it
+# has no variable and always floats — through its own background
+# self-updater, with the entrypoint installing only a missing or broken
+# binary.
 RUN <<'EOF'
 cat > /usr/local/bin/loom-entrypoint <<'SH'
 #!/bin/sh
 set -eu
 if [ "${1:-}" = loom ] && [ "${2:-}" = server ]; then
-  # Comma-separated subset of claude,codex,opencode,cursor-agent to
-  # install/keep updated this boot (see loom_config's LOOM_AGENTS field).
+  # Comma-separated subset of claude,codex,opencode,cursor-agent,antigravity to
+  # install/keep updated this boot (see loom_config's LOOM_AGENTS field):
+  # pinned to a `*_VERSION` variable when one is set, refreshed to the
+  # latest release otherwise.
   loom_agents="${LOOM_AGENTS:-claude,codex}"
   # Spaces after a comma are a common slip; trim them so membership and the
   # install loop agree.
@@ -473,44 +491,170 @@ if [ "${1:-}" = loom ] && [ "${2:-}" = server ]; then
   }
   for entry in $(echo "$loom_agents" | tr ',' ' '); do
     case "$entry" in
-      claude | codex | opencode | cursor-agent) ;;
+      claude | codex | opencode | cursor-agent | antigravity) ;;
       *)
-        echo "loom: WARNING: LOOM_AGENTS lists unknown agent '$entry' (expected claude, codex, opencode, cursor-agent) — it will not be installed" >&2
+        echo "loom: WARNING: LOOM_AGENTS lists unknown agent '$entry' (expected claude, codex, opencode, cursor-agent, antigravity) — it will not be installed" >&2
         ;;
     esac
   done
 
-  if want_agent claude; then
-    claude_version="${CLAUDE_CODE_VERSION:-2.1.328}"
-    if [ "$("$HOME/.local/bin/claude" --version 2>/dev/null || true)" != "$claude_version (Claude Code)" ]; then
-      echo "loom: installing Claude Code $claude_version into $HOME/.local ..." >&2
-      curl -fsSL https://claude.ai/install.sh | bash -s -- "$claude_version"
-    fi
-    [ "$("$HOME/.local/bin/claude" --version 2>/dev/null || true)" = "$claude_version (Claude Code)" ] \
-      || { echo "loom: Claude Code $claude_version is required" >&2; exit 1; }
+  # The newest release of $1 whose declared dependency range on $2 contains
+  # $3, read from the npm registry packument (empty output when nothing
+  # pairs). Only the range forms the adapters actually publish are handled:
+  # `*`, an exact version, `>=x.y.z`, and tilde/caret ranges — which never
+  # cross a minor while the major is 0, as every @openai/codex range is.
+  acp_version_paired_with() {
+    pair_pkg="$1"; pair_dep="$2"; pair_version="$3"
+    pair_registry="$(npm config get registry 2>/dev/null || true)"
+    pair_registry="${pair_registry:-https://registry.npmjs.org}"
+    pair_path="$(printf '%s' "$pair_pkg" | sed 's|/|%2f|g')"
+    curl -fsSL "${pair_registry%/}/$pair_path" | node -e '
+      const dep = process.argv[1], want = process.argv[2];
+      const doc = JSON.parse(require("fs").readFileSync(0, "utf8"));
+      const core = (v) => v.split("-")[0].split(".").map(Number);
+      const cmp = (a, b) => {
+        const x = core(a), y = core(b);
+        for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+        return 0;
+      };
+      const satisfies = (v, range) => {
+        range = (range || "").trim();
+        if (range === "*") return true;
+        const m = range.match(/^(>=|~|\^)?(\d+)\.(\d+)(?:\.(\d+))?/);
+        if (!m) return false;
+        const major = Number(m[2]), minor = Number(m[3]), patch = Number(m[4] || 0);
+        const lower = [major, minor, patch].join(".");
+        if (m[1] === ">=") return cmp(v, lower) >= 0;
+        if (!m[1]) return cmp(v, lower) === 0;
+        let upper;
+        if (m[1] === "~") upper = [major, minor + 1, 0];
+        else if (major > 0) upper = [major + 1, 0, 0];
+        else if (minor > 0) upper = [0, minor + 1, 0];
+        else upper = [0, 0, patch + 1];
+        return cmp(v, lower) >= 0 && cmp(v, upper.join(".")) < 0;
+      };
+      const paired = Object.values(doc.versions || {})
+        .filter((r) => !r.deprecated && !r.version.includes("-"))
+        .map((r) => [r.version, (r.dependencies || {})[dep]])
+        .filter(([, range]) => range !== undefined && satisfies(want, range))
+        .sort((a, b) => cmp(b[0], a[0]));
+      if (paired.length) console.log(paired[0][0]);
+    ' "$pair_dep" "$pair_version" 2>/dev/null
+  }
 
-    claude_acp_version="${CLAUDE_ACP_VERSION:-0.109.0}"
-    if ! command -v claude-agent-acp >/dev/null 2>&1 \
-      || ! npm list -g --depth=0 "@agentclientprotocol/claude-agent-acp@$claude_acp_version" >/dev/null 2>&1; then
-      echo "loom: installing the pinned Claude ACP adapter into $HOME/.npm-global ..." >&2
-      # Persist the exact adapter version on the volume so launching a session
-      # resolves it from PATH without a network fetch.
-      npm install -g "@agentclientprotocol/claude-agent-acp@$claude_acp_version"
-      { command -v claude-agent-acp >/dev/null 2>&1 \
-        && npm list -g --depth=0 "@agentclientprotocol/claude-agent-acp@$claude_acp_version" >/dev/null 2>&1; } \
-        || { echo "loom: the pinned Claude ACP adapter is required" >&2; exit 1; }
+  # One npm-distributed ACP adapter. A set pin is required to boot. An unset
+  # one floats: with a pairing spec (`<dependency>=<installed version>`) the
+  # float picks the newest release whose declared range on that dependency
+  # contains the installed version — the adapter drives Loom's own runtime
+  # binary, so its published metadata is the compatibility contract; without
+  # a spec, latest installs (the claude adapter ships the Claude Code it
+  # drives, so nothing needs pairing).
+  install_acp_adapter() {
+    acp_bin="$1"; acp_pkg="$2"; acp_pin="${3:-}"; acp_pair="${4:-}"
+    if [ -n "$acp_pin" ]; then
+      if ! command -v "$acp_bin" >/dev/null 2>&1 \
+        || ! npm list -g --depth=0 "$acp_pkg@$acp_pin" >/dev/null 2>&1; then
+        echo "loom: installing the pinned $acp_bin adapter into $HOME/.npm-global ..." >&2
+        # Persist the exact adapter version on the volume so launching a session
+        # resolves it from PATH without a network fetch.
+        npm install -g "$acp_pkg@$acp_pin"
+        { command -v "$acp_bin" >/dev/null 2>&1 \
+          && npm list -g --depth=0 "$acp_pkg@$acp_pin" >/dev/null 2>&1; } \
+          || { echo "loom: the pinned $acp_bin adapter is required" >&2; exit 1; }
+      fi
+    elif [ -n "$acp_pair" ]; then
+      acp_dep="${acp_pair%%=*}"
+      acp_dep_version="${acp_pair#*=}"
+      echo "loom: pairing the $acp_bin adapter with $acp_dep $acp_dep_version ..." >&2
+      acp_version=""
+      acp_version="$(acp_version_paired_with "$acp_pkg" "$acp_dep" "$acp_dep_version" || true)"
+      if [ -n "$acp_version" ]; then
+        npm install -g "$acp_pkg@$acp_version" \
+          || echo "loom: WARNING: the $acp_bin adapter refresh failed; using the installed one" >&2
+      elif command -v "$acp_bin" >/dev/null 2>&1; then
+        echo "loom: WARNING: no $acp_pkg release pairs with $acp_dep $acp_dep_version; keeping the installed $acp_bin" >&2
+      else
+        echo "loom: WARNING: no $acp_pkg release pairs with $acp_dep $acp_dep_version; installing the latest release as a best effort" >&2
+        npm install -g "$acp_pkg" \
+          || echo "loom: WARNING: the $acp_bin adapter refresh failed" >&2
+      fi
+      command -v "$acp_bin" >/dev/null 2>&1 \
+        || { echo "loom: the $acp_bin adapter is required" >&2; exit 1; }
+    else
+      npm install -g "$acp_pkg" \
+        || echo "loom: WARNING: the $acp_bin adapter refresh failed; using the installed one" >&2
+      command -v "$acp_bin" >/dev/null 2>&1 \
+        || { echo "loom: the $acp_bin adapter is required" >&2; exit 1; }
     fi
+  }
+
+  if want_agent claude; then
+    claude_version="${CLAUDE_CODE_VERSION:-}"
+    if [ -n "$claude_version" ]; then
+      # Pinned: the exact version is required to boot. Claude's own background
+      # auto-updater is disabled machine-wide — sessions inherit this server's
+      # environment — so the install cannot drift off the pin between boots.
+      export DISABLE_AUTOUPDATER=1
+      if [ "$("$HOME/.local/bin/claude" --version 2>/dev/null || true)" != "$claude_version (Claude Code)" ]; then
+        echo "loom: installing Claude Code $claude_version into $HOME/.local ..." >&2
+        curl -fsSL https://claude.ai/install.sh | bash -s -- "$claude_version"
+      fi
+      [ "$("$HOME/.local/bin/claude" --version 2>/dev/null || true)" = "$claude_version (Claude Code)" ] \
+        || { echo "loom: Claude Code $claude_version is required" >&2; exit 1; }
+    else
+      # Floating: install the latest release when missing (required to boot),
+      # otherwise refresh — `claude update` checks first, so a current install
+      # is not re-downloaded. Claude's own background auto-updater keeps the
+      # install fresh between boots too.
+      if [ -x "$HOME/.local/bin/claude" ]; then
+        "$HOME/.local/bin/claude" update \
+          || echo "loom: WARNING: Claude Code update failed; using the installed $HOME/.local/bin/claude" >&2
+      else
+        echo "loom: installing Claude Code (latest) into $HOME/.local ..." >&2
+        curl -fsSL https://claude.ai/install.sh | bash \
+          || { echo "loom: Claude Code install failed" >&2; exit 1; }
+      fi
+      [ -x "$HOME/.local/bin/claude" ] \
+        || { echo "loom: Claude Code is required" >&2; exit 1; }
+    fi
+
+    # CLAUDE_CODE_VERSION governs the ~/.local/bin/claude install above — the
+    # binary interactive terminal sessions run (and what `claude --version`
+    # reports). ACP sessions never use it: claude-agent-acp runs the Claude
+    # Code bundled inside its @anthropic-ai/claude-agent-sdk (loom sets no
+    # CLAUDE_CODE_EXECUTABLE), so the adapter and the Claude Code it drives
+    # stay paired upstream and the two installs can differ in version.
+    install_acp_adapter claude-agent-acp "@agentclientprotocol/claude-agent-acp" "${CLAUDE_ACP_VERSION:-}"
   fi
 
   if want_agent codex; then
-    codex_version="${CODEX_CLI_VERSION:-0.171.0}"
-    if [ "$("$HOME/.local/bin/codex" --version 2>/dev/null || true)" != "codex-cli $codex_version" ]; then
-      echo "loom: installing Codex CLI $codex_version into $HOME/.local ..." >&2
-      curl -fsSL https://chatgpt.com/codex/install.sh \
-        | CODEX_RELEASE="$codex_version" CODEX_NON_INTERACTIVE=1 sh
+    codex_version="${CODEX_CLI_VERSION:-}"
+    if [ -n "$codex_version" ]; then
+      if [ "$("$HOME/.local/bin/codex" --version 2>/dev/null || true)" != "codex-cli $codex_version" ]; then
+        echo "loom: installing Codex CLI $codex_version into $HOME/.local ..." >&2
+        curl -fsSL https://chatgpt.com/codex/install.sh \
+          | CODEX_RELEASE="$codex_version" CODEX_NON_INTERACTIVE=1 sh
+      fi
+      [ "$("$HOME/.local/bin/codex" --version 2>/dev/null || true)" = "codex-cli $codex_version" ] \
+        || { echo "loom: Codex CLI $codex_version is required" >&2; exit 1; }
+    else
+      # Floating: the installer resolves the latest release itself and skips the
+      # download when that release is already installed, so re-running it is
+      # the refresh. Codex has no self-updater Loom's sessions trigger, so
+      # boots are its only update path.
+      echo "loom: refreshing Codex CLI to latest in $HOME/.local ..." >&2
+      if [ -x "$HOME/.local/bin/codex" ]; then
+        curl -fsSL https://chatgpt.com/codex/install.sh \
+          | CODEX_NON_INTERACTIVE=1 sh \
+          || echo "loom: WARNING: Codex CLI update failed; using the installed $HOME/.local/bin/codex" >&2
+      else
+        curl -fsSL https://chatgpt.com/codex/install.sh \
+          | CODEX_NON_INTERACTIVE=1 sh \
+          || { echo "loom: Codex CLI install failed" >&2; exit 1; }
+      fi
+      [ -x "$HOME/.local/bin/codex" ] \
+        || { echo "loom: Codex CLI is required" >&2; exit 1; }
     fi
-    [ "$("$HOME/.local/bin/codex" --version 2>/dev/null || true)" = "codex-cli $codex_version" ] \
-      || { echo "loom: Codex CLI $codex_version is required" >&2; exit 1; }
     if [ -x "$HOME/.local/bin/codex" ]; then
       # The ChatGPT login is shared for model access, but account-level apps carry
       # the identity of whoever authorized them. Keep them unavailable to every
@@ -519,37 +663,52 @@ if [ "${1:-}" = loom ] && [ "${2:-}" = server ]; then
         || echo "loom: WARNING: could not disable Codex account-level apps" >&2
     fi
 
-    codex_acp_version="${CODEX_ACP_VERSION:-2.8.0}"
-    if ! command -v codex-acp >/dev/null 2>&1 \
-      || ! npm list -g --depth=0 "@agentclientprotocol/codex-acp@$codex_acp_version" >/dev/null 2>&1; then
-      echo "loom: installing the pinned Codex ACP adapter into $HOME/.npm-global ..." >&2
-      # Persist the exact adapter version on the volume so launching a session
-      # resolves it from PATH without a network fetch.
-      npm install -g "@agentclientprotocol/codex-acp@$codex_acp_version"
-      { command -v codex-acp >/dev/null 2>&1 \
-        && npm list -g --depth=0 "@agentclientprotocol/codex-acp@$codex_acp_version" >/dev/null 2>&1; } \
-        || { echo "loom: the pinned Codex ACP adapter is required" >&2; exit 1; }
+    # The adapter drives this loom-installed codex (CODEX_PATH), so an
+    # unpinned adapter floats to the newest release that pairs with the
+    # installed CLI — its declared @openai/codex range is the compatibility
+    # contract — instead of to latest.
+    codex_cli_installed="$("$HOME/.local/bin/codex" --version 2>/dev/null || true)"
+    codex_cli_installed="${codex_cli_installed##* }"
+    codex_pair=""
+    if [ -n "$codex_cli_installed" ]; then
+      codex_pair="@openai/codex=$codex_cli_installed"
     fi
+    install_acp_adapter codex-acp "@agentclientprotocol/codex-acp" "${CODEX_ACP_VERSION:-}" "$codex_pair"
   fi
 
   if want_agent opencode; then
-    opencode_version="${OPENCODE_VERSION:-2.0.31}"
     # `opencode acp` is this CLI. The v2 installer takes the same kind of
     # version argument as Claude's and writes ~/.opencode/bin/opencode.
-    opencode_installed="$("$HOME/.opencode/bin/opencode" --version 2>/dev/null || true)"
-    opencode_installed="$(printf '%s\n' "$opencode_installed" | head -n 1)"
-    opencode_installed="${opencode_installed##* }"
-    opencode_installed="${opencode_installed#v}"
-    if [ "$opencode_installed" != "$opencode_version" ]; then
-      echo "loom: installing Opencode $opencode_version into $HOME/.opencode ..." >&2
-      curl -fsSL https://opencode.ai/v2/install | bash -s -- --version "$opencode_version" --no-modify-path
+    opencode_installed_version() {
+      opencode_installed="$("$HOME/.opencode/bin/opencode" --version 2>/dev/null || true)"
+      opencode_installed="$(printf '%s\n' "$opencode_installed" | head -n 1)"
+      opencode_installed="${opencode_installed##* }"
+      printf '%s' "${opencode_installed#v}"
+    }
+    opencode_version="${OPENCODE_VERSION:-}"
+    if [ -n "$opencode_version" ]; then
+      if [ "$(opencode_installed_version)" != "$opencode_version" ]; then
+        echo "loom: installing Opencode $opencode_version into $HOME/.opencode ..." >&2
+        curl -fsSL https://opencode.ai/v2/install | bash -s -- --version "$opencode_version" --no-modify-path
+      fi
+      [ "$(opencode_installed_version)" = "$opencode_version" ] \
+        || { echo "loom: Opencode $opencode_version is required" >&2; exit 1; }
+    else
+      # Floating: opencode's own updater refreshes the curl install (`opencode
+      # upgrade` checks the latest metadata and only downloads on a difference);
+      # a missing install goes through the v2 installer, which resolves the
+      # latest release itself when no --version is given.
+      if [ -x "$HOME/.opencode/bin/opencode" ]; then
+        "$HOME/.opencode/bin/opencode" upgrade \
+          || echo "loom: WARNING: opencode upgrade failed; using the installed $HOME/.opencode/bin/opencode" >&2
+      else
+        echo "loom: installing Opencode (latest) into $HOME/.opencode ..." >&2
+        curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path \
+          || { echo "loom: Opencode install failed" >&2; exit 1; }
+      fi
+      [ -x "$HOME/.opencode/bin/opencode" ] \
+        || { echo "loom: Opencode is required" >&2; exit 1; }
     fi
-    opencode_installed="$("$HOME/.opencode/bin/opencode" --version 2>/dev/null || true)"
-    opencode_installed="$(printf '%s\n' "$opencode_installed" | head -n 1)"
-    opencode_installed="${opencode_installed##* }"
-    opencode_installed="${opencode_installed#v}"
-    [ "$opencode_installed" = "$opencode_version" ] \
-      || { echo "loom: Opencode $opencode_version is required" >&2; exit 1; }
   fi
   # Opencode's configuration arrives through the OPENCODE_CONFIG_CONTENT
   # environment variable (loom_config renders it into the deploy .env):
@@ -573,6 +732,36 @@ if [ "${1:-}" = loom ] && [ "${2:-}" = server ]; then
     [ -x "$HOME/.local/bin/cursor-agent" ] \
       || { echo "loom: Cursor CLI is required" >&2; exit 1; }
   fi
+  if want_agent antigravity; then
+    # Float-only: the installer publishes no version, so there is no
+    # ANTIGRAVITY_VERSION pin. The CLI self-updates in the background during
+    # regular runs, and the installer refuses to overwrite an existing file,
+    # so this only installs a missing or broken binary (required to boot) and
+    # leaves a working one to its own updater. Drop antigravity from
+    # LOOM_AGENTS to start without it.
+    agy_bin="$HOME/.local/bin/agy"
+    install_agy() {
+      echo "loom: installing Antigravity CLI into $HOME/.local ..." >&2
+      installer="$(mktemp)"
+      if ! curl -fsSL https://antigravity.google/cli/install.sh -o "$installer"; then
+        rm -f "$installer"
+        echo "loom: Antigravity CLI download failed" >&2
+        return 1
+      fi
+      if ! bash "$installer" </dev/null; then
+        rm -f "$installer"
+        echo "loom: Antigravity CLI install failed" >&2
+        return 1
+      fi
+      rm -f "$installer"
+    }
+    if ! "$agy_bin" --version >/dev/null 2>&1; then
+      rm -f "$agy_bin"
+      install_agy || exit 1
+    fi
+    "$agy_bin" --version >/dev/null 2>&1 \
+      || { echo "loom: Antigravity CLI is required" >&2; exit 1; }
+  fi
   # LOOM_AGENTS only ever installs — dropping an agent from it doesn't remove
   # a binary a previous boot (with a different LOOM_AGENTS) already installed
   # on this persisted volume, so it stays picker-visible until removed by hand.
@@ -587,6 +776,9 @@ if [ "${1:-}" = loom ] && [ "${2:-}" = server ]; then
   fi
   if ! want_agent cursor-agent && [ -x "$HOME/.local/bin/cursor-agent" ]; then
     echo "loom: WARNING: 'cursor-agent' is still installed from a previous boot though LOOM_AGENTS no longer lists it; remove $HOME/.local/bin/cursor-agent to drop it from the picker" >&2
+  fi
+  if ! want_agent antigravity && [ -x "$HOME/.local/bin/agy" ]; then
+    echo "loom: WARNING: 'antigravity' is still installed from a previous boot though LOOM_AGENTS no longer lists it; remove $HOME/.local/bin/agy to drop it from the picker" >&2
   fi
   # The adapter's npm dependency can lag the native CLI's model catalog.
   # Set CODEX_PATH in the launch command so env-cleared profiles use it too.

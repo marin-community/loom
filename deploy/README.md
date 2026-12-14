@@ -117,7 +117,8 @@ and why; you don't hand-edit `.env` itself.
 | `ANTHROPIC_API_KEY` | for Claude | API key for the Claude agents. Alternatively set `CLAUDE_CODE_OAUTH_TOKEN` or log in interactively (see [first-run](#agent-authentication)). |
 | `CLAUDE_CODE_OAUTH_TOKEN` | for Claude | Long-lived OAuth token from `claude setup-token`, as an alternative to `ANTHROPIC_API_KEY`. Claude uses the API key when both are set. The token is not refreshed; run `claude setup-token` again and replace it when it expires. |
 | `OPENAI_API_KEY` | for Codex | API key for the Codex agents; only needed if you launch the `codex` runtime. Alternatively log in interactively (see [first-run](#agent-authentication)). |
-| `LOOM_AGENTS` | no (`claude,codex`) | Comma-separated subset of `claude,codex,opencode,cursor-agent` for `loom-entrypoint` to install into the container. Add `opencode` and/or `cursor-agent` to enable those runtimes; see [Agent runtime](#agent-runtime--client-packages). |
+| `LOOM_AGENTS` | no (`claude,codex`) | Comma-separated subset of `claude,codex,opencode,cursor-agent,antigravity` for `loom-entrypoint` to install into the container. Add `opencode`, `cursor-agent`, and/or `antigravity` to enable those runtimes; see [Agent runtime](#agent-runtime--client-packages). |
+| `CLAUDE_CODE_VERSION` / `CLAUDE_ACP_VERSION` / `CODEX_CLI_VERSION` / `CODEX_ACP_VERSION` / `OPENCODE_VERSION` | no | Pin a runtime (or its npm-distributed ACP adapter) to an exact version — `loom.toml` fields (`claude_code_version` and friends) rendered into `.env`, or plain environment variables. Unset, the runtime floats to the latest release on every boot (see [Agent runtime](#agent-runtime--client-packages)). |
 | `CURSOR_API_KEY` | for Cursor | User API key for the `cursor-agent` CLI (Cursor Dashboard → API Keys). Alternatively log in interactively or set `CURSOR_AUTH_TOKEN` (see [first-run](#agent-authentication)). Only relevant if `cursor-agent` is in `LOOM_AGENTS`. |
 | `CURSOR_AUTH_TOKEN` | no | A long-lived Cursor session token, as an alternative to `CURSOR_API_KEY`. Cursor documents this only for its ACP mode (which is how Loom always launches it), with no stated format or lifetime. |
 | `OPENCODE_CONFIG_CONTENT` | for Opencode | Opencode's own config as inline JSON, e.g. `{"provider":{"lunaroute":{"options":{"apiKey":"sk-…"}}}}` — delivered through the environment variable Opencode itself reads, so it takes effect with no restart and every profile can carry its own. Only relevant if `opencode` is in `LOOM_AGENTS`. |
@@ -409,9 +410,9 @@ the launching user's Loom-stored Account PAT or a session-brokered App token;
 restricted profiles perform GitHub mutations through Loom's server-side
 App-backed endpoint.
 
-Opencode and Cursor are opt-in — add them to `LOOM_AGENTS` (see
-[Required environment](#required-environment)) before they're installed and
-shown as available at all:
+Opencode, Cursor, and Antigravity are opt-in — add them to `LOOM_AGENTS`
+(see [Required environment](#required-environment)) before they're installed
+and shown as available at all:
 
 - **Cursor (`cursor-agent`)** — set `CURSOR_API_KEY` to a user API key from
   Cursor Dashboard → API Keys, set `CURSOR_AUTH_TOKEN` to a long-lived session
@@ -421,6 +422,16 @@ shown as available at all:
   ```sh
   docker compose exec loom cursor-agent login    # follow the prompts, then exit
   ```
+
+- **Antigravity (`antigravity`)** — add `antigravity` to `LOOM_AGENTS` to
+  install the `agy` CLI, then sign in interactively once (persisted under
+  `~/.gemini` on the `loom_home` volume):
+
+  ```sh
+  docker compose exec loom agy acp --login    # paste the browser code, then exit
+  ```
+
+  Loom drives Antigravity over ACP only, so it rejects restricted profiles.
 
 - **Opencode** — set `OPENCODE_CONFIG_CONTENT` to Opencode's config as inline
   JSON, e.g. `{"provider":{"lunaroute":{"npm":"@opencode/ai/providers/openai-compatible"}}}`.
@@ -532,36 +543,69 @@ The agent tooling the image ships splits by how it updates:
   deploy is unaffected) into the persisted `loom_home` volume (`~/.local/bin`,
   or `~/.opencode/bin` for Opencode), where updates land without a rebuild and
   survive `up`/`down`/recreate.
-  - **Claude, Codex, and Opencode are pinned and required whenever
-    `LOOM_AGENTS` selects them.** On every server start, the entrypoint checks
-    the installed versions against `CLAUDE_CODE_VERSION` (default `2.1.328`),
-    `CODEX_CLI_VERSION` (default `0.171.0`), and `OPENCODE_VERSION` (default
-    `2.0.31`), installs a mismatched version before starting Loom, and
-    **fails startup** if a pinned version is unavailable — a new image update
-    therefore updates an existing volume's installs too. Claude and Codex also
-    install separate ACP adapters the same way, at `CLAUDE_ACP_VERSION=0.109.0`
-    and `CODEX_ACP_VERSION=2.8.0` by default. Codex ACP uses the same pinned
-    native Codex binary as Loom's model picker, including for profiles that
-    clear the environment. Opencode's ACP server is the `opencode acp`
-    subcommand of the pinned CLI, so it has no adapter pin. Override a version
-    in the `loom` service's `environment:` in
+  - **Claude, Codex, and Opencode are pinned or floating, whichever `LOOM_AGENTS`
+    selects.** Each has a version variable — `CLAUDE_CODE_VERSION`,
+    `CODEX_CLI_VERSION`, and `OPENCODE_VERSION` — that selects its boot behavior:
+    - **Pinned (variable set):** on every server start, the entrypoint checks
+      the installed version against the pin, installs a mismatched version
+      before starting Loom, and **fails startup** if the pinned version is
+      unavailable. Pinning Claude Code also disables its background
+      self-updater machine-wide (`DISABLE_AUTOUPDATER` in the server
+      environment sessions inherit), so the install cannot drift off the pin
+      between boots.
+    - **Floating (variable unset, the default):** the entrypoint refreshes the
+      runtime to the latest release on every boot — Claude Code through its own
+      `claude update`, Codex by re-running its installer (which skips the
+      download when the latest release is already installed), Opencode through
+      its own `opencode upgrade`. A refresh that cannot reach the network prints
+      a warning and keeps the installed version; only a runtime that is
+      *missing* fails startup. Between boots, Claude Code's background
+      self-updater keeps it fresh on its own; Codex and Opencode have no
+      self-updater Loom's sessions trigger, so they move at boot granularity.
+    Claude and Codex install separate ACP adapters the same way, through
+    `CLAUDE_ACP_VERSION` and `CODEX_ACP_VERSION`: pinned when set; unset,
+    the Codex adapter floats to the newest release whose declared
+    `@openai/codex` range pairs with the installed Codex CLI (the adapter
+    drives that binary through `CODEX_PATH`, so its published metadata is
+    the compatibility contract), while the Claude adapter simply takes the
+    latest release — claude-agent-acp ships the Claude Code it drives inside
+    its agent SDK, so that pairing is upstream's to keep. That also means
+    `CLAUDE_CODE_VERSION` governs only the install interactive terminal
+    sessions run; ACP sessions use the adapter's bundled Claude Code, and the
+    two can differ in version. Codex ACP uses the same native Codex binary
+    as Loom's model picker, including for profiles that clear the
+    environment. Opencode's ACP server is the `opencode acp` subcommand of
+    its CLI, so it has no adapter variable. Set a version through its
+    `loom.toml` field (`loom config render-env` renders it into `.env`) or
+    the `loom` service's `environment:` in
     [`docker-compose.yml`](standalone/docker-compose.yml).
-  - **Cursor is opt-in and updated on boot.** Add `cursor-agent` to
+  - **Cursor is opt-in and always floats.** Add `cursor-agent` to
     `LOOM_AGENTS` to have `loom-entrypoint` install it; see
     [Agent authentication](#agent-authentication) for its credentials. The
-    installer publishes no version argument. When
+    installer publishes no version argument, so there is nothing to pin. When
     `~/.local/bin/cursor-agent` is missing, boot runs
     `https://cursor.com/install`, and a failed install stops startup. When it is
     already there, boot runs `cursor-agent update`; if that update fails the
     warning is printed and the installed binary is used, so a Cursor outage does
     not take the other runtimes down with it.
+  - **Antigravity is opt-in, float-only, and self-updating.** Add `antigravity`
+    to `LOOM_AGENTS` to have `loom-entrypoint` install `agy` from
+    `https://antigravity.google/cli/install.sh` into `~/.local/bin` on the
+    `loom_home` volume. The installer publishes no version, so there is
+    nothing to pin, and it refuses to overwrite an existing binary; an
+    installed `agy` keeps itself current in the background, and a missing or
+    broken one must install or boot stops. See
+    [Agent authentication](#agent-authentication) for credentials.
 
-  A selected agent's install or update has to succeed or the server does not
-  start, except Cursor's boot update above, which falls back to the installed
-  binary. Take that agent out of `LOOM_AGENTS` to boot without it. Set
-  `LOOM_AGENTS` and any version pin in the `loom` service's `environment:`
-  in [`docker-compose.yml`](standalone/docker-compose.yml), or as a
-  `loom.toml` field rendered into `.env`. `LOOM_AGENTS` only ever *installs* —
+  A pinned runtime must match its pin to boot, and any runtime that is missing
+  must install; a floating refresh may fail and keep the installed version —
+  except Antigravity, whose float is its own background self-updater and whose
+  installer only runs when `agy` is absent or broken. Take that agent out of
+  `LOOM_AGENTS` to boot without it. Set
+  `LOOM_AGENTS` (a `loom.toml` field rendered into `.env`) and any version
+  variable in the `loom` service's `environment:` in
+  [`docker-compose.yml`](standalone/docker-compose.yml). `LOOM_AGENTS` only
+  ever *installs* —
   dropping an agent from it doesn't remove a binary a previous boot (with a
   different `LOOM_AGENTS`) already installed on the persisted volume, so it
   stays picker-visible until you remove it by hand (the entrypoint warns when

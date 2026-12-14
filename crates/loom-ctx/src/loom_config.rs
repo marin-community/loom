@@ -121,6 +121,34 @@ pub struct LoomConfig {
     pub install_skills: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<String>,
+    /// Pin for the Claude Code install (`CLAUDE_CODE_VERSION`) — the binary
+    /// terminal sessions run; ACP sessions instead run the Claude Code
+    /// bundled inside the `claude-agent-acp` adapter, so the two can differ.
+    /// Set, that exact version is required to boot and the background
+    /// self-updater is disabled; unset, it floats to the latest release on
+    /// every boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_code_version: Option<String>,
+    /// Pin for the npm-distributed Claude ACP adapter
+    /// (`CLAUDE_ACP_VERSION`); unset, it floats to the latest release on
+    /// every boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_acp_version: Option<String>,
+    /// Pin for the Codex CLI install (`CODEX_CLI_VERSION`); set, that exact
+    /// version is required to boot; unset, it floats to the latest release on
+    /// every boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_cli_version: Option<String>,
+    /// Pin for the Codex ACP adapter (`CODEX_ACP_VERSION`) — it drives the
+    /// loom-installed Codex CLI, so unset it floats to the newest release
+    /// whose declared `@openai/codex` range pairs with the installed CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_acp_version: Option<String>,
+    /// Pin for the Opencode CLI (`OPENCODE_VERSION`) — `opencode acp` is this
+    /// binary, so there is no adapter pin; unset, it floats to the latest
+    /// release on every boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_version: Option<String>,
 }
 
 /// One field's identity in the shared `loom config` contract: its stable
@@ -308,6 +336,36 @@ pub static FIELDS: &[FieldSpec] = &[
         get_fn: |c| c.agents.as_deref(),
         set_fn: |c, v| c.agents = Some(v),
     },
+    FieldSpec {
+        env_name: "CLAUDE_CODE_VERSION",
+        secret: false,
+        get_fn: |c| c.claude_code_version.as_deref(),
+        set_fn: |c, v| c.claude_code_version = Some(v),
+    },
+    FieldSpec {
+        env_name: "CLAUDE_ACP_VERSION",
+        secret: false,
+        get_fn: |c| c.claude_acp_version.as_deref(),
+        set_fn: |c, v| c.claude_acp_version = Some(v),
+    },
+    FieldSpec {
+        env_name: "CODEX_CLI_VERSION",
+        secret: false,
+        get_fn: |c| c.codex_cli_version.as_deref(),
+        set_fn: |c, v| c.codex_cli_version = Some(v),
+    },
+    FieldSpec {
+        env_name: "CODEX_ACP_VERSION",
+        secret: false,
+        get_fn: |c| c.codex_acp_version.as_deref(),
+        set_fn: |c, v| c.codex_acp_version = Some(v),
+    },
+    FieldSpec {
+        env_name: "OPENCODE_VERSION",
+        secret: false,
+        get_fn: |c| c.opencode_version.as_deref(),
+        set_fn: |c, v| c.opencode_version = Some(v),
+    },
 ];
 
 /// Look up a field by its `ENV_NAME`. Panics on an unknown name — every
@@ -471,6 +529,10 @@ mod tests {
     fn resolve_fills_in_a_field_the_file_never_had() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("loom.toml");
+        // An ambient LOOM_DOMAIN (any machine running inside a loom deploy)
+        // would layer over the file's value; this test owns the domain.
+        let ambient_domain = std::env::var_os("LOOM_DOMAIN");
+        std::env::remove_var("LOOM_DOMAIN");
         upsert(&path, &[("LOOM_DOMAIN", "loom.example.com")]).unwrap();
 
         std::env::set_var("HOST_UID", "1001");
@@ -479,6 +541,9 @@ mod tests {
 
         assert_eq!(resolved.domain.as_deref(), Some("loom.example.com"));
         assert_eq!(resolved.host_uid.as_deref(), Some("1001"));
+        if let Some(value) = ambient_domain {
+            std::env::set_var("LOOM_DOMAIN", value);
+        }
     }
 
     #[test]
@@ -516,6 +581,33 @@ mod tests {
             rendered,
             "LOOM_DOMAIN=loom.example.com\nLOOM_GITHUB_APP_PRIVATE_KEY=\"-----BEGIN KEY-----\\nAAAA\\n-----END KEY-----\"\n"
         );
+    }
+
+    #[test]
+    fn version_pins_map_to_their_own_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loom.toml");
+        let config = upsert(
+            &path,
+            &[
+                ("CLAUDE_CODE_VERSION", "2.1.328"),
+                ("CLAUDE_ACP_VERSION", "0.109.0"),
+                ("CODEX_CLI_VERSION", "0.171.0"),
+                ("CODEX_ACP_VERSION", "2.8.0"),
+                ("OPENCODE_VERSION", "2.0.31"),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(config.claude_code_version.as_deref(), Some("2.1.328"));
+        assert_eq!(config.claude_acp_version.as_deref(), Some("0.109.0"));
+        assert_eq!(config.codex_cli_version.as_deref(), Some("0.171.0"));
+        assert_eq!(config.codex_acp_version.as_deref(), Some("2.8.0"));
+        assert_eq!(config.opencode_version.as_deref(), Some("2.0.31"));
+
+        let rendered = render_env(&config);
+        assert!(rendered.contains("CLAUDE_CODE_VERSION=2.1.328\n"));
+        assert!(rendered.contains("CODEX_ACP_VERSION=2.8.0\n"));
     }
 
     #[test]

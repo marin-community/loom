@@ -73,7 +73,21 @@ owner_github = "your-github-login"
 # host_uid = "1000"                    # HOST_UID: uid the image runs as
 # host_gid = "1000"                    # HOST_GID: gid the image runs as
 # image = "loom:latest"                # LOOM_IMAGE: override the image tag
-# agents = "claude,codex"              # LOOM_AGENTS: which runtimes to install (default shown); add opencode, cursor-agent to enable them
+# agents = "claude,codex"              # LOOM_AGENTS: which runtimes to install (default shown); add opencode, cursor-agent, antigravity to enable them
+
+# Agent runtime versions — set one to pin that runtime to the exact version
+# (startup fails if it is unavailable; pinning claude_code_version also
+# disables its background self-updater), leave it unset and the runtime
+# floats to the latest release on every boot. claude_code_version governs the
+# install terminal sessions run — ACP sessions use the Claude Code bundled
+# inside the claude-agent-acp adapter, so those stay paired upstream. An
+# unset codex_acp_version floats to the newest adapter release that pairs
+# with the installed Codex CLI instead of taking latest.
+# claude_code_version = "2.1.328"      # CLAUDE_CODE_VERSION
+# claude_acp_version = "0.109.0"       # CLAUDE_ACP_VERSION
+# codex_cli_version = "0.171.0"        # CODEX_CLI_VERSION
+# codex_acp_version = "2.8.0"          # CODEX_ACP_VERSION
+# opencode_version = "2.0.31"          # OPENCODE_VERSION
 
 # Optional tool installs the entrypoint runs on every server boot, after the
 # pinned Claude/Codex runtime installs — fail-soft, unset by default. The

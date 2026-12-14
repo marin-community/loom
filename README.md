@@ -601,9 +601,10 @@ loom mcp add /engineering/search/docs --label "Docs search" \
   --file server.py --tests test_mcp.py
 ```
 
-Install a current Antigravity CLI with `agy` on the Loom runtime's PATH. Sign in
-on that host with `agy acp --login` or configure an Antigravity credential.
-Select **Antigravity** in the launch picker or create a profile.
+Install a current Antigravity CLI with `agy` on the Loom runtime's PATH — or
+add `antigravity` to `LOOM_AGENTS` in the standalone deploy to have the
+container install it. Sign in on that host with `agy acp --login`. Select
+**Antigravity** in the launch picker or create a profile.
 [Install Antigravity](https://antigravity.google/download) ·
 [Authentication](https://antigravity.google/docs/ide/extensions/acp#authentication)
 
