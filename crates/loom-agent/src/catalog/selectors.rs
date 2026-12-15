@@ -38,12 +38,6 @@ pub struct MatchedOption {
 const TRUE_ALIASES: &[&str] = &["true", "on", "1", "yes"];
 const FALSE_ALIASES: &[&str] = &["false", "off", "0", "no"];
 
-/// Cursor opts into separate per-model options. Without this, the adapter
-/// bundles effort and fast into the model id and no selector appears.
-pub fn initialize_meta(harness: &str) -> Option<Value> {
-    (harness == "cursor-agent").then(|| serde_json::json!({ "parameterizedModelPicker": true }))
-}
-
 /// Loom does not offer a reasoning/thinking toggle, so Cursor's is not parsed
 /// as anything: it is not an effort scale, and reading it as one would shadow
 /// the real effort option on the same category.
