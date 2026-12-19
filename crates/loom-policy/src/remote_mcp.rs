@@ -43,6 +43,19 @@ fn validate_auth(auth: &RemoteMcpAuth) -> Result<()> {
             }
             Ok(())
         }
+        RemoteMcpAuth::CfAccessServiceToken {
+            client_id_env,
+            client_secret_env,
+        } => {
+            crate::mcp::validate_cf_access_env_name(client_id_env, "client_id_env")?;
+            crate::mcp::validate_cf_access_env_name(client_secret_env, "client_secret_env")?;
+            if client_id_env == client_secret_env {
+                bail!(
+                    "remote MCP Cloudflare Access client_id_env and client_secret_env must name distinct environment variables"
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -249,5 +262,87 @@ mod tests {
             }
         );
         validate_request(&req).unwrap();
+    }
+
+    #[test]
+    fn cf_access_service_token_auth_round_trips_and_validates() {
+        let wire = serde_json::json!({
+            "identity": "/marina-read/api",
+            "label": "Marina read-only API",
+            "description": "Search and call read-only checked-in Marina application APIs",
+            "url": "https://marina.oa.dev/api/marina/mcp/read/",
+            "auth": {
+                "type": "cf_access_service_token",
+                "client_id_env": "MARINA_CF_ACCESS_CLIENT_ID",
+                "client_secret_env": "MARINA_CF_ACCESS_CLIENT_SECRET"
+            },
+            "enabled": true
+        });
+        let req: RemoteMcpReq = serde_json::from_value(wire.clone()).unwrap();
+
+        assert_eq!(
+            req.auth,
+            RemoteMcpAuth::CfAccessServiceToken {
+                client_id_env: "MARINA_CF_ACCESS_CLIENT_ID".to_string(),
+                client_secret_env: "MARINA_CF_ACCESS_CLIENT_SECRET".to_string(),
+            }
+        );
+        assert_eq!(serde_json::to_value(&req.auth).unwrap(), wire["auth"]);
+        validate_request(&req).unwrap();
+
+        let d1 = digest(&req.url, &req.auth).unwrap();
+        let d2 = digest(
+            &req.url,
+            &RemoteMcpAuth::CfAccessServiceToken {
+                client_id_env: "MARINA_CF_ACCESS_CLIENT_ID".to_string(),
+                client_secret_env: "OTHER_CF_ACCESS_CLIENT_SECRET".to_string(),
+            },
+        )
+        .unwrap();
+        assert_ne!(d1, d2);
+    }
+
+    #[test]
+    fn cf_access_service_token_rejects_invalid_reserved_and_duplicate_env_names() {
+        let too_long = "A".repeat(129);
+        let bad_cases: &[(&str, &str)] = &[
+            ("", "MARINA_CF_ACCESS_CLIENT_SECRET"),
+            ("   ", "MARINA_CF_ACCESS_CLIENT_SECRET"),
+            ("MARINA_CF_ACCESS_CLIENT_ID", ""),
+            ("1INVALID", "MARINA_CF_ACCESS_CLIENT_SECRET"),
+            ("BAD-NAME", "MARINA_CF_ACCESS_CLIENT_SECRET"),
+            (too_long.as_str(), "MARINA_CF_ACCESS_CLIENT_SECRET"),
+            (
+                "LOOM_GITHUB_CLIENT_SECRET",
+                "MARINA_CF_ACCESS_CLIENT_SECRET",
+            ),
+            ("WEAVER_API", "MARINA_CF_ACCESS_CLIENT_SECRET"),
+            ("GH_TOKEN", "MARINA_CF_ACCESS_CLIENT_SECRET"),
+            ("GITHUB_TOKEN", "MARINA_CF_ACCESS_CLIENT_SECRET"),
+            ("DOCKER_HOST", "MARINA_CF_ACCESS_CLIENT_SECRET"),
+            ("RIGGING_SECRETS_DIR", "MARINA_CF_ACCESS_CLIENT_SECRET"),
+            ("RUST_BACKTRACE", "MARINA_CF_ACCESS_CLIENT_SECRET"),
+            (
+                "OPENCODE_CREDENTIALS_JSON",
+                "MARINA_CF_ACCESS_CLIENT_SECRET",
+            ),
+            ("MARINA_CF_ACCESS_CLIENT_ID", "MARINA_CF_ACCESS_CLIENT_ID"),
+        ];
+        for &(client_id_env, client_secret_env) in bad_cases {
+            let req = RemoteMcpReq {
+                identity: "/marina/api".to_string(),
+                label: "Marina API".to_string(),
+                url: "https://marina.oa.dev/api/marina/mcp/".to_string(),
+                auth: RemoteMcpAuth::CfAccessServiceToken {
+                    client_id_env: client_id_env.to_string(),
+                    client_secret_env: client_secret_env.to_string(),
+                },
+                ..Default::default()
+            };
+            assert!(
+                validate_request(&req).is_err(),
+                "expected invalid cf_access_service_token env pair ({client_id_env:?}, {client_secret_env:?}) to be rejected"
+            );
+        }
     }
 }

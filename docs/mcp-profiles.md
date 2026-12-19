@@ -80,12 +80,17 @@ ACP agents as native `type: http` server descriptors. No local proxy process is
 started.
 
 Remote authentication is explicitly configured as absent, read from one
-launch-environment variable, or protected by Google Cloud IAP. For IAP, Loom
-mints an identity token from the host workload identity for the configured
-OAuth audience. Registry and session views expose only header names and
-credential sources. IAP tokens are minted when an ACP process starts, including
-recovery; ACP does not provide a mid-session header-refresh callback, so a
-continuously running process may need recovery after the token expires.
+launch-environment variable, protected by Google Cloud IAP, or authenticated
+with a Cloudflare Access service token (`cf_access_service_token`). For IAP,
+Loom mints an identity token from the host workload identity for the configured
+OAuth audience. For Cloudflare Access service tokens, Loom resolves
+`client_id_env` and `client_secret_env` from the session launch environment or
+the Loom server environment (failing closed when either variable is missing or
+empty) and sends them as `CF-Access-Client-Id` and `CF-Access-Client-Secret`.
+Registry and session views expose only header names and credential sources. IAP
+tokens are minted when an ACP process starts, including recovery; ACP does not
+provide a mid-session header-refresh callback, so a continuously running process
+may need recovery after the token expires.
 
 The remote endpoint is the execution trust boundary. The ACP provider discovers
 its current inventory with MCP `tools/list`; Loom grants the selected server as
@@ -147,6 +152,9 @@ loom mcp add /engineering/search/docs --file server.py --tests test_mcp.py
 loom mcps remote create /marina/api --label "Marina API" \
   --url https://marina.example.com/api/marina/mcp/ \
   --auth '{"type":"iap","audience":"IAP_CLIENT_ID"}'
+loom mcps remote create /marina-read/api --label "Marina read-only API" \
+  --url https://marina.example.com/api/marina/mcp/read/ \
+  --auth '{"type":"cf_access_service_token","client_id_env":"MARINA_CF_ACCESS_CLIENT_ID","client_secret_env":"MARINA_CF_ACCESS_CLIENT_SECRET"}'
 loom profile add ops --agent codex --mcp github,messaging
 loom profile show ops --effective
 ```
