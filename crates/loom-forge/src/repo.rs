@@ -275,7 +275,7 @@ async fn registration(
 
 /// Resolve a managed-repo reference to its registered on-disk path without
 /// touching the clone. Session provisioning uses this stable path as its gate
-/// key so clone/fetch itself is serialized with the rest of launch.
+/// key so concurrent launches do not mutate the same checkout during clone/fetch.
 pub async fn registered_path(db: &Db, input: &str) -> std::result::Result<PathBuf, ResolveError> {
     let (_, registered) = registration(db, input).await?;
     Ok(PathBuf::from(registered.path))

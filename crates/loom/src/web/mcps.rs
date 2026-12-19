@@ -41,7 +41,7 @@ pub(super) async fn create_remote_mcp_operation(
         enabled: input.enabled,
     };
     let st = &context.state;
-    let _resolver = st.launch_gate.acquire_resolver().await;
+    let _resolver = st.launch_gate.write_resolver().await;
     if crate::remote_mcp::get(&st.db, req.identity.trim())
         .await?
         .is_some()
@@ -78,7 +78,7 @@ pub(super) async fn update_remote_mcp_operation(
         enabled: input.enabled,
     };
     let st = &context.state;
-    let _resolver = st.launch_gate.acquire_resolver().await;
+    let _resolver = st.launch_gate.write_resolver().await;
     crate::remote_mcp::upsert(&st.db, &req)
         .await
         .map_err(|error| AppError::bad_request(error.to_string()))
@@ -90,7 +90,7 @@ pub(super) async fn delete_remote_mcp_operation(
 ) -> ApiResult<RemoteMcpDeleteResult> {
     let st = &context.state;
     let identity = input.identity;
-    let _resolver = st.launch_gate.acquire_resolver().await;
+    let _resolver = st.launch_gate.write_resolver().await;
     if crate::remote_mcp::remove(&st.db, &identity)
         .await
         .map_err(|error| AppError::bad_request(error.to_string()))?
@@ -124,7 +124,7 @@ pub(super) async fn create_custom_mcp_operation(
         enabled: input.enabled,
     };
     let st = &context.state;
-    let _resolver = st.launch_gate.acquire_resolver().await;
+    let _resolver = st.launch_gate.write_resolver().await;
     if crate::custom_mcp::get(&st.db, req.identity.trim())
         .await?
         .is_some()
@@ -169,7 +169,7 @@ pub(super) async fn update_custom_mcp_operation(
         enabled: input.enabled,
     };
     let st = &context.state;
-    let _resolver = st.launch_gate.acquire_resolver().await;
+    let _resolver = st.launch_gate.write_resolver().await;
     crate::custom_mcp::upsert(&st.db, &req)
         .await
         .map_err(|error| AppError::bad_request(error.to_string()))
@@ -181,7 +181,7 @@ pub(super) async fn delete_custom_mcp_operation(
 ) -> ApiResult<CustomMcpDeleteResult> {
     let st = &context.state;
     let identity = input.identity;
-    let _resolver = st.launch_gate.acquire_resolver().await;
+    let _resolver = st.launch_gate.write_resolver().await;
     let removed = crate::custom_mcp::remove(&st.db, &identity)
         .await
         .map_err(|error| AppError::bad_request(error.to_string()))?;
