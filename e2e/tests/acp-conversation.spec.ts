@@ -1917,6 +1917,28 @@ test.describe('acp conversation', () => {
     }
   });
 
+  // The chat's fenced blocks (CodeBlock) carry a copy affordance pinned to the
+  // block's top-right corner; the button must copy exactly the source the block
+  // shows — the fence content minus markdown-it's trailing newline.
+  test('a fenced code block offers a working copy button', async ({ page, weaver }) => {
+    const code = 'fn main() {\n    println!("hi");\n}';
+    await openAcp(page, weaver, {
+      goal: `say:Here is the fix:\n\`\`\`rust\n${code}\n\`\`\``,
+      name: 'acp-code-copy',
+    });
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+
+    // The agent's prose region, not the whole transcript: the user prompt row
+    // renders its own script text as markdown and carries a code block too.
+    const block = page.getByRole('region', { name: 'Agent update' }).locator('.code-block');
+    await expect(block.locator('pre.hljs')).toContainText('fn main()');
+    await block.getByRole('button', { name: 'Copy code' }).click();
+    // The button flips to its confirmed state and the clipboard carries the
+    // block's source verbatim.
+    await expect(block.getByRole('button', { name: 'Copied' })).toBeVisible();
+    await expect(page.evaluate(() => navigator.clipboard.readText())).resolves.toBe(code);
+  });
+
   test('agent file links open the rendered worktree document', async ({ page, weaver }) => {
     const s = await openAcp(page, weaver, { goal: 'say:ready', name: 'acp-file-links' });
     const docs = join(s.work_dir, 'docs');
