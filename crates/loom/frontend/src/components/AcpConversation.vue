@@ -54,6 +54,7 @@ import type {
 } from '../types';
 import type { AcpMetadataView, QueuedInputView } from '../api/generated';
 import { canSend } from '../lib/sessionState';
+import { composerEnterSubmits, useCoarsePointer } from '../lib/composerEnter';
 import { draftStorage, restoreDraft, saveDraft } from '../lib/composerDraft';
 import { openTopic, type TopicHandle } from '../lib/eventStream';
 import { chatBlockKey, ChatJournalReconciler } from '../lib/chatJournal';
@@ -551,6 +552,14 @@ watch(
 // half-typed message; every later mutation re-saves it there.
 const draft = ref(restoreDraft(id.value, draftStorage()));
 const composerInput = ref<HTMLTextAreaElement | null>(null);
+// Touch-primary devices get the inverted Enter policy (see composerEnter):
+// the hint and title follow the same flip.
+const coarsePointer = useCoarsePointer();
+const sendHint = computed(() =>
+  coarsePointer.value
+    ? 'Return inserts a new line · Send to send'
+    : 'Enter to send · Shift+Enter for a new line',
+);
 const sending = ref(false);
 const sendingReplacement = ref(false);
 const editingQueued = ref(false);
@@ -981,7 +990,10 @@ function onComposerKeydown(e: KeyboardEvent) {
     editQueued();
     return;
   }
-  if (e.key === 'Enter' && !e.shiftKey) {
+  // Touch devices have no Shift key, so composerEnterSubmits flips the policy
+  // there: plain return inserts a newline (the default we leave untouched) and
+  // the Send button submits.
+  if (composerEnterSubmits(e, coarsePointer.value)) {
     e.preventDefault();
     submitPrompt();
   }
@@ -2724,7 +2736,7 @@ async function goToActivity(target: {
         </div>
         <div class="acp-composer-right">
           <AgentUsage v-if="model.usage" :usage="model.usage" />
-          <span class="acp-send-hint">Enter to send · Shift+Enter for a new line</span>
+          <span class="acp-send-hint">{{ sendHint }}</span>
           <button
             v-if="turnLive"
             type="button"
@@ -2761,7 +2773,7 @@ async function goToActivity(target: {
             type="submit"
             class="btn-primary px-3 py-1 text-sm"
             data-testid="acp-composer-send"
-            title="Enter to send · Shift+Enter for a new line"
+            :title="sendHint"
             :disabled="
               sending || sendingReplacement || editingQueued || uploadingAttachment || !draft.trim()
             "

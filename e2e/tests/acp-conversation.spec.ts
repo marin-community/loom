@@ -1045,6 +1045,54 @@ test.describe('acp conversation', () => {
     );
   });
 
+  // A phone's on-screen keyboard has no Shift key, so the Shift+Enter that
+  // breaks the line on desktop cannot exist there. On a touch-primary device
+  // the return key itself must break the line, and the Send button sends.
+  // `hasTouch` is what makes `(pointer: coarse)` — the composer's signal —
+  // match in the runner's Chromium; viewport size alone would not.
+  test('on a touch device return breaks the line and the Send button sends', async ({
+    browser,
+    weaver,
+  }) => {
+    const session = await launchAcpSession(weaver, {
+      goal: 'say:ready',
+      name: 'touch-composer',
+    });
+    test.skip(session === null, SKIP_MSG);
+    const context = await browser.newContext({
+      hasTouch: true,
+      isMobile: true,
+      viewport: { width: 390, height: 844 },
+    });
+    const page = await context.newPage();
+    const input = page.getByTestId('acp-composer-input');
+    try {
+      await page.goto(`${weaver.baseUrl}/s/${session.id}`);
+      await expect(input).toBeVisible();
+      // The hint states the touch policy, not the desktop one.
+      await expect(page.locator('.acp-send-hint')).toHaveText(
+        'Return inserts a new line · Send to send',
+      );
+
+      // Return breaks the line: the draft keeps both lines and nothing is sent.
+      await input.fill('first line');
+      await input.press('Enter');
+      await expect(input).toHaveValue('first line\n');
+      await input.pressSequentially('second line');
+      await expect(input).toHaveValue('first line\nsecond line');
+      await expect(page.getByTestId('acp-optimistic')).toHaveCount(0);
+
+      // The Send button submits the multi-line draft whole.
+      await page.getByTestId('acp-composer-send').click();
+      await expect(input).toHaveValue('');
+      const conversation = page.getByTestId('acp-conversation');
+      await expect(conversation.getByText('first line')).toBeVisible();
+      await expect(conversation.getByText('second line')).toBeVisible();
+    } finally {
+      await context.close();
+    }
+  });
+
   test('context links reveal image evidence and the failed action in the selected turn', async ({
     page,
     weaver,
