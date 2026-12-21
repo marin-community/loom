@@ -26,6 +26,9 @@
 //                        after the prompt response, stream TEXT as an autonomous
 //                        Claude background-task continuation and close it with
 //                        Claude's cost-bearing task-notification usage marker
+//   autonomous:MS:TEXT   after the prompt response, stream TEXT plus a completed
+//                        tool as an autonomous continuation with no terminal marker
+//                        (an Opencode background-shell wake); Loom must close it
 //   wait:MS              sleep MS ms (cancellable) — for queueing/interrupt/crash tests
 //   /compact TEXT        model a provider-owned compaction for
 //                        `FAKE_ACP_COMPACT_DELAY` ms
@@ -401,6 +404,24 @@ async function runToken(tok) {
         size: 1000,
         cost: { amount: 0.01, currency: "USD" },
         _meta: { "_claude/origin": { kind: "task-notification" } },
+      });
+    }, Number(delay));
+  } else if (tok.startsWith("autonomous:")) {
+    const [, delay, ...textParts] = tok.split(":");
+    const text = textParts.join(":");
+    setTimeout(() => {
+      notify({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text },
+      });
+      notify({
+        sessionUpdate: "tool_call",
+        toolCallId: `autonomous-${promptEpoch}`,
+        title: "background follow-up",
+        kind: "execute",
+        name: "exec_command",
+        rawInput: { command: "true" },
+        status: "completed",
       });
     }, Number(delay));
   } else if (tok.startsWith("wait:")) {
