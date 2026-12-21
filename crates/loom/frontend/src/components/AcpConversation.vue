@@ -392,22 +392,21 @@ function onBlock(b: ChatBlock) {
 
 function onDelta(d: SseDelta) {
   liveRevision++;
-  turnLive.value = true;
-  liveTurnNo.value = d.turn;
-  markProgress();
   const k = `${d.turn}:${d.kind}`;
   const cur = shadows.get(k) ?? { turn: d.turn, kind: d.kind, text: '' };
   cur.text += d.text;
   shadows.set(k, cur);
+  // Liveness comes from the server's `turn` events and snapshot only: an
+  // adapter can stream content after a turn ended (a background-task
+  // continuation), and that must not revive the live status line.
+  if (d.turn === liveTurnNo.value) markProgress();
   autoFollow();
 }
 
 function onTool(t: SseTool) {
   liveRevision++;
   liveTools.set(t.tool_call_id, t);
-  turnLive.value = true;
-  liveTurnNo.value = t.turn;
-  markProgress();
+  if (t.turn === liveTurnNo.value) markProgress();
   autoFollow();
 }
 

@@ -1196,7 +1196,7 @@ async fn claude_task_notification_flushes_autonomous_prose() {
     let saw_background_block = std::cell::Cell::new(false);
     let events = drain_events(&mut rx, Duration::from_secs(5), |event| {
         if event.event == "block"
-            && event.data["turn"] == 0
+            && event.data["turn"] == 1
             && event.data["kind"] == "agent_message"
             && event.data["payload"]["text"] == "background finished"
         {
@@ -1204,13 +1204,13 @@ async fn claude_task_notification_flushes_autonomous_prose() {
         }
         saw_background_block.get()
             && event.event == "turn"
-            && event.data["turn"] == 0
+            && event.data["turn"] == 1
             && event.data["state"] == "ended"
     })
     .await;
     assert!(events.iter().any(|event| {
         event.event == "block"
-            && event.data["turn"] == 0
+            && event.data["turn"] == 1
             && event.data["kind"] == "agent_message"
             && event.data["payload"]["text"] == "background finished"
     }));
@@ -1222,7 +1222,7 @@ async fn claude_task_notification_flushes_autonomous_prose() {
         |chat| {
             chat["live_turn"].is_null()
                 && chat["blocks"].as_array().unwrap().iter().any(|block| {
-                    block["turn"] == 0
+                    block["turn"] == 1
                         && block["kind"] == "agent_message"
                         && block["payload"]["text"] == "background finished"
                 })
@@ -1231,8 +1231,8 @@ async fn claude_task_notification_flushes_autonomous_prose() {
     .await;
     assert_eq!(
         count_kind(chat["blocks"].as_array().unwrap(), "turn_end"),
-        1,
-        "the task-notification settles the existing turn without duplicating its durable end"
+        2,
+        "the autonomous continuation gets its own turn and turn_end"
     );
 
     ts.client
@@ -1248,7 +1248,7 @@ async fn claude_task_notification_flushes_autonomous_prose() {
         Duration::from_secs(5),
         |blocks| {
             blocks.iter().any(|block| {
-                block["turn"] == 1
+                block["turn"] == 2
                     && block["kind"] == "agent_message"
                     && block["payload"]["text"] == "next turn"
             })
@@ -1256,10 +1256,61 @@ async fn claude_task_notification_flushes_autonomous_prose() {
     )
     .await;
     assert!(chat["blocks"].as_array().unwrap().iter().any(|block| {
-        block["turn"] == 0
+        block["turn"] == 1
             && block["kind"] == "agent_message"
             && block["payload"]["text"] == "background finished"
     }));
+}
+
+/// 1d. Opencode wakes a session when a background shell finishes after the
+/// prompt responded `end_turn`. It streams that turn as ordinary
+/// `session/update`s with no terminal marker, so Loom must give it its own turn
+/// and close it on the quiet fallback rather than leaving the turn open forever.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autonomous_continuation_gets_its_own_turn_and_quiet_end() {
+    let _idle = EnvVarSet::set("LOOM_ACP_EXTERNAL_TURN_IDLE_MS", "300");
+    let ts = TestServer::start().await;
+    start_new(&ts, "acp-autonomous", None, None).await;
+
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({
+                "text": "say:first|autonomous:60:background finished",
+                "session": "acp-autonomous"
+            }),
+        )
+        .await
+        .unwrap();
+
+    let chat = poll_chat_state(&ts, "acp-autonomous", Duration::from_secs(10), |chat| {
+        let blocks = chat["blocks"].as_array().unwrap();
+        chat["live_turn"].is_null()
+            && blocks.iter().any(|block| {
+                block["turn"] == 1
+                    && block["kind"] == "agent_message"
+                    && block["payload"]["text"] == "background finished"
+            })
+            && blocks
+                .iter()
+                .any(|block| block["turn"] == 1 && block["kind"] == "tool_call")
+            && blocks
+                .iter()
+                .any(|block| block["turn"] == 1 && block["kind"] == "turn_end")
+    })
+    .await;
+    let blocks = chat["blocks"].as_array().unwrap();
+    assert_eq!(
+        count_kind(blocks, "turn_end"),
+        2,
+        "each turn closes exactly once: {blocks:?}"
+    );
+    assert_eq!(
+        blocks.last().unwrap()["kind"],
+        "turn_end",
+        "no block lands after the continuation's turn end: {blocks:?}"
+    );
 }
 
 /// 2. Tool call: a live `tool` SSE, then one journaled `tool_call` block at a

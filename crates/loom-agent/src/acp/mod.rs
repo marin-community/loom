@@ -37,6 +37,12 @@
 //!   provider boundary and best-effort digest provenance that replace the
 //!   synthetic bootstrap prompt in the visible journal.
 //!
+//! An adapter can also open a turn itself: a background shell or subagent
+//! report wakes the session after the last prompt response. That turn has no
+//! `user_message` and no prompt response to close it, so Loom numbers it, emits
+//! `turn started`, and closes it on an adapter idle signal, the next client
+//! prompt, or a quiet fallback ([`EXTERNAL_TURN_IDLE`]).
+//!
 //! ## Acking
 //!
 //! Every agent→client frame carries a spool seq. The task acks a frame only after
@@ -97,6 +103,21 @@ const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a launch goal turn runs before automatic delivery may interrupt
 /// it; the same delay a normal-urgency input waits for a turn boundary.
 const GOAL_TURN_GRACE: Duration = crate::conversation_inbox::NORMAL_INTERRUPT_DELAY;
+
+/// How long an adapter-initiated turn may go without a frame, a live tool, or an
+/// unanswered permission before Loom closes it locally. An adapter can wake a
+/// session for background work after its prompt already answered, and has no
+/// response to close that turn; this quiet fallback is the terminal boundary
+/// Loom owns. Overridable for tests only.
+const EXTERNAL_TURN_IDLE: Duration = Duration::from_secs(90);
+
+fn external_turn_idle() -> Duration {
+    std::env::var("LOOM_ACP_EXTERNAL_TURN_IDLE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(EXTERNAL_TURN_IDLE)
+}
 
 /// Whether an adapter's setup error is the transient "not ready yet" class.
 fn retryable_setup_error(error: &Value) -> bool {
@@ -1989,9 +2010,14 @@ struct Task {
     pending_config: HashMap<u64, oneshot::Sender<Result<AcpMetadata>>>,
     #[allow(dead_code)]
     load_session_cap: bool,
-    /// A recovered adapter-owned turn with no prompt response id. Normal turns
-    /// are closed by their prompt response instead.
+    /// A turn the adapter opened without a client prompt (a background shell or
+    /// subagent wake), or one recovered from `acp_inflight`. Normal turns close
+    /// on their prompt response; these close on an adapter idle signal, the next
+    /// client prompt, or the quiet fallback.
     external_turn: bool,
+    /// When the open adapter-initiated turn last saw a frame. Drives the quiet
+    /// fallback in [`Task::close_idle_external_turn`].
+    external_turn_idle_since: Option<Instant>,
     /// A cancelled turn may be followed by the adapter's presentation-only
     /// "Conversation interrupted" prose after the next turn has already begun.
     /// Consume that one notice rather than journaling it under the wrong turn.
@@ -2114,6 +2140,7 @@ impl Task {
             pending_config: HashMap::new(),
             load_session_cap: false,
             external_turn: false,
+            external_turn_idle_since: None,
             pending_interrupt_notice_through: None,
             automatic_dispatch_paused: false,
             suppress_journal: false,
@@ -2247,6 +2274,7 @@ impl Task {
             pending_config: HashMap::new(),
             load_session_cap: false,
             external_turn,
+            external_turn_idle_since: external_turn.then(Instant::now),
             pending_interrupt_notice_through: None,
             automatic_dispatch_paused,
             suppress_journal: false,
@@ -2732,6 +2760,9 @@ impl Task {
                     Some(RelayEvent::Frame { seq, payload }) => {
                         self.highest_seq = seq;
                         self.touch_activity(seq).await;
+                        if self.external_turn {
+                            self.external_turn_idle_since = Some(Instant::now());
+                        }
                         match serde_json::from_slice::<Incoming>(&payload) {
                             Ok(inc) => self.dispatch_frame(seq, inc).await,
                             Err(e) => tracing::warn!(session = %self.session_id, error = %e, "unparseable acp frame"),
@@ -2780,6 +2811,7 @@ impl Task {
                     }
                 },
                 _ = inbox_tick.tick() => {
+                    self.close_idle_external_turn().await;
                     if let Err(error) = self.dispatch_queued_input(InputDispatch::Automatic).await {
                         tracing::error!(session = %self.session_id, %error, "could not deliver queued input");
                     }
@@ -2903,8 +2935,135 @@ impl Task {
 
     // -- session/update handling -------------------------------------------
 
+    /// Whether a session update is conversation content that can open an
+    /// adapter-initiated turn. Metadata (usage, commands, modes) and user echoes
+    /// never open one.
+    fn opens_external_turn(update: &SessionUpdate) -> bool {
+        matches!(
+            update,
+            SessionUpdate::AgentMessageChunk { .. }
+                | SessionUpdate::AgentThoughtChunk { .. }
+                | SessionUpdate::ToolCall(_)
+                | SessionUpdate::ToolCallUpdate(_)
+                | SessionUpdate::Plan(_)
+        )
+    }
+
+    /// Open a turn for adapter output that arrives with no prompt in flight: a
+    /// background shell or subagent report woke the session after the previous
+    /// prompt response. The adapter owns the turn but never answers a prompt for
+    /// it, so Loom gives it its own number, `turn started` event, and true
+    /// durable `acp_inflight` claim, and closes it on an adapter idle signal, the
+    /// next client prompt, or [`external_turn_idle`].
+    async fn open_external_turn(&mut self) {
+        if self.turns_dispatched > 0 {
+            self.current_turn += 1;
+            self.next_seq = 0;
+        }
+        self.turns_dispatched += 1;
+        self.turn_live = true;
+        self.external_turn = true;
+        self.external_turn_idle_since = Some(Instant::now());
+        self.compaction_turn = false;
+        self.effective_mode = self.current_mode.clone();
+        let inflight = json!({
+            "turn": self.current_turn,
+            "mode": self.effective_mode,
+            "external": true,
+            "compaction": false,
+        })
+        .to_string();
+        if let Err(error) = session::set_inflight(&self.db, &self.session_id, Some(&inflight)).await
+        {
+            tracing::warn!(session = %self.session_id, %error, "could not persist external acp turn");
+        }
+        self.emit(
+            "turn",
+            json!({
+                "turn": self.current_turn,
+                "state": "started",
+                "effective_mode": self.effective_mode,
+            }),
+        );
+        crate::status::record_acp_lifecycle(&self.db, &self.bus, &self.session_id, "working").await;
+    }
+
+    /// Close an adapter-initiated turn: flush its last prose/tool, write its own
+    /// `turn_end`, and settle the row. Callers that are not already starting a
+    /// turn use [`Task::close_external_turn_and_dispatch`].
+    async fn close_external_turn(&mut self, stop: &str) {
+        let turn = self.current_turn;
+        self.flush_buf().await;
+        let live: Vec<LiveTool> = self.tools.drain().map(|(_, tool)| tool).collect();
+        for tool in live {
+            if !chat::tool_call_exists(&self.db, &self.session_id, &tool.id)
+                .await
+                .unwrap_or(false)
+            {
+                self.journal_block(kind::TOOL_CALL, tool.block_payload())
+                    .await;
+            }
+        }
+        if !chat::has_turn_end(&self.db, &self.session_id, turn)
+            .await
+            .unwrap_or(false)
+        {
+            self.journal_block(kind::TURN_END, json!({ "stop_reason": stop }))
+                .await;
+        }
+        self.turn_live = false;
+        self.external_turn = false;
+        self.external_turn_idle_since = None;
+        self.compaction_turn = false;
+        self.effective_mode = None;
+        let _ = session::set_inflight(&self.db, &self.session_id, None).await;
+        self.emit(
+            "turn",
+            json!({ "turn": turn, "state": "ended", "stop_reason": stop }),
+        );
+        crate::status::record_acp_lifecycle(&self.db, &self.bus, &self.session_id, "idle").await;
+    }
+
+    /// Close an adapter-initiated turn, then continue to queued input the way an
+    /// ordinary turn end does.
+    async fn close_external_turn_and_dispatch(&mut self, stop: &str) {
+        self.close_external_turn(stop).await;
+        self.dispatch_pending_inputs().await;
+    }
+
+    /// Close an adapter-initiated turn whose adapter went quiet without a
+    /// terminal marker. A live tool or unanswered permission keeps it open, so a
+    /// long tool run is never mistaken for idle; prose still in the chunk buffer
+    /// is flushed by the close itself.
+    async fn close_idle_external_turn(&mut self) {
+        let Some(since) = self.external_turn_idle_since else {
+            return;
+        };
+        if !self.external_turn {
+            self.external_turn_idle_since = None;
+            return;
+        }
+        if since.elapsed() >= external_turn_idle()
+            && self.tools.is_empty()
+            && self.pending_perms.is_empty()
+        {
+            self.close_external_turn_and_dispatch("end_turn").await;
+        }
+    }
+
     async fn handle_notification(&mut self, seq: u64, params: Value) -> Result<()> {
         let notif: SessionNotification = serde_json::from_value(params)?;
+        // A background shell or subagent can wake the session after the owning
+        // prompt answered. That output has no prompt response to bound it, so it
+        // gets its own turn instead of landing after the previous turn's end.
+        if !self.suppress_journal
+            && !self.turn_live
+            && self.inflight_prompt.is_none()
+            && !self.external_turn
+            && Self::opens_external_turn(&notif.update)
+        {
+            self.open_external_turn().await;
+        }
         match notif.update {
             SessionUpdate::UserMessageChunk => {
                 // Never journaled — see the module doc's `user_message` entry.
@@ -2991,19 +3150,22 @@ impl Task {
                     .await;
                 }
                 if closes_task_notification {
-                    self.flush_buf().await;
-                    // A late delta would show the browser a live continuation,
-                    // but the original prompt already ended; mirror that
-                    // durable truth without writing a second `turn_end`.
-                    if !self.turn_live {
-                        self.emit(
-                            "turn",
-                            json!({
-                                "turn": self.current_turn,
-                                "state": "ended",
-                                "stop_reason": "end_turn",
-                            }),
-                        );
+                    if self.external_turn {
+                        self.close_external_turn_and_dispatch("end_turn").await;
+                    } else {
+                        self.flush_buf().await;
+                        // A marker with no continuation content still settles the
+                        // browser's view of the already-ended turn.
+                        if !self.turn_live {
+                            self.emit(
+                                "turn",
+                                json!({
+                                    "turn": self.current_turn,
+                                    "state": "ended",
+                                    "stop_reason": "end_turn",
+                                }),
+                            );
+                        }
                     }
                 }
             }
@@ -3337,6 +3499,7 @@ impl Task {
         self.compaction_turn = false;
         self.inflight_prompt = None;
         self.external_turn = false;
+        self.external_turn_idle_since = None;
         self.effective_mode = None;
         let _ = session::set_inflight(&self.db, &self.session_id, None).await;
         self.emit(
@@ -3846,6 +4009,11 @@ impl Task {
         if queued_request_id.is_none() {
             self.refuse_if_turn_capped().await?;
         }
+        // A client prompt takes over from an adapter-initiated turn: close it
+        // with its own `turn_end` before this turn claims the next number.
+        if self.external_turn {
+            self.close_external_turn("end_turn").await;
+        }
         let turn = if self.turns_dispatched > 0 {
             self.current_turn + 1
         } else {
@@ -4003,6 +4171,11 @@ impl Task {
         // The cap gate sits before any turn state advances, so a refusal leaves
         // the counters, the journal, and any queued prompt untouched.
         self.refuse_if_turn_capped().await?;
+        // A client prompt takes over from an adapter-initiated turn: close it
+        // with its own `turn_end` before this turn claims the next number.
+        if self.external_turn {
+            self.close_external_turn("end_turn").await;
+        }
         // An adapter may produce an autonomous continuation after the preceding
         // prompt response. Keep any still-open prose on that preceding turn
         // even when a new prompt races its explicit adapter boundary.
@@ -4624,6 +4797,7 @@ impl Task {
             self.turn_live = false;
             self.compaction_turn = false;
             self.external_turn = false;
+            self.external_turn_idle_since = None;
             self.effective_mode = None;
             let _ = session::set_inflight(&self.db, &self.session_id, None).await;
         }
