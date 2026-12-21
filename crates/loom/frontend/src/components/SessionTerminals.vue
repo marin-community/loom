@@ -19,7 +19,7 @@ import { invokeOperation, operationPath } from '../api';
 // `shellsOnly` drops the Agent tab entirely: an ACP session is headless (no agent
 // TUI to attach an xterm to), so its top-level Shells tab shows the worktree
 // shells alone — the escape hatch, not the agent's home.
-const props = defineProps<{ id: string; shellsOnly?: boolean }>();
+const props = defineProps<{ id: string; shellsOnly?: boolean; dormant?: boolean }>();
 
 // 'agent' selects the live agent terminal; a number selects that debug shell by
 // its backend index. An ACP session has no agent terminal, so it opens on its
@@ -124,12 +124,14 @@ onMounted(loadShells);
            hidden and its ResizeObserver re-fits on return. Absent for a headless
            (ACP) session. -->
       <section v-if="!shellsOnly" v-show="active === 'agent'" class="h-full">
-        <AgentTerminal :id="props.id" />
+        <AgentTerminal :id="props.id" :dormant="props.dormant" />
       </section>
       <!-- Debug shells: mounted when opened and kept mounted (v-show) so switching
            tabs never drops the PTY; unmounted only when the tab is closed. -->
       <section v-for="idx in shells" v-show="active === idx" :key="idx" class="h-full">
         <AgentTerminal
+          :session-id="props.id"
+          :dormant="props.dormant"
           :ws-path="`${operationPath('sessions.shells.terminal')}?session=${encodeURIComponent(props.id)}&index=${idx}`"
           autofocus
           class="h-full"

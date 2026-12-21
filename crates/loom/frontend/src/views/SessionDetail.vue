@@ -32,7 +32,7 @@ import ChangesPanel from '../components/ChangesPanel.vue';
 import { cancelSessionBacktrack, completeSessionOpen } from '../lib/workbenchMetrics';
 import { openSessionEvents, type SessionEventsHandle } from '../lib/sessionEvents';
 import { useCommandScope, type Command } from '../lib/commands';
-import { signalChips } from '../lib/sessionState';
+import { runtimeAttachable, signalChips } from '../lib/sessionState';
 import { sessionChromeKey } from '../lib/sessionsStore';
 import {
   clearMobileSessionNavigation,
@@ -80,6 +80,9 @@ const error = ref('');
 type LocalTab = 'document' | 'terminal' | 'conversation' | 'shells';
 type WorkTab = LocalTab | 'review';
 const isAcp = computed(() => ws.value?.protocol === 'acp');
+// A terminal or debug-shell socket may only reconnect while the runtime is
+// cleanly running; Suspend/Wake and the other lifecycle transitions park it.
+const terminalDormant = computed(() => (ws.value ? !runtimeAttachable(ws.value) : false));
 const docArtifact = computed(() => ws.value?.doc_artifact ?? '');
 const hasDocument = ref(false);
 const opensOnDocument = ref(false);
@@ -665,14 +668,19 @@ onUnmounted(() => {
              on-demand worktree debug shells in an inner tab strip. v-show, NEVER
              v-if. An ACP session is headless, so it has no Terminal pane. -->
         <section v-if="!isAcp" v-show="workTab === 'terminal'" class="h-full">
-          <SessionTerminals :id="props.id" />
+          <SessionTerminals :id="props.id" :dormant="terminalDormant" />
         </section>
 
         <!-- Shells (ACP sessions) — the worktree escape hatch: the same terminal
              area with the Agent inner tab dropped. Lazily mounted on first open,
              then kept (v-show) so re-selecting is instant. -->
         <div v-if="isAcp && mounted.shells" v-show="workTab === 'shells'" class="h-full">
-          <SessionTerminals ref="acpShellsRef" :id="props.id" shells-only />
+          <SessionTerminals
+            ref="acpShellsRef"
+            :id="props.id"
+            :dormant="terminalDormant"
+            shells-only
+          />
         </div>
 
         <!-- Doc — the profile's doc artifact alone. Lazily mounted, then kept

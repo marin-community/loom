@@ -596,6 +596,49 @@ test.describe('acp conversation', () => {
     await expect(page.locator('.xterm')).toBeVisible();
   });
 
+  test('suspending a session with an open shell does not wake it', async ({ page, weaver }) => {
+    const session = await openAcp(page, weaver, {
+      goal: 'say:Ready for shell work.',
+      name: 'acp-shell-suspend',
+    });
+    await expect(page.getByText('Ready for shell work.', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('acp-turn-rule')).toBeVisible();
+
+    await page.keyboard.press('2');
+    await page.getByTestId('acp-open-shell').click();
+    await expect(page.getByRole('button', { name: 'Shell 1' })).toBeVisible();
+    // A live supervisor proves the socket reached the attach handler; the
+    // terminal's own badge then clears once the bridge is open.
+    await expect
+      .poll(async () => {
+        const res = await fetch(`${weaver.baseUrl}/api/sessions/shells/list`, {
+          method: 'POST',
+          headers: HEADERS,
+          body: JSON.stringify({ session: session.id }),
+        });
+        return res.ok ? ((await res.json()) as number[]) : [];
+      })
+      .toContain(0);
+    await expect(page.getByTestId('term-status')).toHaveCount(0, { timeout: 20_000 });
+
+    const suspended = await fetch(`${weaver.baseUrl}/api/sessions/suspend`, {
+      method: 'POST',
+      headers: HEADERS,
+      body: JSON.stringify({ session: session.id }),
+    });
+    expect(suspended.ok).toBe(true);
+    await expect.poll(async () => (await weaver.getSession(session.id)).status).toBe('suspended');
+
+    // The killed shell's socket close must not become a reconnect that wakes
+    // the row: the terminal parks, and the session stays dormant — long enough
+    // for a buggy wake to have finished respawning the runtime.
+    await expect(page.getByTestId('term-status')).toContainText('suspended');
+    await page.waitForTimeout(6_000);
+    const parked = await weaver.getSession(session.id);
+    expect(parked.status).toBe('suspended');
+    expect(parked.transition).toBeNull();
+  });
+
   // A chat opens at its newest exchange: the transcript scrolls to its foot on
   // load and stays there while the async markdown paint grows the content.
   test('opens scrolled to the foot of a long transcript', async ({ page, weaver }) => {

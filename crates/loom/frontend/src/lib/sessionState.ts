@@ -232,6 +232,14 @@ export function canSend(s: SessionSummary): boolean {
   return s.status === 'suspended' && s.protocol === 'acp';
 }
 
+// Whether an agent terminal or debug shell may (re)attach right now. A debug
+// shell derives from the agent supervisor, so reconnecting while the row is
+// dormant or moving would either race the teardown or wake a parked session.
+// Only a cleanly running row is safe; the caller can retry once it settles.
+export function runtimeAttachable(s: Pick<SessionSummary, 'status' | 'transition'>): boolean {
+  return s.status === 'running' && !s.transition;
+}
+
 export function idleTag(s: SessionSummary): Tag | null {
   if (s.transition) return null;
   if (!LIVE_STATUSES.has(s.status)) return null;

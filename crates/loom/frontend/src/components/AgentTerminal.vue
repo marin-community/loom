@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onActivated, onUnmounted, nextTick } from 'vue';
+import { ref, watch, onMounted, onActivated, onUnmounted, nextTick } from 'vue';
 import { useRouter } from 'vue-router';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -17,7 +17,8 @@ import {
   ensureFontLoaded,
 } from '../lib/terminalConfig';
 import { openLocalLink } from '../lib/localLinks';
-import { operationPath } from '../api';
+import { getSession, operationPath } from '../api';
+import { runtimeAttachable } from '../lib/sessionState';
 
 // A real terminal in the browser: xterm.js bridged over a WebSocket to the
 // session's terminal supervisor, which streams the raw PTY. The supervisor is
@@ -31,12 +32,20 @@ import { operationPath } from '../api';
 // Either drive a session terminal (`id`) or attach to an explicit WebSocket
 // path (`wsPath`, e.g. the operator scratch shell at `/api/shell/terminal`).
 // Exactly one is expected; `wsPath` wins when both are set.
-const props = defineProps<{ id?: string; wsPath?: string; autofocus?: boolean }>();
+const props = defineProps<{
+  id?: string;
+  wsPath?: string;
+  /** The owning session, when `wsPath` names one of its debug shells. */
+  sessionId?: string;
+  /** The session's current dormancy/transition, from the detail page's stream. */
+  dormant?: boolean;
+  autofocus?: boolean;
+}>();
 
 const router = useRouter();
 
 const host = ref<HTMLElement | null>(null);
-type ConnState = 'connecting' | 'open' | 'reconnecting' | 'error';
+type ConnState = 'connecting' | 'open' | 'reconnecting' | 'error' | 'suspended';
 const state = ref<ConnState>('connecting');
 const errorReason = ref('');
 
@@ -77,6 +86,7 @@ const SEARCH_OPTS: ISearchOptions = {
 };
 let observer: ResizeObserver | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let scheduleSeq = 0;
 let rafHandle = 0;
 let attempt = 0;
 let closedByUs = false;
@@ -222,6 +232,7 @@ function scheduleFit() {
 }
 
 function connect() {
+  scheduleSeq += 1;
   closedByUs = false;
   state.value = attempt === 0 ? 'connecting' : 'reconnecting';
   // Hold the badge back through the settle window so a fast connect is silent.
@@ -231,6 +242,7 @@ function connect() {
   ws = sock;
 
   sock.onopen = () => {
+    if (ws !== sock) return;
     attempt = 0;
     state.value = 'open';
     clearStatusReveal();
@@ -240,26 +252,99 @@ function connect() {
     scheduleFit();
   };
   sock.onmessage = (ev) => {
-    if (disposed || !term) return;
+    if (ws !== sock || disposed || !term) return;
     term.write(new Uint8Array(ev.data as ArrayBuffer));
   };
   sock.onclose = (ev) => {
-    if (closedByUs || disposed) return;
+    if (ws !== sock || closedByUs || disposed) return;
     // A rejected upgrade (forbidden / orphaned) arrives as an opaque 1006; a
-    // setup failure arrives as 1011 with a reason. Either way we back off and
-    // retry — the orphaned case is recovered via the SessionDetail Adopt button.
+    // setup failure arrives as 1011 with a reason.
     if (ev.code === 1011 && ev.reason) errorReason.value = ev.reason;
-    scheduleReconnect();
+    void scheduleReconnect();
   };
   // onerror is always followed by onclose, where reconnect is handled.
   sock.onerror = () => {};
 }
 
-function scheduleReconnect() {
+function closeSocket() {
+  scheduleSeq += 1;
+  if (!ws) return;
+  const sock = ws;
+  ws = null;
+  closedByUs = true;
+  sock.onopen = null;
+  sock.onmessage = null;
+  sock.onerror = null;
+  sock.onclose = null;
+  sock.close();
+}
+
+function showSuspended() {
+  scheduleSeq += 1;
+  if (revealTimer) clearTimeout(revealTimer);
+  revealTimer = null;
+  attempt = 0;
+  closedByUs = true;
+  state.value = 'suspended';
+  statusVisible.value = true;
+}
+
+// A terminal or debug shell rides the session's runtime, so a reconnect while
+// the row is dormant would either wake a parked session (a debug-shell attach
+// is an explicit reach that does exactly that) or collide with a transition.
+// Probe the live row because a cached detail page can be minutes stale.
+async function sessionDormant(): Promise<boolean> {
+  const key = props.sessionId ?? props.id;
+  if (!key) return false;
+  try {
+    return !runtimeAttachable(await getSession(key));
+  } catch {
+    // A failed probe must not strand a live terminal; retry as before.
+    return false;
+  }
+}
+
+async function scheduleReconnect() {
+  const seq = ++scheduleSeq;
   state.value = 'reconnecting';
   attempt += 1;
+  if (props.dormant || (await sessionDormant())) {
+    if (!disposed && !closedByUs) showSuspended();
+    return;
+  }
+  if (seq !== scheduleSeq || disposed || closedByUs) return;
   const delay = Math.min(30000, 500 * 2 ** attempt) * (0.5 + Math.random() * 0.5);
   reconnectTimer = setTimeout(connect, delay);
+}
+
+// The detail page's live status is the fast path: it closes the socket as soon
+// as a suspend or other transition starts, and reopens it only once the row is
+// cleanly running again.
+watch(
+  () => props.dormant,
+  (dormant) => {
+    if (disposed) return;
+    if (dormant) {
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      closeSocket();
+      showSuspended();
+    } else if (state.value === 'suspended') {
+      attempt = 0;
+      connect();
+    }
+  },
+);
+
+// Returning to a warm page is not a reconnect signal while parked, but it is
+// the first chance to retry a shell whose wake completed off-screen.
+async function resumeIfAwake() {
+  if (disposed || state.value !== 'suspended' || props.dormant) return;
+  if (await sessionDormant()) return;
+  if (!disposed && state.value === 'suspended') {
+    attempt = 0;
+    connect();
+  }
 }
 
 function onVisible() {
@@ -267,6 +352,7 @@ function onVisible() {
     document.visibilityState === 'visible' &&
     ws &&
     ws.readyState === WebSocket.CLOSED &&
+    state.value !== 'suspended' &&
     !closedByUs &&
     !disposed
   ) {
@@ -386,12 +472,17 @@ onMounted(async () => {
   observer.observe(host.value);
 
   document.addEventListener('visibilitychange', onVisible);
-  connect();
+  // A suspend that landed while the terminal was being built owns the row now;
+  // connecting here would wake it back up.
+  if (state.value !== 'suspended') connect();
 });
 
 // Session pages stay warm while the operator jumps around the fleet. Returning
 // to one should show what the agent is doing now, not an old scrollback position.
-onActivated(() => term?.scrollToBottom());
+onActivated(() => {
+  term?.scrollToBottom();
+  void resumeIfAwake();
+});
 
 onUnmounted(() => {
   disposed = true;
@@ -401,12 +492,7 @@ onUnmounted(() => {
   if (rafHandle) cancelAnimationFrame(rafHandle);
   document.removeEventListener('visibilitychange', onVisible);
   observer?.disconnect();
-  if (ws) {
-    ws.onclose = null;
-    ws.onmessage = null;
-    ws.onerror = null;
-    ws.close();
-  }
+  closeSocket();
   // dispose() tears down loaded addons too; don't double-dispose webgl.
   term?.dispose();
 });
@@ -500,6 +586,7 @@ onUnmounted(() => {
     >
       <span v-if="state === 'connecting'">connecting…</span>
       <span v-else-if="state === 'reconnecting'">reconnecting…</span>
+      <span v-else-if="state === 'suspended'">suspended — wake to reconnect</span>
       <span v-else>disconnected{{ errorReason ? `: ${errorReason}` : '' }}</span>
     </div>
   </div>
