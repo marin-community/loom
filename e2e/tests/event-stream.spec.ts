@@ -84,7 +84,20 @@ async function launchAcpSession(
   });
   if (!created.ok) return null;
   const s = (await created.json()) as Session & { protocol?: string };
-  return s.protocol === 'acp' ? s : null;
+  if (s.protocol !== 'acp') return null;
+  // The launch returns while provisioning still runs in the background; the
+  // stream assertions below assume the adapter is up.
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const settled = (await fetch(`${weaver.baseUrl}/api/sessions/get`, {
+      method: 'POST',
+      headers: HEADERS,
+      body: JSON.stringify({ session: s.id }),
+    }).then((r) => r.json())) as Session & { protocol?: string };
+    if (settled.status !== 'launching') return settled;
+    if (Date.now() > deadline) throw new Error(`launchAcpSession(${opts.name}): stuck launching`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
 
 test.describe('multiplexed event stream', () => {
@@ -100,7 +113,11 @@ test.describe('multiplexed event stream', () => {
     // The conversation rendering means layout, session events, and chat deltas
     // are all live — the three streams this used to cost.
     await expect(page.getByTestId('acp-conversation')).toBeVisible();
-    await expect(page.getByText('Streaming over one socket.')).toBeVisible();
+    await expect(
+      // Exact match: the page title and the journaled prompt also contain the
+      // goal text with its `say:` prefix, so a substring lookup is ambiguous.
+      page.getByText('Streaming over one socket.', { exact: true }),
+    ).toBeVisible();
 
     const open = [...inflight];
     expect(

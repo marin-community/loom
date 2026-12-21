@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   ApiError,
   cloneProfile,
+  getPreferences,
   invokeOperation,
   listAgents,
   listProfiles,
   listRepos,
+  patchPreferences,
   registerRepo,
   resolveSessionLaunch,
   validateRepoRevision,
@@ -46,10 +48,25 @@ const name = ref('');
 const nameEdited = ref(false);
 const base = ref('');
 const creating = ref(false);
+// What the workbench does once a launched session exists — the persisted
+// per-operator preference (`launch.after`): follow the launch into the
+// session, hand the screen back to where it started, or clear the form and
+// keep launching.
+type AfterLaunch = 'open' | 'back' | 'another';
+const AFTER_LAUNCH_OPTIONS: { value: AfterLaunch; label: string; hint: string }[] = [
+  { value: 'open', label: 'Open this session', hint: 'Follow the launch into the session' },
+  { value: 'back', label: 'Back to home', hint: 'Return to the screen the launch started from' },
+  { value: 'another', label: 'Launch another', hint: 'Clear the form and keep launching' },
+];
+const afterLaunch = ref<AfterLaunch>('open');
+// The most recent "launch another" hand-off: the form is already fresh, so
+// this notice is the one-click way into the session just launched.
+const launchedNotice = ref<{ id: string; title: string } | null>(null);
 const scratchFiles = ref<File[]>([]);
 const scratchError = ref('');
 const scratchPicker = ref<InstanceType<typeof ScratchPicker> | null>(null);
 const errorElement = ref<HTMLElement | null>(null);
+const titleElement = ref<HTMLInputElement | null>(null);
 const agents = ref<AgentMetadata[]>([]);
 const availableKinds = computed(() => availableAgentKinds(agents.value));
 const profiles = ref<Profile[]>([]);
@@ -384,9 +401,60 @@ function resetForm() {
 
 function cancel() {
   if (creating.value) return;
+  launchedNotice.value = null;
   resetForm();
   emit('close');
   void router.replace('/');
+}
+
+// A keep-alive eviction can tear this drawer down while its launch is still
+// in flight; a dead component must never move the user's screen afterward.
+let unmounted = false;
+
+function canFollowLaunch(): boolean {
+  return !unmounted && router.currentRoute.value.path === '/sessions/new';
+}
+
+// vue-router records the in-app route this history entry was pushed from; a
+// direct visit has none, so fall back to the sessions list.
+function returnToPreviousScreen() {
+  if (router.options.history.state?.back) void router.back();
+  else void router.replace('/');
+}
+
+const AFTER_LAUNCH_PREFERENCE = 'launch.after';
+let afterLaunchRequest = 0;
+
+function isAfterLaunch(value: string): value is AfterLaunch {
+  return AFTER_LAUNCH_OPTIONS.some((option) => option.value === value.trim());
+}
+
+function persistAfterLaunch() {
+  // A click outranks any in-flight restore: staling it here keeps a slow
+  // preference fetch from clobbering the segment the operator just picked.
+  ++afterLaunchRequest;
+  void patchPreferences({ [AFTER_LAUNCH_PREFERENCE]: afterLaunch.value }).catch(() => {
+    /* best-effort: this launch still honors the chosen segment */
+  });
+}
+
+async function restoreAfterLaunch() {
+  const request = ++afterLaunchRequest;
+  try {
+    const envelope = await getPreferences();
+    const saved = envelope.preferences.find((item) => item.key === AFTER_LAUNCH_PREFERENCE);
+    const value = saved?.value.trim() ?? '';
+    if (request === afterLaunchRequest && isAfterLaunch(value)) {
+      afterLaunch.value = value;
+    }
+  } catch {
+    /* best-effort: the "open" default is the fallback */
+  }
+}
+
+function openLaunchedSession(id: string) {
+  launchedNotice.value = null;
+  void router.push(`/s/${id}`);
 }
 
 let resolveRequest = 0;
@@ -663,10 +731,32 @@ async function create() {
     // `title` is left out when the form has only a goal (see
     // `createBlockReason` — title OR goal): `sessions.launch` derives it.
     const session = await invokeOperation('sessions.launch', body);
-    resetForm();
     emit('created');
+    if (afterLaunch.value === 'another' && canFollowLaunch()) {
+      // Stay in launch mode: the form clears for the next session, and the
+      // notice is the one-click way into the one just launched. Only a
+      // *successful* click gets here — a synchronous validation refusal stays
+      // on the form where it is visible and fixable.
+      launchedNotice.value = {
+        id: session.id,
+        title: String(session.branch?.title ?? '').trim() || session.id,
+      };
+      resetForm();
+      // The reset cleared the resolved launch settings; re-seed them the way
+      // a fresh activation does so the next launch is immediately creatable.
+      scheduleResolution();
+      void nextTick(() => titleElement.value?.focus());
+      return;
+    }
+    launchedNotice.value = null;
+    resetForm();
     emit('close');
-    await router.push(`/s/${session.id}`);
+    if (!canFollowLaunch()) return;
+    if (afterLaunch.value === 'back') {
+      returnToPreviousScreen();
+    } else {
+      await router.push(`/s/${session.id}`);
+    }
   } catch (e) {
     const preview = e instanceof ApiError ? e.body.preview : undefined;
     if (preview && typeof preview === 'object') {
@@ -680,11 +770,13 @@ async function create() {
     if (typeof failedSession === 'string' && failedSession) {
       // Provisioning succeeded far enough to leave a recoverable session, but
       // its agent setup failed. Refresh the fleet and take the user straight to
-      // the visible error/handoff controls instead of marooning the drawer.
+      // the visible error/handoff controls instead of marooning the drawer —
+      // unless they already moved on, in which case the screen stays put.
       emit('created');
+      launchedNotice.value = null;
       resetForm();
       emit('close');
-      await router.push(`/s/${failedSession}`);
+      if (canFollowLaunch()) await router.push(`/s/${failedSession}`);
       return;
     }
     error.value = (e as Error).message;
@@ -723,7 +815,14 @@ const createBlockReason = computed(() => {
 });
 const canCreate = computed(() => !createBlockReason.value);
 
-onActivated(() => void refreshLaunchData());
+onActivated(() => {
+  void refreshLaunchData();
+  void restoreAfterLaunch();
+});
+
+onUnmounted(() => {
+  unmounted = true;
+});
 </script>
 
 <template>
@@ -747,6 +846,35 @@ onActivated(() => void refreshLaunchData());
         Choose a reusable profile, adjust its session settings if needed, and launch.
       </p>
     </div>
+
+    <!-- A "launch another" hand-off keeps the form, so the session that just
+         started needs a one-click way in right where the operator is looking. -->
+    <p
+      v-if="launchedNotice"
+      role="status"
+      data-testid="launched-notice"
+      class="flex flex-wrap items-center gap-2 border-b border-line bg-ok-soft px-5 py-2 text-xs text-ok sm:px-8"
+    >
+      <span>
+        Launched
+        <span class="font-semibold">{{ launchedNotice.title }}</span>
+      </span>
+      <button
+        type="button"
+        class="rounded-full bg-surface px-2 py-0.5 font-medium text-ok ring-1 ring-inset ring-ok-line/30 hover:bg-surface"
+        @click="openLaunchedSession(launchedNotice.id)"
+      >
+        Open
+      </button>
+      <button
+        type="button"
+        class="text-ok/70 hover:text-ok"
+        aria-label="Dismiss"
+        @click="launchedNotice = null"
+      >
+        ×
+      </button>
+    </p>
 
     <fieldset
       :disabled="creating"
@@ -850,6 +978,7 @@ onActivated(() => void refreshLaunchData());
             <input
               id="launch-title"
               v-model="title"
+              ref="titleElement"
               placeholder="Health endpoint"
               autocomplete="off"
               class="w-full rounded bg-input px-2 py-1.5 text-sm outline-none focus:ring-1 ring-accent"
@@ -1171,6 +1300,16 @@ onActivated(() => void refreshLaunchData());
     <div
       class="sticky bottom-0 flex flex-wrap items-center gap-2 border-t border-line bg-surface px-5 py-3 sm:px-8"
     >
+      <!-- Above the buttons and inside the bottom-pinned bar: appearing or
+           clearing never moves the buttons underneath it. -->
+      <p
+        v-if="!canCreate && !creating"
+        class="w-full text-xs text-muted"
+        data-testid="create-block-reason"
+        aria-live="polite"
+      >
+        {{ createBlockReason }}
+      </p>
       <button
         type="submit"
         data-testid="create-session"
@@ -1187,20 +1326,47 @@ onActivated(() => void refreshLaunchData());
       >
         Cancel
       </button>
+      <!-- One preference, three visible values: what happens once the launched
+           session exists. The caption sits inside the group as plain,
+           non-clickable text so the whole box reads as one control; each
+           answer is a bordered chip, so only the chips look clickable.
+           Native radios keep arrow-key navigation and checked semantics. -->
+      <div
+        class="flex flex-wrap items-center gap-1 rounded-lg border border-line bg-input p-1 text-xs"
+        role="radiogroup"
+        aria-labelledby="after-launch-label"
+        data-testid="after-launch"
+      >
+        <span id="after-launch-label" class="pl-1 pr-0.5 text-muted">After launch</span>
+        <label
+          v-for="option in AFTER_LAUNCH_OPTIONS"
+          :key="option.value"
+          :title="option.hint"
+          :data-testid="`after-launch-${option.value}`"
+          class="cursor-pointer rounded-full border px-2 py-0.5"
+          :class="
+            afterLaunch === option.value
+              ? 'border-info-line/30 bg-info-soft text-info'
+              : 'border-line bg-surface text-muted hover:border-info-line/40 hover:text-default'
+          "
+        >
+          <input
+            v-model="afterLaunch"
+            type="radio"
+            name="after-launch"
+            :value="option.value"
+            class="sr-only"
+            @change="persistAfterLaunch"
+          />
+          <span>{{ option.label }}</span>
+        </label>
+      </div>
       <!-- Keyboard affordance: submit from anywhere in the form (the goal
            textarea swallows a plain Enter) without reaching for the mouse. -->
       <span class="w-full min-w-0 text-2xs text-faint sm:ml-auto sm:w-auto">
         <kbd class="font-mono">{{ metaKeyLabel }}</kbd> + <kbd class="font-mono">Enter</kbd> to
         create
       </span>
-      <p
-        v-if="!canCreate && !creating"
-        class="w-full text-xs text-muted"
-        data-testid="create-block-reason"
-        aria-live="polite"
-      >
-        {{ createBlockReason }}
-      </p>
     </div>
   </form>
 </template>

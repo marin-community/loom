@@ -370,9 +370,10 @@ pub async fn exists(db: &Db, kind: &str) -> bool {
     matches!(metadata_for(db, kind).await, Ok(Some(_)))
 }
 
-/// The lifecycle status a freshly launched or resumed session starts in. Every
-/// runtime is live the moment its terminal spawns, so this is always `running` —
-/// there is no separate `launching` state to wait out.
+/// The lifecycle status a freshly launched or resumed session starts in. The
+/// runtime is live the moment it spawns, so a synchronous launch stamps
+/// `running` immediately — a deferred launch's row is created `launching` and
+/// promoted here by its provisioning task once the runtime is up.
 pub async fn initial_status(_db: &Db, _runtime: &str) -> &'static str {
     "running"
 }

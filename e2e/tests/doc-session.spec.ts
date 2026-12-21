@@ -49,7 +49,20 @@ async function launchDocSession(baseUrl: string, repoPath: string): Promise<Sess
     }),
   });
   expect(launched.ok, await launched.clone().text()).toBe(true);
-  return (await launched.json()) as Session;
+  const created = (await launched.json()) as Session;
+  // A launch returns while provisioning still runs in the background; the
+  // doc fixtures below write into the live worktree.
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const settled = (await fetch(`${baseUrl}/api/sessions/get`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ session: created.id }),
+    }).then((r) => r.json())) as Session;
+    if (settled.status !== 'launching') return settled;
+    if (Date.now() > deadline) throw new Error('launchDocSession: stuck launching');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
 
 test('a doc session gets a Doc tab that shows only its doc, and opens on it once written', async ({

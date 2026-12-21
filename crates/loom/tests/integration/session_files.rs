@@ -20,6 +20,7 @@ async fn session_file_previews_and_raw_bytes_stay_inside_the_worktree() {
         .await
         .unwrap();
     let id = session["id"].as_str().unwrap();
+    crate::fixtures::wait_until_running(&ts, id).await;
     let root = Path::new(session["work_dir"].as_str().unwrap());
     std::fs::create_dir(root.join("reports")).unwrap();
     let cases: &[(&str, &[u8], &str)] = &[
@@ -153,6 +154,9 @@ async fn image_paths_serve_sniffed_worktree_bytes_only() {
         .await
         .unwrap();
     let id = session["id"].as_str().unwrap();
+    // The launch returns while provisioning is still deferred; the worktree
+    // this test writes into is built by the background task, so settle first.
+    crate::fixtures::wait_until_running(&ts, id).await;
     let png = b"\x89PNG\r\n\x1a\npayload";
     let root = Path::new(session["work_dir"].as_str().unwrap());
     std::fs::write(root.join("capture.png"), png).unwrap();

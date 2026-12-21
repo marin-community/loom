@@ -553,7 +553,7 @@ export const test = base.extend<{ weaver: WeaverFixture }, WorkerFixtures>({
       repoPath,
 
       async seedSession(opts) {
-        return (await fetchJson(`${baseUrl}/api/sessions/launch`, {
+        const created = (await fetchJson(`${baseUrl}/api/sessions/launch`, {
           method: 'POST',
           body: JSON.stringify({
             goal: opts.goal,
@@ -566,6 +566,22 @@ export const test = base.extend<{ weaver: WeaverFixture }, WorkerFixtures>({
             claim_issue: opts.claimIssue,
           }),
         })) as Session;
+        // A launch returns while the session is still `launching` — the clone,
+        // worktree, and agent come up in a background server task. Tests
+        // assert on the live session (its worktree especially), so wait for
+        // provisioning to settle before handing the row back.
+        const deadline = Date.now() + 15_000;
+        for (;;) {
+          const settled = (await fetchJson(`${baseUrl}/api/sessions/get`, {
+            method: 'POST',
+            body: JSON.stringify({ session: created.id }),
+          })) as Session;
+          if (settled.status !== 'launching') return settled;
+          if (Date.now() > deadline) {
+            throw new Error(`seedSession(${opts.name ?? opts.goal}): stuck launching`);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
       },
 
       seedArchivedSessions(count) {
