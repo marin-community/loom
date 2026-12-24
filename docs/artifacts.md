@@ -16,6 +16,15 @@ shadows a shared artifact of that name for the session. The immutable internal
 artifact ID keeps history and reviews attached to the document that was actually
 read even if a name is deleted, reused, or shadowed later.
 
+A write follows the same resolution as a read: it targets the artifact the
+branch sees — its own copy first, then the repo-shared one — so editing a shared
+document from a session appends a new shared revision rather than forking a
+branch copy. Only a name that does not exist in either scope starts out
+branch-scoped. `--repo` targets the shared copy explicitly, which is how a
+branch that owns a copy still edits the shared document; such a write reports
+the branch copy that keeps shadowing it (`shadowed_by` on the view), because
+that branch's reads continue to show the copy.
+
 Every write appends a revision. Reads use the latest revision by default and can
 select an older one. Concurrent user and agent writes therefore create history
 instead of overwriting a revision. Removing an artifact removes all of its

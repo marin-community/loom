@@ -365,7 +365,10 @@ pub mod write {
         #[schemars(range(min = 0))]
         pub base_rev: Option<i64>,
         /// Write the repository-shared artifact instead of this branch's own
-        /// copy.
+        /// copy. Without it the write targets whatever the branch reads for the
+        /// name — its own copy first, then the repo-shared one — so editing a
+        /// shared document from a branch appends a shared revision rather than
+        /// forking a branch copy; a new name starts out branch-scoped.
         #[operand(default = false)]
         pub repo: bool,
         #[operand(context)]

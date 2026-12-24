@@ -1710,6 +1710,17 @@ pub struct ArtifactView {
     /// References found in the content, resolved against current issue
     /// records.
     pub refs: ArtifactRefs,
+    /// The branch copy that shadows this repo-shared artifact on the caller's
+    /// branch, if there is one.
+    ///
+    /// A branch-scoped artifact shadows a repo-shared one of the same name in
+    /// every branch read (`artifacts.get` without `repo`, the dashboard, the
+    /// list), so a repo-shared write can succeed while the branch keeps
+    /// showing another document. Naming it here is how the writer learns that.
+    /// Always `null` for a branch-scoped view, and for a repo-shared one no
+    /// branch copy hides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed_by: Option<ArtifactMeta>,
 }
 
 /// Response from `artifacts.delete`: confirms the artifact and its complete

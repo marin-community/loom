@@ -31,8 +31,10 @@ pub enum ArtifactCmd {
         /// other value is stored verbatim and shown as source.
         #[arg(long, default_value = "markdown")]
         kind: String,
-        /// Publish repo-shared (visible to every branch) instead of scoping it
-        /// to the current branch.
+        /// Write the repo-shared artifact of this name instead of this branch's
+        /// own copy. Without it, the write targets the artifact the branch
+        /// reads (its own copy first, then the repo-shared one), and a new name
+        /// starts out branch-scoped.
         #[arg(long)]
         repo: bool,
         /// Reject the write unless this is still the latest revision (0 guards creation).
@@ -225,8 +227,30 @@ async fn cmd_artifact(cmd: ArtifactCmd) -> Result<()> {
                 .unwrap_or_else(|_| {
                     format!("{}/s/{key}/artifacts/{}", client.base(), view.meta.name)
                 });
-            let scope = if repo { "repo-shared" } else { "this branch" };
+            // Report the scope the revision actually landed in, not the flag:
+            // a write without `--repo` to a name that exists only repo-shared
+            // appends a shared revision.
+            let scope = match view.meta.branch_id {
+                Some(_) => "this branch",
+                None => "repo-shared",
+            };
             println!("{url}  (rev {}, {scope})", view.meta.rev);
+            // The URL above resolves the name branch-first, so when this branch
+            // owns a copy it opens that copy instead of the shared revision it
+            // just wrote. Say so, rather than report a success the caller
+            // cannot see.
+            if let Some(shadow) = &view.shadowed_by {
+                eprintln!(
+                    "note: this branch's own '{}' (rev {}) shadows the repo-shared artifact, \
+                     so the link above opens that copy, not rev {}",
+                    shadow.name, shadow.rev, view.meta.rev
+                );
+                eprintln!(
+                    "      delete the branch copy (`loom artifacts delete {}`) if the shared \
+                     one should replace it here",
+                    shadow.name
+                );
+            }
         }
         ArtifactCmd::Rm { name, repo } => {
             // Fetch first, so we can report the scope/revision that got removed.

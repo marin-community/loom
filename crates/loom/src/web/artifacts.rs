@@ -148,9 +148,14 @@ async fn project_artifact_refs(db: &Db, repo_root: &str, content: &str) -> Artif
 
 /// Build the full [`ArtifactView`] for an artifact at a given revision (default
 /// latest): envelope, content, version list, and the resolved reference map.
+///
+/// `branch_id` is the caller's branch, used only to name the branch copy that
+/// shadows a repo-shared artifact — the read resolution itself already happened
+/// before this is called.
 async fn artifact_view(
     db: &Db,
     repo_root: &str,
+    branch_id: &str,
     a: &Artifact,
     rev: Option<i64>,
 ) -> ApiResult<ArtifactView> {
@@ -169,11 +174,20 @@ async fn artifact_view(
         })
         .collect();
     let refs = project_artifact_refs(db, repo_root, &version.content).await;
+    // Only the repo-shared scope can be hidden: a branch copy of the same name
+    // is what every branch read resolves instead.
+    let shadowed_by = match a.branch_id {
+        None => artifact::get_scoped(db, repo_root, branch_id, &a.name)
+            .await?
+            .map(|s| artifact_meta(&s)),
+        Some(_) => None,
+    };
     Ok(ArtifactView {
         meta: artifact_meta(a),
         content: version.content,
         versions,
         refs,
+        shadowed_by,
     })
 }
 
@@ -266,7 +280,7 @@ async fn get_operation(context: OperationContext, input: get::Input) -> ApiResul
         artifact::get(&st.db, &branch.repo_root, &branch.id, &input.name).await?
     }
     .ok_or_else(|| AppError::not_found("artifact"))?;
-    artifact_view(&st.db, &branch.repo_root, &a, input.rev).await
+    artifact_view(&st.db, &branch.repo_root, &branch.id, &a, input.rev).await
 }
 
 /// `artifacts.write` — unified operation for session-scoped and branch-scoped writes.
@@ -314,16 +328,20 @@ async fn write_operation(
         "agent"
     };
     // `repo: true` writes the repo-shared scope explicitly; otherwise write
-    // into whatever scope the name already resolved to (a shared artifact
-    // edited from a branch writes a new shared revision, not a branch copy),
-    // defaulting to this branch's own scope for a brand-new name.
+    // into the scope the name already resolves to — the caller's own branch
+    // copy, else the repo-shared one (a shared artifact edited from a branch
+    // writes a new shared revision, not a branch copy), defaulting to this
+    // branch's own scope for a brand-new name. `existing` was resolved the same
+    // way a read resolves it, so the write always lands on the document the
+    // caller was looking at; a branch copy of a shared name is never minted by
+    // accident.
     let scope: Option<String> = if input.repo {
         None
     } else {
-        existing
-            .as_ref()
-            .and_then(|a| a.branch_id.clone())
-            .or_else(|| Some(branch.id.clone()))
+        match existing.as_ref() {
+            Some(a) => a.branch_id.clone(),
+            None => Some(branch.id.clone()),
+        }
     };
     // Omitting `kind` keeps whatever the artifact already is; only a new
     // artifact falls back to markdown.
@@ -373,7 +391,7 @@ async fn write_operation(
     // A wired thread's status card links the session's documents — refresh it so
     // a new doc appears there without waiting for a status write.
     crate::slack::spawn_status_mirrors(st.clone(), branch.id.clone());
-    artifact_view(&st.db, &branch.repo_root, &a, None).await
+    artifact_view(&st.db, &branch.repo_root, &branch.id, &a, None).await
 }
 
 /// A person's revision of a session's doc (the artifact its profile names as
@@ -482,7 +500,7 @@ async fn set_archived_operation(
     // A wired thread's status card lists the session's documents — refresh it so
     // a retired doc drops off and a restored one comes back.
     crate::slack::spawn_status_mirrors(st.clone(), branch.id.clone());
-    artifact_view(&st.db, &branch.repo_root, &a, None).await
+    artifact_view(&st.db, &branch.repo_root, &branch.id, &a, None).await
 }
 
 async fn archive_operation(
@@ -817,5 +835,136 @@ mod tests {
         .unwrap_err();
         assert_eq!(stale.status, axum::http::StatusCode::CONFLICT);
         assert_eq!(stale.fields.unwrap()["latest"], 2);
+    }
+
+    /// A write without `repo` to a name that exists only repo-shared appends a
+    /// shared revision — it does not mint a branch copy that would shadow the
+    /// shared document from then on.
+    #[tokio::test]
+    async fn write_to_a_shared_name_stays_shared() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let st = test_state(db.clone());
+        let branch = branch_mod::upsert(&db, "/r", "weaver/a", "main")
+            .await
+            .unwrap();
+        artifact::write(
+            &db,
+            &artifact::NewRevision {
+                repo_root: "/r",
+                branch_id: None,
+                name: "spec",
+                kind: "markdown",
+                title: "Spec",
+                content: "v1",
+                author: "agent",
+            },
+        )
+        .await
+        .unwrap();
+
+        let view = write_operation(
+            session_context(st, &branch.id),
+            write::Input {
+                name: "spec".to_string(),
+                content: "v2".to_string(),
+                title: None,
+                kind: None,
+                base_rev: None,
+                repo: false,
+                branch: branch.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(view.content, "v2");
+        assert_eq!(view.meta.rev, 2);
+        assert!(view.meta.branch_id.is_none(), "the shared row was extended");
+        assert!(
+            artifact::get_scoped(&db, "/r", &branch.id, "spec")
+                .await
+                .unwrap()
+                .is_none(),
+            "no branch copy was forked"
+        );
+        assert!(view.shadowed_by.is_none());
+        // The branch still reads the shared document it just wrote.
+        let read = artifact::get(&db, "/r", &branch.id, "spec")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.id, view.meta.id);
+    }
+
+    /// A `repo` write succeeds even when this branch owns a copy of the name,
+    /// but reports the copy that keeps shadowing it — the write is not lost,
+    /// just invisible from this branch until the copy is removed.
+    #[tokio::test]
+    async fn repo_write_reports_the_branch_copy_that_shadows_it() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let st = test_state(db.clone());
+        let branch = branch_mod::upsert(&db, "/r", "weaver/a", "main")
+            .await
+            .unwrap();
+        // A repo-shared document and this branch's own copy of the same name.
+        artifact::write(
+            &db,
+            &artifact::NewRevision {
+                repo_root: "/r",
+                branch_id: None,
+                name: "spec",
+                kind: "markdown",
+                title: "Spec",
+                content: "shared v1",
+                author: "agent",
+            },
+        )
+        .await
+        .unwrap();
+        artifact::write(
+            &db,
+            &artifact::NewRevision {
+                repo_root: "/r",
+                branch_id: Some(&branch.id),
+                name: "spec",
+                kind: "markdown",
+                title: "Spec",
+                content: "branch v1",
+                author: "user",
+            },
+        )
+        .await
+        .unwrap();
+
+        let view = write_operation(
+            session_context(st, &branch.id),
+            write::Input {
+                name: "spec".to_string(),
+                content: "shared v2".to_string(),
+                title: None,
+                kind: None,
+                base_rev: None,
+                repo: true,
+                branch: branch.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(view.content, "shared v2");
+        assert_eq!(view.meta.rev, 2);
+        assert!(view.meta.branch_id.is_none(), "the shared row was extended");
+        let shadow = view.shadowed_by.expect("the branch copy is named");
+        assert_eq!(shadow.branch_id.as_deref(), Some(branch.id.as_str()));
+        assert_eq!(shadow.rev, 1);
+
+        // The branch's own read still resolves its copy, which is why the
+        // caller has to be told rather than left with a silent success.
+        let read = artifact::get(&db, "/r", &branch.id, "spec")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.branch_id.as_deref(), Some(branch.id.as_str()));
+        assert_eq!(read.rev, 1);
     }
 }
