@@ -3059,8 +3059,18 @@ pub struct AcpMetadataView {
     pub config_options: Vec<Value>,
     #[serde(default)]
     pub modes: Vec<Value>,
+    /// Whether the adapter takes mid-turn steering input: through the
+    /// `_session/steering` extension it advertises, or — for a harness that
+    /// declares it, Antigravity — a plain `session/prompt` that steers the
+    /// live turn. Native prompt queueing is the separate flag below.
     #[serde(default)]
     pub steering_supported: bool,
+    /// Whether a plain `session/prompt` delivered mid-turn is the adapter's
+    /// native queue (Claude) rather than steering into the live turn
+    /// (Antigravity): the two share a wire method, and the queue view must
+    /// not label one as the other.
+    #[serde(default)]
+    pub prompt_queueing_supported: bool,
 }
 
 /// Result of `sessions.chat`: a page of the journal plus the composer state

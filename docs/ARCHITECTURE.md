@@ -471,8 +471,15 @@ Otherwise Loom tries `_session/steering` when the adapter advertises
 `_meta.steering.supported`. Claude's native queue takes precedence because its
 steering priority can interrupt foreground subagents. Loom requests the host-owned
 `promptRequired` idle fallback, keeping new-turn lifecycle under `session/prompt`.
-An injected message is journaled within the existing turn without cancellation.
-Confirmed rejection (`promptRequired`, method not found, or invalid parameters)
+Antigravity steers the same live turn through a plain `session/prompt` — the
+adapter injects the message into the running turn and answers the request
+immediately with a prompt-shaped acknowledgement, while the turn's own prompt
+response still settles at the turn boundary. It advertises neither extension,
+so its harness descriptor declares the capability
+(`Harness::steers_via_prompt`), which folds into the steering the composer
+reports. An injected message is journaled within the existing turn without cancellation.
+Confirmed rejection (`promptRequired`, method not found, invalid parameters, or
+a refused steering prompt)
 leaves the original interruption deadline in place. Unsupported adapters use
 the same fallback. Input then waits for a turn boundary for up to 60 seconds,
 then cancels ordinary work (including turns opened by earlier session updates)
@@ -496,7 +503,9 @@ the relay write and survive host reattachment. The composer clears on submit
 and restores the draft if the request fails. It shows sending while waiting
 for Loom, then the durable queue exposes claimed input before its opening
 journal block exists. Pending input includes its `input_method`: a native
-`session/prompt` is shown as queueing in agent, while `_session/steering` is
+`session/prompt` is shown as queueing in agent, or as steering on an adapter
+whose plain prompts steer (Antigravity — the composer's queueing flag tells
+the two apart), while `_session/steering` is
 shown as steering until acknowledged. Editing and forced replay are disabled
 once input is claimed. An idle view says waiting to start rather than
 inferring that automatic delivery is paused. A missing response
