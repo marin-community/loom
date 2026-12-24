@@ -204,18 +204,30 @@ pub async fn get(
     branch_id: &str,
     name: &str,
 ) -> Result<Option<Artifact>> {
-    if let Some(a) = sqlx::query_as::<_, Artifact>(&format!(
+    if let Some(a) = get_scoped(db, repo_root, branch_id, name).await? {
+        return Ok(Some(a));
+    }
+    get_shared(db, repo_root, name).await
+}
+
+/// Resolve a branch's **own** artifact by name — the exact scope, with no
+/// fallback to the repo-shared row. This is the row that shadows a shared
+/// document of the same name (see [`get`]).
+pub async fn get_scoped(
+    db: &Db,
+    repo_root: &str,
+    branch_id: &str,
+    name: &str,
+) -> Result<Option<Artifact>> {
+    let row = sqlx::query_as::<_, Artifact>(&format!(
         "{SELECT_WITH_REV} WHERE a.repo_root = ? AND a.branch_id = ? AND a.name = ?"
     ))
     .bind(repo_root)
     .bind(branch_id)
     .bind(name)
     .fetch_optional(db)
-    .await?
-    {
-        return Ok(Some(a));
-    }
-    get_shared(db, repo_root, name).await
+    .await?;
+    Ok(row)
 }
 
 /// Resolve a repo-shared artifact by name (`branch_id IS NULL`).
@@ -478,9 +490,13 @@ mod tests {
         assert_eq!(other.title, "Shared");
         assert!(other.branch_id.is_none());
 
-        // `get_shared` always resolves the shared one.
+        // `get_shared` always resolves the shared one, and `get_scoped` the
+        // branch's own row — `None` when that branch has no copy.
         let shared = get_shared(&db, "/r", "plan").await.unwrap().unwrap();
         assert_eq!(shared.title, "Shared");
+        let scoped = get_scoped(&db, "/r", "b1", "plan").await.unwrap().unwrap();
+        assert_eq!(scoped.title, "Mine");
+        assert!(get_scoped(&db, "/r", "b2", "plan").await.unwrap().is_none());
     }
 
     #[tokio::test]
