@@ -1063,6 +1063,16 @@ fn require_acp(session: &Session) -> ApiResult<()> {
     }
 }
 
+fn acp_metadata_view(metadata: crate::acp::AcpMetadata) -> AcpMetadataView {
+    AcpMetadataView {
+        commands: metadata.commands,
+        config_options: metadata.config_options,
+        modes: metadata.modes,
+        steering_supported: metadata.steering_supported,
+        prompt_queueing_supported: metadata.prompt_queueing_supported,
+    }
+}
+
 /// The live ACP task handle for a session, or 409 while a provider handoff
 /// pauses input or when no task is running. Adoption deliberately remains
 /// driveable because setup-time permission requests must be answerable.
@@ -2080,12 +2090,7 @@ async fn op_chat(context: OperationContext, input: ops::chat::Input) -> ApiResul
         live_turn: session_mod::acp_inflight_turn(&session),
         effective_mode: effective_turn_mode(&session),
         pending_inputs: crate::conversation_inbox::pending_inputs(&st.db, &session.id).await?,
-        metadata: AcpMetadataView {
-            commands: metadata.commands,
-            config_options: metadata.config_options,
-            modes: metadata.modes,
-            steering_supported: metadata.steering_supported,
-        },
+        metadata: acp_metadata_view(metadata),
     })
 }
 
@@ -2604,12 +2609,7 @@ async fn op_config_set(
     Ok(ops::config::set::ConfigOptionResult {
         config_id: input.config_id,
         value: input.value,
-        metadata: AcpMetadataView {
-            commands: metadata.commands,
-            config_options: metadata.config_options,
-            modes: metadata.modes,
-            steering_supported: metadata.steering_supported,
-        },
+        metadata: acp_metadata_view(metadata),
     })
 }
 

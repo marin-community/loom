@@ -103,6 +103,14 @@ impl Harness for AntigravityHarness {
         true
     }
 
+    /// Antigravity steers a running turn through a plain `session/prompt`
+    /// answered immediately with a prompt-shaped result, and advertises
+    /// neither `_meta.steering.supported` nor prompt queueing — see the
+    /// trait for the full contract.
+    fn steers_via_prompt(&self) -> bool {
+        true
+    }
+
     fn acp_command<'a>(&'a self, db: &'a Db) -> super::AcpCommandFut<'a> {
         Box::pin(acp_cmd(db))
     }

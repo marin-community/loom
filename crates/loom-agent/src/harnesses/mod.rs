@@ -177,6 +177,18 @@ pub trait Harness: Sync {
         false
     }
 
+    /// Whether this harness steers a live turn through a plain
+    /// `session/prompt`: the adapter injects the message into the running
+    /// turn and answers the request immediately with a prompt-shaped
+    /// acknowledgement, while the turn's own prompt response still settles
+    /// at the turn boundary. Antigravity works this way — it has no
+    /// `_session/steering` extension and advertises neither that nor
+    /// Claude-style prompt queueing, so no initialize handshake can reveal
+    /// the capability. The harness declaration is the only signal.
+    fn steers_via_prompt(&self) -> bool {
+        false
+    }
+
     /// Environment variables isolating a probe's adapter state from the
     /// operator's real account configuration. A probe steers the adapter
     /// through `session/set_config_option` for every model the reconcile
@@ -388,6 +400,20 @@ mod tests {
                 "{} must{} declare a probe pace",
                 harness.kind().as_str(),
                 if paced { "" } else { " not" }
+            );
+        }
+    }
+
+    #[test]
+    fn only_antigravity_steers_through_a_plain_prompt() {
+        for harness in all() {
+            let steers = harness.kind() == BuiltinAgentKind::Antigravity;
+            assert_eq!(
+                harness.steers_via_prompt(),
+                steers,
+                "{} must{} declare prompt steering",
+                harness.kind().as_str(),
+                if steers { "" } else { " not" }
             );
         }
     }

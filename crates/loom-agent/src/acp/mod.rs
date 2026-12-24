@@ -1359,10 +1359,58 @@ struct InflightDelivery {
     item: crate::conversation_inbox::InboxItem,
     // Recovered requests are fenced by the durable input_request_id.
     active_claim: Option<ActiveInboxClaim>,
+    /// How the adapter was asked to take this input. Fixed when the request
+    /// is written because the plain `session/prompt` wire method carries two
+    /// different response contracts.
+    kind: InputDeliveryKind,
+}
+
+/// How a live turn takes queued input, decided in [`Task::start_input_delivery`].
+/// The same `session/prompt` request means different things per adapter:
+/// Claude's native queue runs the input as its next turn and answers at that
+/// turn's boundary, while Antigravity injects the input into the running turn
+/// and answers immediately.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputDeliveryKind {
+    /// Claude's native prompt queue: a `session/prompt` the adapter runs as
+    /// its next turn, answering the request when that turn ends.
+    QueuedPrompt,
+    /// Antigravity's steering: a plain `session/prompt` injected into the
+    /// live turn and acknowledged immediately with a prompt-shaped result
+    /// while the turn keeps running.
+    PromptSteering,
+    /// The `_session/steering` extension, answered with a `SteeringResult`.
+    SteeringMethod,
+}
+
+impl InputDeliveryKind {
+    /// The wire method this delivery travels over. Both prompt-shaped kinds
+    /// share `session/prompt`, so the recorded kind — not the method — is
+    /// what response handling distinguishes.
+    fn method(self) -> &'static str {
+        match self {
+            Self::QueuedPrompt | Self::PromptSteering => method::SESSION_PROMPT,
+            Self::SteeringMethod => method::SESSION_STEERING,
+        }
+    }
+
+    /// The kind of an in-flight delivery rebuilt after a restart, derived
+    /// from the persisted wire method and the adapter's queueing
+    /// advertisement — the kind itself is not durable. A plain
+    /// `session/prompt` delivery is queueing when the adapter advertises it
+    /// and Antigravity-style prompt steering otherwise: those are the only
+    /// two ways one starts.
+    fn recovered(item: &crate::conversation_inbox::InboxItem, prompt_queueing: bool) -> Self {
+        match item.input_method.as_deref() {
+            Some(method::SESSION_PROMPT) if prompt_queueing => Self::QueuedPrompt,
+            Some(method::SESSION_PROMPT) => Self::PromptSteering,
+            _ => Self::SteeringMethod,
+        }
+    }
 }
 
 fn is_agent_queued_prompt(delivery: &InflightDelivery) -> bool {
-    delivery.item.input_method.as_deref() == Some(method::SESSION_PROMPT)
+    delivery.kind == InputDeliveryKind::QueuedPrompt
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2431,6 +2479,16 @@ impl Task {
         session::set_acp_metadata(&self.db, &self.session_id, &encoded).await
     }
 
+    /// Whether this session's harness steers a live turn through a plain
+    /// `session/prompt` ([`Harness::steers_via_prompt`]) — Antigravity, which
+    /// no initialize advertisement can reveal. A custom adapter command never
+    /// qualifies, even one named after a builtin.
+    fn steers_via_prompt(&self) -> bool {
+        self.harness
+            .map(crate::harnesses::for_kind)
+            .is_some_and(|harness| harness.steers_via_prompt())
+    }
+
     async fn fresh(
         state: &AcpCtx,
         session: &session::Session,
@@ -2614,6 +2672,7 @@ impl Task {
             crate::conversation_inbox::pending_input_delivery(&state.db, &session.id)
                 .await?
                 .map(|item| InflightDelivery {
+                    kind: InputDeliveryKind::recovered(&item, metadata.prompt_queueing_supported),
                     item,
                     active_claim: None,
                 });
@@ -2850,7 +2909,11 @@ impl Task {
         let init: wire::InitializeResult =
             serde_json::from_value(res).context("invalid ACP initialize response")?;
         validate_mcp_capabilities(launch, &init.agent_capabilities)?;
-        self.metadata.lock().unwrap().steering_supported = init.meta.steering.supported;
+        // Antigravity steers through a plain `session/prompt` without
+        // advertising anything, so the harness declaration folds in here:
+        // the flag means "this adapter takes mid-turn input", whichever way.
+        self.metadata.lock().unwrap().steering_supported =
+            init.meta.steering.supported || self.steers_via_prompt();
         self.metadata.lock().unwrap().prompt_queueing_supported =
             init.agent_capabilities.meta.claude_code.prompt_queueing;
 
@@ -3667,7 +3730,11 @@ impl Task {
         if let Some((pid, turn)) = self.inflight_prompt.clone() {
             if id == pid {
                 if self.inflight_delivery.as_ref().is_some_and(|delivery| {
-                    delivery.item.input_method.as_deref() == Some(method::SESSION_STEERING)
+                    // A steering response can race the turn's own prompt
+                    // response; hold the turn open until the steer's
+                    // disposition is known. A queued prompt is different: its
+                    // response *is* the next turn's boundary.
+                    !matches!(delivery.kind, InputDeliveryKind::QueuedPrompt)
                 }) {
                     self.deferred_prompt_response = Some((seq, DeferredResponse { result, error }));
                     return;
@@ -4114,13 +4181,16 @@ impl Task {
         active_claim: ActiveInboxClaim,
     ) -> Result<bool> {
         let resources: Vec<Value> = serde_json::from_str(&item.resources)?;
-        let method = if self.metadata.lock().unwrap().prompt_queueing_supported {
-            method::SESSION_PROMPT
+        let kind = if self.metadata.lock().unwrap().prompt_queueing_supported {
+            InputDeliveryKind::QueuedPrompt
+        } else if self.steers_via_prompt() {
+            InputDeliveryKind::PromptSteering
         } else {
-            method::SESSION_STEERING
+            InputDeliveryKind::SteeringMethod
         };
+        let method = kind.method();
         let mut params = wire::prompt_params(&self.acp_session_id, &item.payload, &resources);
-        if method == method::SESSION_STEERING {
+        if kind == InputDeliveryKind::SteeringMethod {
             params["_meta"] = json!({ "steering": { "idleBehavior": "promptRequired" } });
         }
         let (prepared, id) = self.prepare_request(method, params)?;
@@ -4150,6 +4220,7 @@ impl Task {
         self.inflight_delivery = Some(InflightDelivery {
             item,
             active_claim: Some(active_claim),
+            kind,
         });
         self.emit_queue().await;
         self.publish_request(id, prepared);
@@ -4161,20 +4232,37 @@ impl Task {
         result: Option<Value>,
         error: Option<Value>,
     ) -> Result<()> {
-        let disposition = match result
-            .and_then(|result| serde_json::from_value::<wire::SteeringResult>(result).ok())
+        // A prompt-steering delivery is acknowledged with a plain
+        // prompt-shaped result: any success means the adapter took the
+        // input into its live turn, and any error means it refused.
+        let disposition = match self
+            .inflight_delivery
+            .as_ref()
+            .expect("matched steering request")
+            .kind
         {
-            Some(wire::SteeringResult::Injected | wire::SteeringResult::StartedNewTurn) => {
-                InputDeliveryDisposition::Injected
+            InputDeliveryKind::PromptSteering => {
+                if error.is_none() {
+                    InputDeliveryDisposition::Injected
+                } else {
+                    InputDeliveryDisposition::Rejected
+                }
             }
-            Some(wire::SteeringResult::PromptRequired) => InputDeliveryDisposition::Rejected,
-            _ if error
-                .as_ref()
-                .is_some_and(|error| matches!(error["code"].as_i64(), Some(-32601 | -32602))) =>
+            _ => match result
+                .and_then(|result| serde_json::from_value::<wire::SteeringResult>(result).ok())
             {
-                InputDeliveryDisposition::Rejected
-            }
-            _ => InputDeliveryDisposition::Unconfirmed,
+                Some(wire::SteeringResult::Injected | wire::SteeringResult::StartedNewTurn) => {
+                    InputDeliveryDisposition::Injected
+                }
+                Some(wire::SteeringResult::PromptRequired) => InputDeliveryDisposition::Rejected,
+                _ if error.as_ref().is_some_and(|error| {
+                    matches!(error["code"].as_i64(), Some(-32601 | -32602))
+                }) =>
+                {
+                    InputDeliveryDisposition::Rejected
+                }
+                _ => InputDeliveryDisposition::Unconfirmed,
+            },
         };
         self.settle_input_delivery(disposition).await
     }

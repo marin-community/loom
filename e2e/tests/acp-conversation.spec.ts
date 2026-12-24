@@ -305,6 +305,7 @@ test.describe('acp conversation', () => {
             config_options: [],
             modes: [],
             steering_supported: false,
+            prompt_queueing_supported: false,
           },
         },
       });
@@ -1156,6 +1157,7 @@ test.describe('acp conversation', () => {
             config_options: [],
             modes: [],
             steering_supported: false,
+            prompt_queueing_supported: false,
           },
         },
       });

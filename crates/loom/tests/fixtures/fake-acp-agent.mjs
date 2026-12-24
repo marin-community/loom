@@ -56,6 +56,7 @@ let mcpServers = [];
 let cancelled = false;
 const steeringSupported = process.env.FAKE_ACP_STEERING === "1";
 const promptQueueing = process.env.FAKE_ACP_PROMPT_QUEUEING === "1";
+const promptSteering = process.env.FAKE_ACP_PROMPT_STEERING === "1";
 const promptQueue = [];
 const agentName = process.env.FAKE_ACP_AGENT_NAME || "fake-acp-agent";
 const agentVersion = process.env.FAKE_ACP_AGENT_VERSION || "1.0.0";
@@ -686,8 +687,20 @@ function handleMessage(msg) {
       respond(msg.id, { configOptions: configOptions() });
       break;
     case "session/prompt":
-      if (promptQueueing && promptActive) promptQueue.push({ id: msg.id, params: msg.params });
-      else void handlePrompt(msg.id, msg.params);
+      // FAKE_ACP_PROMPT_STEERING=1 models Antigravity: a prompt during a live
+      // turn steers that turn instead of starting a new one. The adapter
+      // injects the message (drained between the turn's own script tokens)
+      // and answers the request immediately with a plain prompt-shaped
+      // result, while the turn's original prompt response still ends the
+      // turn. Nothing is advertised over initialize.
+      if (promptSteering && promptActive) {
+        steeringQueue.push((msg.params.prompt || []).map((block) => block.text || "").join(""));
+        respond(msg.id, { stopReason: "end_turn" });
+      } else if (promptQueueing && promptActive) {
+        promptQueue.push({ id: msg.id, params: msg.params });
+      } else {
+        void handlePrompt(msg.id, msg.params);
+      }
       break;
     case "_session/steering":
       if (steeringSupported) handleSteering(msg.id, msg.params);

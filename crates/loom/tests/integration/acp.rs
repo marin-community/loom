@@ -110,8 +110,19 @@ async fn start_new_of_kind(
     goal: Option<&str>,
     kind: &str,
 ) {
+    start_new_of_kind_with_env(ts, id, mode, goal, kind, vec![]).await;
+}
+
+async fn start_new_of_kind_with_env(
+    ts: &TestServer,
+    id: &str,
+    mode: Option<&str>,
+    goal: Option<&str>,
+    kind: &str,
+    env: Vec<(String, String)>,
+) {
     make_session_of_kind(ts, id, kind).await;
-    let launch = fresh_launch(ts, mode, goal, vec![]);
+    let launch = fresh_launch(ts, mode, goal, env);
     acp::start(&ts.state.acp_ctx(), id, launch)
         .await
         .expect("acp session starts");
@@ -2790,6 +2801,65 @@ async fn queue_consume_failure_does_not_dispatch_or_replay() {
     );
 }
 
+/// The outcome both steering paths must hold: the steered feedback was
+/// journaled inside the live turn it steered (never a new turn), that turn's
+/// running tool completed, every boundary ended cleanly, and nothing was left
+/// queued.
+fn assert_feedback_steered_the_live_turn(chat: &Value, steered_text: &str) {
+    let blocks = chat["blocks"].as_array().unwrap();
+    assert!(
+        blocks.iter().any(|block| {
+            block["turn"] == 0
+                && block["kind"] == "user_message"
+                && block["payload"]["text"] == steered_text
+                && block["payload"]["steered"] == true
+        }),
+        "steered feedback missing from the live turn: {chat}"
+    );
+    assert!(blocks.iter().any(|b| b["kind"] == "tool_call"
+        && b["payload"]["title"] == "child work"
+        && b["payload"]["status"] == "completed"));
+    assert_eq!(count_kind(blocks, "user_message"), 2);
+    assert!(blocks
+        .iter()
+        .filter(|b| b["kind"] == "turn_end")
+        .all(|b| b["payload"]["stop_reason"] == "end_turn"));
+    assert!(chat["pending_inputs"].as_array().unwrap().is_empty());
+}
+
+/// Drive one steered-feedback journey: open a long first turn with a live
+/// tool, queue a second message mid-turn, and wait for that single turn to
+/// settle. Returns the settled chat for the caller's delivery-specific
+/// assertions.
+async fn steer_feedback_mid_turn(ts: &TestServer, id: &str) -> Value {
+    let first = ts
+        .client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "toolwait:500:child work|say:first", "session": id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["queued"], false);
+
+    let second = ts
+        .client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "say:second", "session": id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second["queued"], true);
+    assert_eq!(second["turn"], 0);
+
+    poll_chat_state(ts, id, Duration::from_secs(10), |chat| {
+        chat["live_turn"].is_null()
+            && count_kind(chat["blocks"].as_array().unwrap(), "turn_end") == 1
+    })
+    .await
+}
+
 /// Steering preserves the active tool and joins feedback to the same turn.
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2804,53 +2874,35 @@ async fn queued_feedback_steers_without_cancelling_live_tools() {
     )
     .await;
 
-    let first = ts
-        .client
-        .post(
-            "/api/sessions/prompt/create",
-            json!({ "text": "toolwait:500:child work|say:first", "session": "acp-steered-feedback" }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(first["queued"], false);
+    let chat = steer_feedback_mid_turn(&ts, "acp-steered-feedback").await;
+    assert_feedback_steered_the_live_turn(&chat, "say:second");
+}
 
-    let second = ts
-        .client
-        .post(
-            "/api/sessions/prompt/create",
-            json!({ "text": "say:second", "session": "acp-steered-feedback" }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(second["queued"], true);
-    assert_eq!(second["turn"], 0);
-
-    let chat = poll_chat_state(
+/// Antigravity steers a live turn through a plain `session/prompt` — no
+/// `_session/steering` extension, no prompt-queueing advertisement — so the
+/// harness declaration alone must route queued input into the running turn:
+/// the steered message joins the live turn, the running tool is preserved,
+/// and no second turn or cancellation happens.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_steers_a_live_turn_through_a_plain_prompt() {
+    let ts = TestServer::start().await;
+    let id = "acp-antigravity-steered-feedback";
+    start_new_of_kind_with_env(
         &ts,
-        "acp-steered-feedback",
-        Duration::from_secs(10),
-        |chat| {
-            chat["live_turn"].is_null()
-                && count_kind(chat["blocks"].as_array().unwrap(), "turn_end") == 1
-        },
+        id,
+        None,
+        None,
+        "antigravity",
+        vec![("FAKE_ACP_PROMPT_STEERING".to_string(), "1".to_string())],
     )
     .await;
-    assert!(chat["blocks"].as_array().unwrap().iter().any(|block| {
-        block["turn"] == 0
-            && block["kind"] == "user_message"
-            && block["payload"]["text"] == "say:second"
-            && block["payload"]["steered"] == true
-    }));
-    let blocks = chat["blocks"].as_array().unwrap();
-    assert!(blocks.iter().any(|b| b["kind"] == "tool_call"
-        && b["payload"]["title"] == "child work"
-        && b["payload"]["status"] == "completed"));
-    assert_eq!(count_kind(blocks, "user_message"), 2);
-    assert!(chat["pending_inputs"].as_array().unwrap().is_empty());
-    assert!(blocks
-        .iter()
-        .filter(|b| b["kind"] == "turn_end")
-        .all(|b| b["payload"]["stop_reason"] == "end_turn"));
+
+    let chat = steer_feedback_mid_turn(&ts, id).await;
+    // The harness declaration folds into the advertised steering capability:
+    // agy announces nothing over initialize.
+    assert_eq!(chat["metadata"]["steering_supported"], true);
+    assert_feedback_steered_the_live_turn(&chat, "say:second");
 }
 
 #[serial]
