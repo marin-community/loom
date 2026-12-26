@@ -98,7 +98,20 @@ test('HTML file scripts stay sandboxed in preview and fullscreen', async ({
     .poll(() => page.evaluate(() => document.fullscreenElement !== null))
     .toBe(true);
   await expect(inner.locator('html')).toHaveAttribute('data-isolated', 'yes');
+  const dismiss = page.getByRole('button', { name: 'Dismiss', exact: false });
+  await expect(dismiss).toBeVisible();
+  await dismiss.click();
+  await expect
+    .poll(() => page.evaluate(() => document.fullscreenElement !== null))
+    .toBe(false);
+  const enter = page.getByRole('button', { name: 'Fullscreen', exact: false });
+  await expect(enter).toBeVisible();
+  await enter.click();
+  await expect
+    .poll(() => page.evaluate(() => document.fullscreenElement !== null))
+    .toBe(true);
   await page.evaluate(() => document.exitFullscreen());
+  await expect(enter).toBeVisible();
   await page.getByRole('button', { name: 'Source', exact: true }).click();
   await expect(page.locator('pre')).toContainText('<h1>Live report</h1>');
 });
