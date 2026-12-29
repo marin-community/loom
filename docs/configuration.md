@@ -7,7 +7,7 @@ should apply:
 
 | Owner | Configure in | Use for |
 |---|---|---|
-| User | **Settings → Account** and **Preferences** | Personal sign-in, password, API tokens, optional interactive-session GitHub PAT, and terminal appearance |
+| User | **Settings → Account** and **Preferences** | Personal sign-in, password, API tokens, optional interactive-session GitHub sign-in or PAT, and terminal appearance |
 | Session profile | **Settings → Agents & profiles** or a deployment manifest | Agent/model policy, instructions, GitHub repository allowlists, shared environment, and write-only session secrets |
 | Deployment | The **Administration** settings; deployment IaC for the production source | Approved users and roles, GitHub organization admission, the Loom GitHub App, Slack App, federations, runtime policy, and machine-wide credentials or files |
 | Repository | `WEAVER.md` and `AGENTS.md` | Repository workflow instructions |
@@ -35,13 +35,36 @@ on the `default` profile. Other profiles keep their write-only environment
 beside their launch policy. Do not put personal tokens or deployment
 credentials in repository configuration.
 
-An ordinary interactive session uses the launching user's write-only GitHub PAT
-from **Settings → Account** when one is set. Otherwise, `git` and `gh` ask Loom
+An ordinary interactive session uses the launching user's GitHub sign-in or
+write-only GitHub PAT from **Settings → Account** when one is set. Otherwise, `git` and `gh` ask Loom
 for a short-lived GitHub App installation token, limited to repositories
 allowlisted by the selected profile. Loom presents the selected credential
 through the image's managed Git and GitHub CLI adapters. See [Restricted GitHub
 sessions](restricted-sessions.md#github-credential-policy) for automation's
 tighter tool boundary.
+
+### GitHub sign-in
+
+A user can sign in to GitHub instead of pasting a PAT, in **Settings → Account**
+or with `loom auth github-token sign-in`. Loom shows a one-time code, and the user
+enters it on GitHub. The access token expires after eight hours. Loom renews it
+when a session asks for it. A sign-in that Loom does not renew for six months
+ends.
+
+Sign-in needs only the client id of a GitHub App. Loom needs no client secret and
+no App private key:
+
+1. Create a GitHub App with **Device Flow** on and **Expire user authorization
+   tokens** on. Grant **Contents**, **Issues**, and **Pull requests** read/write.
+   Turn the webhook off if nothing else uses the App.
+2. Install the App on the repositories that sessions use. A user's token works
+   only on those repositories, and only with rights that both the user and the
+   App have.
+3. Start Loom with `LOOM_GITHUB_CLIENT_ID` set to the App's client id.
+
+Sessions that a sign-in serves can read the user's current token. Loom's database
+holds the refresh token. To cancel both, revoke the App under
+<https://github.com/settings/apps/authorizations>.
 
 Files under a shared session home are deployment resources, not environment
 variables. An operator deployment may materialize them from its secret backend,
@@ -180,8 +203,8 @@ person's saved revision of it reaches an ACP session's agent as a message; see
 [the session doc](artifacts.md#the-session-doc).
 
 Profiles may declare `github_repositories` to define the GitHub App broker's
-scope. Ordinary interactive sessions select the launching user's Account PAT
-first and use this broker when the App path is selected. An interactive session
+scope. Ordinary interactive sessions select the launching user's Account sign-in
+or PAT first and use this broker when the App path is selected. An interactive session
 stamps only its own current repository, which it gets whether or not the
 profile lists it — the allowlist governs expansion beyond that repository.
 Strict, environment-cleared automation profiles retain the complete list for

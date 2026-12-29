@@ -2,14 +2,16 @@
 
 use crate::Db;
 
-pub const MISSING_GITHUB_TOKEN_MESSAGE: &str = "No GitHub credential configured for this repository. Add your personal GitHub token in Settings > Account or allowlist this repository for the selected profile's GitHub App credential.";
+pub const MISSING_GITHUB_TOKEN_MESSAGE: &str = "No GitHub credential configured for this repository. Sign in to GitHub or add your personal GitHub token in Settings > Account or allowlist this repository for the selected profile's GitHub App credential.";
 pub const GITHUB_AUTH_MODE_ENV: &str = "LOOM_GITHUB_AUTH_MODE";
 
 /// How the session's Git/GitHub CLI adapters obtain a credential.
 ///
 /// This is stamped by Loom after it resolves the session environment. The
 /// adapters must not infer policy from process or profile environment. A
-/// direct token is always the launching user's Loom-stored Account token.
+/// direct token is always the launching user's Loom-stored Account PAT. A
+/// broker answers each request with a current token: the launching user's
+/// GitHub sign-in when there is one, else the App's installation token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GithubAuthMode {
     Direct,
@@ -83,29 +85,37 @@ pub async fn launch_environment(
     layer_launch_environment(db, repo_root, profile_name, env, strict, restricted).await
 }
 
-/// Load the launching user's Loom-stored PAT into the image adapter's direct
-/// credential slot after all configurable environment layers are resolved.
+/// Select the launching user's Loom-stored GitHub credential after all
+/// configurable environment layers are resolved. A PAT goes into the image
+/// adapter's direct credential slot. A GitHub sign-in expires during a session,
+/// so the adapters ask the broker for it. `None` means the user has neither.
 pub async fn apply_user_github_token(
     db: &Db,
     env: &mut Vec<(String, String)>,
     created_by: Option<&str>,
-) -> bool {
-    let Some(username) = created_by else {
-        return false;
-    };
+) -> Option<GithubAuthMode> {
+    let username = created_by?;
+    match crate::user_token::sign_in(db, username).await {
+        Ok(Some(_)) => return Some(GithubAuthMode::Broker),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%username, "failed to load user GitHub sign-in: {error}");
+            return None;
+        }
+    }
     match crate::user_token::get(db, username).await {
         Ok(Some(token)) if !token.trim().is_empty() => {
             set_env(env, "GH_TOKEN", token);
             tracing::info!(%username, "applied Loom-stored user GitHub credential");
-            true
+            Some(GithubAuthMode::Direct)
         }
         Ok(_) => {
             tracing::debug!(%username, "no personal GitHub token on file");
-            false
+            None
         }
         Err(error) => {
             tracing::warn!(%username, "failed to load user GitHub token: {error}");
-            false
+            None
         }
     }
 }
@@ -126,19 +136,20 @@ pub fn user_github_token_allowed(class: &str, restricted: bool) -> bool {
 /// Stamp the GitHub credential policy consumed by the session's `git`
 /// credential helper and `gh` wrapper.
 ///
-/// A Loom-injected per-user token selects `direct`; an allowed and configured
-/// GitHub App selects `broker`; restricted sessions select `disabled`. Client
+/// Restricted sessions select `disabled`. The launching user's own credential
+/// selects `user_mode`; else an allowed and configured GitHub App selects
+/// `broker`. Client
 /// credential slots are normalized to match the selected mode.
 pub async fn stamp_github_auth_mode(
     env: &mut Vec<(String, String)>,
     github_app: Option<&crate::github_app::GithubApp>,
     restricted: bool,
-    user_token_applied: bool,
+    user_mode: Option<GithubAuthMode>,
 ) -> GithubAuthMode {
     let mode = if restricted {
         GithubAuthMode::Disabled
-    } else if user_token_applied {
-        GithubAuthMode::Direct
+    } else if let Some(mode) = user_mode {
+        mode
     } else if let Some(app) = github_app {
         if app.is_configured().await {
             GithubAuthMode::Broker
@@ -156,7 +167,7 @@ pub async fn stamp_github_auth_mode(
     mode
 }
 
-/// Apply the launching user's Account PAT when the session class permits it,
+/// Apply the launching user's Account credential when the session class permits it,
 /// then stamp the adapter mode from that result and the approved App access.
 pub async fn configure_session_github_auth(
     db: &Db,
@@ -166,12 +177,12 @@ pub async fn configure_session_github_auth(
     restricted: bool,
     github_app: Option<&crate::github_app::GithubApp>,
 ) -> GithubAuthMode {
-    let user_token_applied = if user_github_token_allowed(class, restricted) {
+    let user_mode = if user_github_token_allowed(class, restricted) {
         apply_user_github_token(db, env, created_by).await
     } else {
-        false
+        None
     };
-    stamp_github_auth_mode(env, github_app, restricted, user_token_applied).await
+    stamp_github_auth_mode(env, github_app, restricted, user_mode).await
 }
 
 /// The owner an `owner/*` allowlist entry covers, or `None` for a concrete
@@ -260,7 +271,7 @@ pub fn session_github_repositories(
 }
 
 /// A GitHub repository may be launched only when Loom can provide either the
-/// launching user's stored PAT or the selected profile's approved App access.
+/// launching user's stored credential or the selected profile's approved App access.
 pub async fn github_credential_available(
     db: &Db,
     created_by: Option<&str>,
@@ -374,14 +385,46 @@ mod tests {
             .unwrap();
 
         let mut alice = vec![("FOO".to_string(), "bar".to_string())];
-        assert!(apply_user_github_token(&db, &mut alice, Some("alice")).await);
+        assert_eq!(
+            apply_user_github_token(&db, &mut alice, Some("alice")).await,
+            Some(GithubAuthMode::Direct)
+        );
         assert!(alice
             .iter()
             .any(|(name, value)| name == "GH_TOKEN" && value == "ghp_alice"));
 
         let mut bob = Vec::new();
-        assert!(!apply_user_github_token(&db, &mut bob, Some("bob")).await);
+        assert_eq!(
+            apply_user_github_token(&db, &mut bob, Some("bob")).await,
+            None
+        );
         assert!(!bob.iter().any(|(name, _)| name == "GH_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn github_sign_in_is_brokered_without_a_github_app() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        seed_user(&db, "alice").await;
+        let sign_in = crate::user_token::SignIn {
+            token: "expiring".to_string(),
+            expires_at: weaver_core::db::iso_in_seconds(28_800).unwrap(),
+            refresh_token: "refresh".to_string(),
+        };
+        crate::user_token::set_sign_in(&db, "alice", &sign_in)
+            .await
+            .unwrap();
+
+        let mut env = Vec::new();
+        let mode =
+            configure_session_github_auth(&db, &mut env, Some("alice"), "interactive", false, None)
+                .await;
+        assert_eq!(mode, GithubAuthMode::Broker);
+        assert!(!env.iter().any(|(_, value)| value == "expiring"));
+
+        let restricted =
+            configure_session_github_auth(&db, &mut env, Some("alice"), "interactive", true, None)
+                .await;
+        assert_eq!(restricted, GithubAuthMode::Disabled);
     }
 
     #[tokio::test]
@@ -394,7 +437,8 @@ mod tests {
             ("GITHUB_TOKEN".to_string(), "also-wrong".to_string()),
         ];
         assert_eq!(
-            stamp_github_auth_mode(&mut direct, Some(&app), false, true).await,
+            stamp_github_auth_mode(&mut direct, Some(&app), false, Some(GithubAuthMode::Direct))
+                .await,
             GithubAuthMode::Direct
         );
         assert!(direct
@@ -409,7 +453,7 @@ mod tests {
             ("GITHUB_TOKEN".to_string(), "also-wrong".to_string()),
         ];
         assert_eq!(
-            stamp_github_auth_mode(&mut unavailable, Some(&app), false, false).await,
+            stamp_github_auth_mode(&mut unavailable, Some(&app), false, None).await,
             GithubAuthMode::Disabled
         );
         assert!(unavailable.iter().all(|(name, value)| {
@@ -433,7 +477,7 @@ mod tests {
         .unwrap();
         let mut brokered = vec![("GITHUB_TOKEN".to_string(), "wrong-daemon-bot".to_string())];
         assert_eq!(
-            stamp_github_auth_mode(&mut brokered, Some(&app), false, false).await,
+            stamp_github_auth_mode(&mut brokered, Some(&app), false, None).await,
             GithubAuthMode::Broker
         );
         for name in ["GH_TOKEN", "GITHUB_TOKEN"] {
@@ -447,7 +491,13 @@ mod tests {
             ("GITHUB_TOKEN".to_string(), "also-must-not-win".to_string()),
         ];
         assert_eq!(
-            stamp_github_auth_mode(&mut restricted, Some(&app), true, true).await,
+            stamp_github_auth_mode(
+                &mut restricted,
+                Some(&app),
+                true,
+                Some(GithubAuthMode::Direct)
+            )
+            .await,
             GithubAuthMode::Disabled
         );
         assert!(restricted.iter().all(|(name, value)| {

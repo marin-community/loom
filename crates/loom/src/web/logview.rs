@@ -125,6 +125,13 @@ pub(super) async fn log_redactor(db: &Db, principal: &Principal) -> ApiResult<Op
         .fetch_all(db)
         .await?;
     secrets.extend(
+        sqlx::query_scalar::<_, String>(
+            "SELECT refresh_token FROM user_github_tokens WHERE refresh_token IS NOT NULL",
+        )
+        .fetch_all(db)
+        .await?,
+    );
+    secrets.extend(
         sqlx::query_scalar::<_, String>("SELECT value FROM repo_env")
             .fetch_all(db)
             .await?,

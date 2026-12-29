@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue';
+import { ref, onMounted, onUnmounted } from 'vue';
 import { useRouter } from 'vue-router';
 import * as api from '../api';
 import { me, doLogout } from '../auth';
@@ -47,7 +47,7 @@ async function savePassword() {
   }
 }
 
-// -- Your GitHub token ------------------------------------------------------
+// -- Your GitHub access -----------------------------------------------------
 // This Loom-owned Account credential is selected for ordinary interactive
 // sessions launched by this user.
 const PAT_CREATE_URL =
@@ -63,6 +63,53 @@ async function loadMyGithubToken() {
     ghTokenStatus.value = await api.getMyGithubToken();
   } catch (e) {
     fail(e);
+  }
+}
+
+// -- GitHub sign-in ---------------------------------------------------------
+// Loom waits for the approval in the server; this pane only watches the status.
+const SIGN_IN_POLL_MS = 3000;
+const signInCode = ref<{ userCode: string; url: string; expiresAt: number } | null>(null);
+let signInTimer: ReturnType<typeof setTimeout> | undefined;
+
+function stopSignIn() {
+  clearTimeout(signInTimer);
+  signInCode.value = null;
+}
+
+function watchSignIn(previousUpdate: string | null) {
+  signInTimer = setTimeout(async () => {
+    if (!signInCode.value) return;
+    await loadMyGithubToken();
+    const status = ghTokenStatus.value;
+    if (status?.signed_in && status.updated_at !== previousUpdate) {
+      stopSignIn();
+      ok('Signed in to GitHub — your new interactive sessions will act as you.');
+    } else if (Date.now() > signInCode.value.expiresAt) {
+      stopSignIn();
+      fail(new Error('GitHub did not confirm the sign-in. Start it again.'));
+    } else {
+      watchSignIn(previousUpdate);
+    }
+  }, SIGN_IN_POLL_MS);
+}
+
+async function startSignIn() {
+  stopSignIn();
+  busy.value = true;
+  try {
+    const previousUpdate = ghTokenStatus.value?.updated_at ?? null;
+    const code = await api.signInToGithub();
+    signInCode.value = {
+      userCode: code.user_code,
+      url: code.verification_uri,
+      expiresAt: Date.now() + code.expires_in * 1000,
+    };
+    watchSignIn(previousUpdate);
+  } catch (e) {
+    fail(e);
+  } finally {
+    busy.value = false;
   }
 }
 
@@ -87,18 +134,19 @@ function daysAgo(iso: string): string {
 }
 
 async function clearMyGithubToken() {
+  const signedIn = ghTokenStatus.value?.signed_in;
   await confirmAction({
-    title: 'Remove your personal GitHub token?',
-    description:
-      "New interactive sessions will use the selected profile's GitHub App access. Existing sessions are unchanged.",
-    confirmLabel: 'Remove token',
+    title: signedIn ? 'Sign out of GitHub?' : 'Remove your personal GitHub token?',
+    description: signedIn
+      ? 'Loom deletes its tokens, and sessions that use them lose GitHub access. To cancel them at GitHub too, revoke the app in your GitHub settings.'
+      : "New interactive sessions will use the selected profile's GitHub App access. Existing sessions are unchanged.",
+    confirmLabel: signedIn ? 'Sign out' : 'Remove token',
     danger: true,
     action: async () => {
       busy.value = true;
       try {
-        await api.deleteMyGithubToken();
-        ghTokenStatus.value = { set: false, updated_at: null, last8: null };
-        ok('GitHub token removed.');
+        ghTokenStatus.value = await api.deleteMyGithubToken();
+        ok(signedIn ? 'Signed out of GitHub.' : 'GitHub token removed.');
       } finally {
         busy.value = false;
       }
@@ -112,6 +160,7 @@ async function logout() {
 }
 
 onMounted(loadMyGithubToken);
+onUnmounted(stopSignIn);
 </script>
 
 <template>
@@ -171,9 +220,34 @@ onMounted(loadMyGithubToken);
 
     <section>
       <h2 class="text-2xs font-semibold uppercase tracking-wider text-muted mb-1.5">
-        Your GitHub token
+        Your GitHub access
       </h2>
       <div class="rounded-md border border-line bg-surface px-3 py-2.5">
+        <div v-if="ghTokenStatus?.sign_in_available" class="mb-3" data-testid="github-sign-in">
+          <p class="text-xs text-muted mb-2">
+            Sign in once, and <code class="font-mono">git push</code> and
+            <code class="font-mono">gh</code> act as you in your ordinary interactive sessions. Loom
+            renews the sign-in.
+          </p>
+          <p v-if="signInCode" class="text-xs text-muted">
+            Enter <code class="font-mono text-sm text-accent">{{ signInCode.userCode }}</code> at
+            <a
+              class="text-accent underline"
+              :href="signInCode.url"
+              target="_blank"
+              rel="noopener"
+              >{{ signInCode.url }}</a
+            >
+          </p>
+          <button
+            v-else
+            class="btn-primary px-3 py-1.5 text-xs"
+            :disabled="busy"
+            @click="startSignIn"
+          >
+            {{ ghTokenStatus.signed_in ? 'Sign in again' : 'Sign in to GitHub' }}
+          </button>
+        </div>
         <p class="text-xs text-muted mb-2">
           An optional personal fine-grained token Loom stores for you. Loom injects it into your
           ordinary interactive sessions so <code class="font-mono">git push</code> and
@@ -214,14 +288,15 @@ onMounted(loadMyGithubToken);
           </svg>
           <span class="font-mono text-xs text-accent">*****{{ ghTokenStatus.last8 }}</span>
           <span v-if="ghTokenStatus.updated_at" class="text-2xs text-faint">
-            (Added {{ daysAgo(ghTokenStatus.updated_at) }})
+            ({{ ghTokenStatus.signed_in ? 'Signed in' : 'Added' }}
+            {{ daysAgo(ghTokenStatus.updated_at) }})
           </span>
           <button
             type="button"
             class="ml-auto text-faint hover:text-block disabled:opacity-50"
             :disabled="busy"
-            title="Remove GitHub token"
-            aria-label="Remove GitHub token"
+            title="Remove GitHub access"
+            aria-label="Remove GitHub access"
             data-testid="github-token-delete"
             @click="clearMyGithubToken"
           >

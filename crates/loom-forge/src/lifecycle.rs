@@ -62,7 +62,7 @@ pub async fn delete_session_row(st: &AppState, session_id: &str) -> Result<()> {
 
 /// Rebuild a session's launch environment and restore its Loom-owned GitHub
 /// credential mode. User-configurable layers cannot supply GitHub credentials;
-/// Loom overlays the session creator's stored PAT before selecting direct or
+/// Loom applies the session creator's stored credential before selecting direct or
 /// brokered App access. Loom's session token is rotated later.
 pub async fn resume_environment(
     st: &AppState,
@@ -1761,7 +1761,7 @@ pub async fn create_warm_session(
     let session_token =
         crate::auth::create_session_token(&st.db, None, &session_id, &branch.id).await?;
     let github_app = crate::runtime::app_for_allowlist(&github_repositories, st.trigger.app());
-    stamp_github_auth_mode(&mut extra_env, github_app, launch_profile.restricted, false).await;
+    stamp_github_auth_mode(&mut extra_env, github_app, launch_profile.restricted, None).await;
     set_env(&mut extra_env, "LOOM_TOKEN", session_token);
     set_env(&mut extra_env, "LOOM_SESSION_ID", session_id.clone());
     tracing::info!(watch = %watch.id, session = %session_id, agent = %agent, protocol = %protocol, work_dir = %work_dir.display(), "launching warm session agent");

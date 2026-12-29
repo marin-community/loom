@@ -21,7 +21,7 @@ use crate::agent::AgentManager;
 use crate::history;
 use crate::profile::Profile;
 use crate::session::Session;
-use crate::{config, events, profile, repo_env, session, user_token, Db};
+use crate::{config, events, github_sign_in, profile, repo_env, session, user_token, Db};
 
 pub const TITLE_ENABLED_KEY: &str = "metadata.title_generation";
 pub const CUES_ENABLED_KEY: &str = "metadata.resumption_cues";
@@ -238,6 +238,9 @@ async fn launching_user_token(db: &Db, created_by: Option<&str>) -> Result<Optio
     let Some(username) = created_by else {
         return Ok(None);
     };
+    if let Some(token) = github_sign_in::token(db, username).await? {
+        return Ok(Some(token));
+    }
     Ok(user_token::get(db, username)
         .await?
         .filter(|value| !value.trim().is_empty()))

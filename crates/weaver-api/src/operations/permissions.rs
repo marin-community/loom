@@ -201,15 +201,15 @@ pub mod github {
     pub mod token {
         use super::prelude::*;
 
-        /// Mint a refreshable repository-scoped GitHub App credential for this
-        /// session.
+        /// Return this session's current GitHub credential: the launching user's
+        /// GitHub sign-in token, else a repository-scoped GitHub App token.
         #[operation(id = "permissions.github.token", actor = SessionOnly, scope = Session,
                     risk = ExternalWrite, grants = ["loom/github/use@v1"], cli = "github-token",
                     render = custom)]
         pub struct Input {
             #[operand(context)]
             pub session: String,
-            /// Narrow the credential to one `owner/repo`. An App installation
+            /// Narrow an App credential to one `owner/repo`. An App installation
             /// token covers exactly one owner, so a session whose access spans
             /// owners has no single token and must ask per repository.
             pub repository: Option<String>,

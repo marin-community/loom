@@ -1286,11 +1286,15 @@ session-private `gh` adapter at the front of `PATH`. They are transport adapters
 not policy owners: every fresh, resumed, warm, or handed-off session receives a
 reserved `LOOM_GITHUB_AUTH_MODE` selected by Loom.
 `direct` uses the launching user's write-only PAT stored in Loom Account
-settings, `broker` requests a short-lived App installation token, and
+settings, `broker` asks Loom for a current token on each use, and
 `disabled` rejects direct GitHub CLI access. The adapters fail closed when
 the reserved mode is absent.
 
-A `broker` token is minted **per repository**. An App installation covers one
+The broker returns the launching user's GitHub sign-in token when there is one
+(`crates/loom-forge/src/github_sign_in.rs`), and renews it close to its expiry.
+Otherwise it mints an App installation token.
+
+An App token is minted **per repository**. An App installation covers one
 owner, so a session holding access under two owners has no single token that
 spans them. `credential.useHttpPath` is enabled for github.com, so git names the
 repository in every helper request and the helper forwards it as

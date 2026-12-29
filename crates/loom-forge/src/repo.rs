@@ -255,6 +255,21 @@ pub enum ResolveError {
     Clone(String),
 }
 
+/// How a managed-repo clone or fetch authenticates to its remote.
+pub enum CloneCredential<'a> {
+    /// The App mints a short-lived installation token for the repository.
+    App(&'a crate::github_app::GithubApp),
+    /// The launching user's current GitHub sign-in token.
+    UserToken(String),
+    Anonymous,
+}
+
+impl<'a> From<Option<&'a crate::github_app::GithubApp>> for CloneCredential<'a> {
+    fn from(app: Option<&'a crate::github_app::GithubApp>) -> Self {
+        app.map_or(Self::Anonymous, Self::App)
+    }
+}
+
 async fn registration(
     db: &Db,
     input: &str,
@@ -287,31 +302,31 @@ pub async fn registered_path(db: &Db, input: &str) -> std::result::Result<PathBu
 /// boundary), then cloned if absent or fetched. A local full commit matching
 /// `base_revision` lets an existing checkout be reused without refreshing refs.
 ///
-/// `app` (when the GitHub App is configured and installed on the repo) mints a
-/// short-lived installation token for the clone/fetch — least-privilege, in
-/// place of a persisted PAT. Any failure to mint one is fatal; `app: None` is
-/// reserved for local/public test and library callers that request no credential.
+/// `credential` authenticates the clone/fetch. Any failure to mint an App token
+/// is fatal.
 pub async fn resolve_clone(
     db: &Db,
     input: &str,
     base_revision: Option<&str>,
-    app: Option<&crate::github_app::GithubApp>,
+    credential: CloneCredential<'_>,
 ) -> std::result::Result<PathBuf, ResolveError> {
     tracing::debug!(input, "resolving managed repo clone");
     let (slug, registered) = registration(db, input).await?;
     let slug_str = slug.slug();
     let dest = PathBuf::from(&registered.path);
-    let token =
-        match app {
-            Some(app) => Some(app.token_for_repo(&slug.owner, &slug.name).await.map_err(
-                |error| {
+    let token = match credential {
+        CloneCredential::App(app) => Some(
+            app.token_for_repo(&slug.owner, &slug.name)
+                .await
+                .map_err(|error| {
                     ResolveError::Clone(format!(
                         "minting GitHub App credential for {slug_str}: {error}"
                     ))
-                },
-            )?),
-            None => None,
-        };
+                })?,
+        ),
+        CloneCredential::UserToken(token) => Some(token),
+        CloneCredential::Anonymous => None,
+    };
     // A full commit ID is immutable. Branches, tags, and abbreviations still
     // need fresh remote refs, as does a commit that this clone doesn't have.
     if let Some(base) = base_revision.filter(|base| {
@@ -493,12 +508,12 @@ mod tests {
 
         // Unregistered → BadRequest, no clone attempted.
         assert!(matches!(
-            resolve_clone(&db, "ghost/repo", None, None).await,
+            resolve_clone(&db, "ghost/repo", None, CloneCredential::Anonymous).await,
             Err(ResolveError::BadRequest(_))
         ));
         // Traversal → BadRequest before any lookup.
         assert!(matches!(
-            resolve_clone(&db, "../etc", None, None).await,
+            resolve_clone(&db, "../etc", None, CloneCredential::Anonymous).await,
             Err(ResolveError::BadRequest(_))
         ));
 
@@ -537,7 +552,7 @@ mod tests {
         .await
         .unwrap();
 
-        let path = resolve_clone(&db, "acme/widgets", None, None)
+        let path = resolve_clone(&db, "acme/widgets", None, CloneCredential::Anonymous)
             .await
             .unwrap();
         assert_eq!(path, dest);
@@ -546,20 +561,20 @@ mod tests {
             "repo was cloned to the managed path"
         );
         // Idempotent: a second resolve fetches into the existing clone.
-        resolve_clone(&db, "acme/widgets", None, None)
+        resolve_clone(&db, "acme/widgets", None, CloneCredential::Anonymous)
             .await
             .unwrap();
         let base = git::resolve_commit(&dest, "HEAD").await.unwrap();
         std::fs::rename(&bare_path, bare.path().join("offline.git")).unwrap();
         assert_eq!(
-            resolve_clone(&db, "acme/widgets", Some(&base), None)
+            resolve_clone(&db, "acme/widgets", Some(&base), CloneCredential::Anonymous)
                 .await
                 .unwrap(),
             dest
         );
         for base in ["main", "1111111111111111111111111111111111111111"] {
             assert!(matches!(
-                resolve_clone(&db, "acme/widgets", Some(base), None).await,
+                resolve_clone(&db, "acme/widgets", Some(base), CloneCredential::Anonymous).await,
                 Err(ResolveError::Clone(_))
             ));
         }
@@ -605,7 +620,7 @@ mod tests {
         .unwrap();
 
         let app = crate::github_app::GithubApp::new(db.clone());
-        let error = resolve_clone(&db, "acme/gizmos", None, Some(&app))
+        let error = resolve_clone(&db, "acme/gizmos", None, CloneCredential::App(&app))
             .await
             .unwrap_err();
         let ResolveError::Clone(message) = error else {

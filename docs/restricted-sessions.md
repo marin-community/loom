@@ -35,11 +35,11 @@ both use the same provider-neutral `mcp_access` contract.
 
 | Use case | Credential path |
 | --- | --- |
-| Ordinary interactive session | Launching user's Loom-stored Account PAT, then the App broker scoped to the profile-approved repositories |
+| Ordinary interactive session | Launching user's Loom-stored GitHub sign-in or Account PAT, then the App broker scoped to the profile-approved repositories |
 | Restricted GitHub tool | Loom's App-backed REST call for the session's fixed repository |
 | GitHub Actions calling Loom | GitHub OIDC exchanged for a ten-minute Loom automation token |
 
-For ordinary sessions, Loom explicitly selects the user's Account PAT or the
+For ordinary sessions, Loom explicitly selects the user's credential or the
 App broker and stamps that choice for the image's `git` helper and `gh` wrapper.
 Restricted sessions use neither adapter: their fixed GitHub tools call Loom,
 which uses the App internally.

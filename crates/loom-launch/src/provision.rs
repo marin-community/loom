@@ -14,7 +14,9 @@ use weaver_core::tags;
 use weaver_core::BoxFut;
 
 use crate::auth::{Grant, Principal};
-use crate::runtime::{configure_session_github_auth, layer_launch_environment, set_env};
+use crate::runtime::{
+    configure_session_github_auth, layer_launch_environment, set_env, user_github_token_allowed,
+};
 use crate::scratch::{
     prepare_initial_scratch, scratch_note, write_prepared_initial_scratch, AGENT_SCRATCH_DIR,
 };
@@ -304,6 +306,29 @@ async fn fetch_launch_issue(
     app.issue(&slug.owner, &slug.name, number).await
 }
 
+/// The credential that clones a managed repo. A configured GitHub App wins,
+/// because its token covers only that repository; `username`'s GitHub sign-in is
+/// the alternative.
+async fn clone_credential<'a>(
+    st: &'a AppState,
+    username: Option<&str>,
+) -> Result<repo::CloneCredential<'a>> {
+    let app = st.trigger.app();
+    let app_configured = match app {
+        Some(app) => app.is_configured().await,
+        None => false,
+    };
+    if let Some(username) = username.filter(|_| !app_configured) {
+        let token = crate::github_sign_in::token(&st.db, username)
+            .await
+            .map_err(|error| ProvisionError::external_failure(error.to_string()))?;
+        if let Some(token) = token {
+            return Ok(repo::CloneCredential::UserToken(token));
+        }
+    }
+    Ok(app.into())
+}
+
 fn legacy_launch_selection(req: &sessions::launch::Input) -> LaunchSelection {
     let nonempty = |value: &Option<String>| {
         value
@@ -536,12 +561,21 @@ async fn create_inner(
         None
     };
     let repo_root = match managed_repo {
-        Some(input) => repo::resolve_clone(&st.db, input, base_revision, st.trigger.app())
-            .await
-            .map_err(|e| match e {
-                repo::ResolveError::BadRequest(m) => ProvisionError::invalid(m),
-                repo::ResolveError::Clone(m) => ProvisionError::external_failure(m),
-            })?,
+        Some(input) => {
+            let credential = clone_credential(
+                &st,
+                created_by
+                    .as_deref()
+                    .filter(|_| user_github_token_allowed(&class, launch_profile.restricted)),
+            )
+            .await?;
+            repo::resolve_clone(&st.db, input, base_revision, credential)
+                .await
+                .map_err(|e| match e {
+                    repo::ResolveError::BadRequest(m) => ProvisionError::invalid(m),
+                    repo::ResolveError::Clone(m) => ProvisionError::external_failure(m),
+                })?
+        }
         None => repo_key,
     };
     // Canonicalize so repo identity matches the `weaver` CLI's resolver — issues
@@ -602,7 +636,7 @@ async fn create_inner(
             &st.db,
             created_by.as_deref(),
             github_app,
-            crate::runtime::user_github_token_allowed(&class, launch_profile.restricted),
+            user_github_token_allowed(&class, launch_profile.restricted),
         )
         .await?
     {

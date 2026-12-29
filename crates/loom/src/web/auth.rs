@@ -14,8 +14,9 @@ use weaver_api::operations::auth::{
 };
 use weaver_api::{
     AuthMethods, AutomationTokenView, CreatedTokenView, FederationReq, FederationView,
-    GithubConfigView, GithubTokenStatusView, LoginReq, MeView, RemoveFederationResult,
-    RemoveUserResult, RevokeTokenResult, TokenView, UserAuthorizationKind, UserRole, UserView,
+    GithubConfigView, GithubSignInView, GithubTokenStatusView, LoginReq, MeView,
+    RemoveFederationResult, RemoveUserResult, RevokeTokenResult, TokenView, UserAuthorizationKind,
+    UserRole, UserView,
 };
 
 use crate::auth::{self, Grant, Principal};
@@ -1034,23 +1035,26 @@ async fn remove_user_op(
     }
 }
 
-fn token_status_view(status: user_token::TokenStatus) -> GithubTokenStatusView {
-    GithubTokenStatusView {
+async fn token_status_view(context: &OperationContext) -> ApiResult<GithubTokenStatusView> {
+    let db = &context.state.db;
+    let status = user_token::status(db, &context.principal.username).await?;
+    Ok(GithubTokenStatusView {
         set: status.set,
         updated_at: status.updated_at,
         last8: status.last8,
-    }
+        signed_in: status.signed_in,
+        sign_in_available: !auth::oauth_client_id(db).await.is_empty(),
+    })
 }
 
-/// `auth.github_token.get` — whether the caller has a personal GitHub token
+/// `auth.github_token.get` — whether the caller has a GitHub credential
 /// on file. Scoped to `context.principal.username`; the full value is
 /// never returned by this or any other operation, only its last 8 characters.
 async fn get_github_token_op(
     context: OperationContext,
     _input: github_token::get::Input,
 ) -> ApiResult<GithubTokenStatusView> {
-    let status = user_token::status(&context.state.db, &context.principal.username).await?;
-    Ok(token_status_view(status))
+    token_status_view(&context).await
 }
 
 /// `auth.github_token.set` — set the caller's own personal GitHub token.
@@ -1063,18 +1067,31 @@ async fn set_github_token_op(
         return Err(AppError::bad_request("a token is required"));
     }
     user_token::set(&context.state.db, &context.principal.username, token).await?;
-    let status = user_token::status(&context.state.db, &context.principal.username).await?;
-    Ok(token_status_view(status))
+    token_status_view(&context).await
 }
 
-/// `auth.github_token.remove` — clear the caller's own personal GitHub token.
+/// `auth.github_token.remove` — clear the caller's own GitHub credential.
 async fn remove_github_token_op(
     context: OperationContext,
     _input: github_token::remove::Input,
 ) -> ApiResult<GithubTokenStatusView> {
     user_token::remove(&context.state.db, &context.principal.username).await?;
-    let status = user_token::status(&context.state.db, &context.principal.username).await?;
-    Ok(token_status_view(status))
+    token_status_view(&context).await
+}
+
+/// `auth.github_token.sign_in` — start a GitHub sign-in for the caller.
+async fn github_sign_in_op(
+    context: OperationContext,
+    _input: github_token::sign_in::Input,
+) -> ApiResult<GithubSignInView> {
+    let code = crate::github_sign_in::start(&context.state.db, &context.principal.username)
+        .await
+        .map_err(|error| AppError::bad_request(error.to_string()))?;
+    Ok(GithubSignInView {
+        user_code: code.user_code,
+        verification_uri: code.verification_uri,
+        expires_in: code.expires_in,
+    })
 }
 
 /// `auth.github_config.get` — the GitHub sign-in / App setup (secret
@@ -1131,6 +1148,7 @@ pub(super) fn bound_operations() -> Vec<Bound> {
         register::<github_token::get::Op, _, _>(get_github_token_op),
         register::<github_token::set::Op, _, _>(set_github_token_op),
         register::<github_token::remove::Op, _, _>(remove_github_token_op),
+        register::<github_token::sign_in::Op, _, _>(github_sign_in_op),
         register::<github_config::get::Op, _, _>(get_github_config_op),
         register::<github_config::set::Op, _, _>(set_github_config_op),
     ]
