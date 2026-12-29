@@ -6838,6 +6838,46 @@ async fn acp_new_and_load_forward_additional_directories() {
     }
 }
 
+/// A server that starts with `server.auto_adopt` answers HTTP while it adopts:
+/// the resuming agent calls Loom before it completes `session/load`.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_adoption_serves_the_resuming_agent() {
+    let ts = TestServer::start().await;
+    seed_acp_agent(&ts, "fakeacp").await;
+    let created = rest_create(&ts, "fakeacp", "say:before restart").await;
+    let id = created["id"].as_str().unwrap().to_string();
+    poll_chat(&ts, &id, Duration::from_secs(15), |blocks| {
+        blocks.iter().any(|b| b["kind"] == "turn_end")
+    })
+    .await;
+
+    // The machine restarted: the driver and the relay are gone.
+    assert!(ts.state.acp.stop(&id), "a task was running");
+    backend::kill_session(created["term_session"].as_str().unwrap())
+        .await
+        .ok();
+    assert!(session_mod::mark_orphaned(&ts.state.db, &id).await.unwrap());
+
+    weaver_core::config::apply(
+        &ts.state.db,
+        &[("server.auto_adopt".to_string(), Some("true".to_string()))],
+    )
+    .await
+    .unwrap();
+    let _calls_server = EnvVarSet::set("FAKE_ACP_LOAD_CALLS_SERVER", "1");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut restarted = ts.state.clone();
+    restarted.ctx.addr = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(loom::server::serve(restarted, listener));
+
+    poll_view(&ts, &id, Duration::from_secs(15), |view| {
+        view["status"] == "running"
+    })
+    .await;
+    server.abort();
+}
+
 /// K. Phase 7, adopt-after-the-flip: an orphaned *terminal* session whose
 ///    builtin runtime now declares acp is adopted into acp — the relay respawns
 ///    the adapter (the fake here, via `acp.claude_cmd`), and the handshake

@@ -57,6 +57,7 @@ const promptQueue = [];
 const agentName = process.env.FAKE_ACP_AGENT_NAME || "fake-acp-agent";
 const agentVersion = process.env.FAKE_ACP_AGENT_VERSION || "1.0.0";
 const loadPermission = process.env.FAKE_ACP_LOAD_PERMISSION || "";
+const loadCallsServer = process.env.FAKE_ACP_LOAD_CALLS_SERVER === "1";
 const fixedPermissionId = Number(process.env.FAKE_ACP_PERMISSION_ID || "0");
 const fixedOutput =
   process.env.FAKE_ACP_FIXED_OUTPUT_B64 === undefined
@@ -220,6 +221,8 @@ async function handleLoad(id, params) {
   // Some adapters replay an unanswered request and cannot complete load until
   // the client answers it. Tests opt into that setup-time handshake shape.
   if (loadPermission) await askPermission(loadPermission);
+  // Claude's SessionStart hook calls Loom before the load completes.
+  if (loadCallsServer) await fetch(`${process.env.WEAVER_API}/api/health`);
   respond(id, {
     modes: { currentModeId: currentMode, availableModes: MODES },
     configOptions: configOptions(),

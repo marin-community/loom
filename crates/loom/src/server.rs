@@ -154,25 +154,6 @@ pub async fn run(addr: &str) -> Result<()> {
     // exactly as for a terminal session.
     repair_acp_sessions(&state).await;
 
-    // Two independent startup adopt policies. The fleet-wide one recreates every
-    // recoverable *ordinary* session's terminal, gated on `server.auto_adopt`. The
-    // warm one recovers engine-managed (watch) sessions so a watcher resumes
-    // its across-round memory after a restart — gated on its own
-    // `watch.adopt_warm`, so warm infrastructure is recovered even when
-    // ordinary sessions are deliberately left orphaned.
-    if config::get_bool(&state.db, "server.auto_adopt", config::DEFAULT_AUTO_ADOPT).await {
-        reconcile_sessions(&state).await;
-    }
-    if config::get_bool(
-        &state.db,
-        "watch.adopt_warm",
-        config::DEFAULT_WATCH_ADOPT_WARM,
-    )
-    .await
-    {
-        reconcile_managed_sessions(&state).await;
-    }
-
     tracing::info!(addr = %actual, pid = std::process::id(), "loom started");
     println!("loom listening on http://{actual}");
     let result = serve(state, listener).await;
@@ -256,6 +237,25 @@ async fn repair_acp_sessions_loop(state: AppState) {
             return;
         }
         repair_acp_sessions(&state).await;
+    }
+}
+
+/// Apply the two startup adopt policies. `server.auto_adopt` recreates every
+/// recoverable ordinary session's runtime. `watch.adopt_warm` recovers
+/// engine-managed (watch) sessions, so a watcher keeps its across-round memory
+/// even when ordinary sessions are deliberately left orphaned.
+async fn adopt_on_startup(state: AppState) {
+    if config::get_bool(&state.db, "server.auto_adopt", config::DEFAULT_AUTO_ADOPT).await {
+        reconcile_sessions(&state).await;
+    }
+    if config::get_bool(
+        &state.db,
+        "watch.adopt_warm",
+        config::DEFAULT_WATCH_ADOPT_WARM,
+    )
+    .await
+    {
+        reconcile_managed_sessions(&state).await;
     }
 }
 
@@ -404,6 +404,11 @@ pub async fn serve(state: AppState, listener: TcpListener) -> Result<()> {
     )));
     weaver_core::spawn_boxed(Box::pin(monitor::run(state.clone())));
     weaver_core::spawn_boxed(Box::pin(repair_acp_sessions_loop(state.clone())));
+    // A resuming agent calls back into this server: Claude's `SessionStart` hook
+    // must get its answer before the agent finishes its handshake. Adoption
+    // therefore runs beside the HTTP server; awaiting it here would deadlock
+    // each session until its setup timeout.
+    weaver_core::spawn_boxed(Box::pin(adopt_on_startup(state.clone())));
     weaver_core::spawn_boxed(Box::pin(reap_expired_github_authorizations(state.clone())));
     weaver_core::spawn_boxed(Box::pin(session_manager::run(
         state.db.clone(),
@@ -427,7 +432,7 @@ pub async fn serve(state: AppState, listener: TcpListener) -> Result<()> {
     // here cheaply.
     weaver_core::spawn_boxed(Box::pin(crate::slack::run(state.clone())));
     tracing::debug!(
-        "background tasks spawned (monitor, ACP repair, authorization reaper, session reconciler, review delivery, github poll, watch, ide reaper, slack)"
+        "background tasks spawned (monitor, ACP repair, startup adoption, authorization reaper, session reconciler, review delivery, github poll, watch, ide reaper, slack)"
     );
     // `into_make_service_with_connect_info` surfaces the peer `SocketAddr` to the
     // auth middleware, which uses it to recognise (and optionally trust) loopback.

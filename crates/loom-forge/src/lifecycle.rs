@@ -1386,13 +1386,18 @@ pub async fn reconcile_interrupted_transitions(state: &AppState) {
                             continue;
                         }
                     }
-                    if let Err(error) = adopt(state, &session, &branch).await {
-                        tracing::warn!(session = %session.id, %error, "transition recovery: adoption failed");
-                    } else if let Err(error) =
-                        crate::channels::reopen_session_channel(&state.db, &session.id).await
-                    {
-                        tracing::warn!(session = %session.id, %error, "transition recovery: could not reopen session channel");
-                    }
+                    // Startup runs this pass before it serves HTTP, and the
+                    // resuming agent needs an answer from the server.
+                    let state = state.clone();
+                    weaver_core::spawn_boxed(Box::pin(async move {
+                        if let Err(error) = adopt(&state, &session, &branch).await {
+                            tracing::warn!(session = %session.id, %error, "transition recovery: adoption failed");
+                        } else if let Err(error) =
+                            crate::channels::reopen_session_channel(&state.db, &session.id).await
+                        {
+                            tracing::warn!(session = %session.id, %error, "transition recovery: could not reopen session channel");
+                        }
+                    }));
                 } else if session.status == "created" {
                     // Recovery had not rebuilt its worktree yet (or adoption
                     // lost it externally). The branch/history still make this
