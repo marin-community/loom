@@ -246,6 +246,42 @@ for line in sys.stdin:
     });
   });
 
+  test('a user signs in to GitHub with a one-time code', async ({ page, weaver }) => {
+    // The server waits for github.com; the pane only reads these two answers.
+    let approved = false;
+    await page.route('**/api/auth/github_token/get', (route) =>
+      route.fulfill({
+        json: {
+          set: approved,
+          updated_at: approved ? new Date().toISOString() : null,
+          last8: approved ? 'abcd1234' : null,
+          signed_in: approved,
+          sign_in_available: true,
+        },
+      }),
+    );
+    await page.route('**/api/auth/github_token/sign_in', (route) =>
+      route.fulfill({
+        json: {
+          user_code: 'WDJB-MJHT',
+          verification_uri: 'https://github.com/login/device',
+          expires_in: 900,
+        },
+      }),
+    );
+
+    await page.goto(`${weaver.baseUrl}/settings`);
+    await page.getByRole('button', { name: 'Sign in to GitHub', exact: true }).click();
+    await expect(page.getByText('WDJB-MJHT')).toBeVisible();
+    await expect(
+      page.getByRole('link', { name: 'https://github.com/login/device' }),
+    ).toBeVisible();
+
+    approved = true;
+    await expect(page.getByText('Signed in to GitHub', { exact: false })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Sign in again', exact: true })).toBeVisible();
+  });
+
   test('users see personal settings and diagnostics without admin controls', async ({
     page,
     weaver,

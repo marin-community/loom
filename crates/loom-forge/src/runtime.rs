@@ -138,8 +138,7 @@ pub fn user_github_token_allowed(class: &str, restricted: bool) -> bool {
 ///
 /// Restricted sessions select `disabled`. The launching user's own credential
 /// selects `user_mode`; else an allowed and configured GitHub App selects
-/// `broker`. Client
-/// credential slots are normalized to match the selected mode.
+/// `broker`. Client credential slots are normalized to match the selected mode.
 pub async fn stamp_github_auth_mode(
     env: &mut Vec<(String, String)>,
     github_app: Option<&crate::github_app::GithubApp>,
@@ -167,8 +166,8 @@ pub async fn stamp_github_auth_mode(
     mode
 }
 
-/// Apply the launching user's Account credential when the session class permits it,
-/// then stamp the adapter mode from that result and the approved App access.
+/// Apply the launching user's Account credential when the session class permits
+/// it, then stamp the adapter mode from that result and the approved App access.
 pub async fn configure_session_github_auth(
     db: &Db,
     env: &mut Vec<(String, String)>,
