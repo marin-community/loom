@@ -50,6 +50,7 @@ pub(super) fn interactive_shell_profile(name: &str) -> serde_json::Value {
     })
 }
 
+#[serial]
 #[tokio::test]
 async fn remote_mcp_profile_pins_revisions_and_renders_http() {
     let ts = TestServer::start_api_only().await;
