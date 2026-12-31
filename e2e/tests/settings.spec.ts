@@ -217,7 +217,7 @@ for line in sys.stdin:
     await expect(page.getByText('Administration', { exact: true })).toBeVisible();
     await expect(page.locator('[data-rail="chat"]')).toHaveCount(0);
 
-    await expect(page.getByText('Your GitHub token', { exact: true })).toBeVisible();
+    await expect(page.getByText('Your GitHub access', { exact: true })).toBeVisible();
     await expect(page.getByText('Loom GitHub App', { exact: true })).toHaveCount(0);
     const createToken = page.getByRole('link', { name: 'Create one' });
     await expect(createToken).toHaveAttribute('href', /contents=write/);
@@ -227,7 +227,7 @@ for line in sys.stdin:
     await page.getByRole('button', { name: 'Integrations', exact: true }).click();
     await expect(page.getByTestId('github-connection-panel')).toBeVisible();
     await expect(page.getByText('Loom GitHub App', { exact: true })).toBeVisible();
-    await expect(page.getByText('Your GitHub token', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Your GitHub access', { exact: true })).toHaveCount(0);
 
     await page.getByRole('button', { name: 'Agents & profiles', exact: true }).click();
     expect(
@@ -244,6 +244,42 @@ for line in sys.stdin:
       settingsVisible: true,
       metadataProfileVisible: false,
     });
+  });
+
+  test('a user signs in to GitHub with a one-time code', async ({ page, weaver }) => {
+    // The server waits for github.com; the pane only reads these two answers.
+    let approved = false;
+    await page.route('**/api/auth/github_token/get', (route) =>
+      route.fulfill({
+        json: {
+          set: approved,
+          updated_at: approved ? new Date().toISOString() : null,
+          last8: approved ? 'abcd1234' : null,
+          signed_in: approved,
+          sign_in_available: true,
+        },
+      }),
+    );
+    await page.route('**/api/auth/github_token/sign_in', (route) =>
+      route.fulfill({
+        json: {
+          user_code: 'WDJB-MJHT',
+          verification_uri: 'https://github.com/login/device',
+          expires_in: 900,
+        },
+      }),
+    );
+
+    await page.goto(`${weaver.baseUrl}/settings`);
+    await page.getByRole('button', { name: 'Sign in to GitHub', exact: true }).click();
+    await expect(page.getByText('WDJB-MJHT')).toBeVisible();
+    await expect(
+      page.getByRole('link', { name: 'https://github.com/login/device' }),
+    ).toBeVisible();
+
+    approved = true;
+    await expect(page.getByText('Signed in to GitHub', { exact: false })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Sign in again', exact: true })).toBeVisible();
   });
 
   test('users see personal settings and diagnostics without admin controls', async ({

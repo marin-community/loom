@@ -236,6 +236,11 @@ const LOOM_MIGRATIONS: &[(i64, &str, &str)] = &[
         "session-notes",
         include_str!("../migrations/0046_session_notes.sql"),
     ),
+    (
+        47,
+        "github-sign-in",
+        include_str!("../migrations/0047_github_sign_in.sql"),
+    ),
 ];
 
 const LOOM_STREAM: Stream = Stream::new("loom_schema_migrations", LOOM_MIGRATIONS);

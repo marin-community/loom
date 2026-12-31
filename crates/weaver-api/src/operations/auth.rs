@@ -163,15 +163,16 @@ pub mod github_config {
 }
 
 pub mod github_token {
-    //! The caller's own GitHub personal-access token, injected into their
-    //! ordinary interactive sessions. Near write-only: no operation here ever
+    //! The caller's own GitHub credential for their ordinary interactive
+    //! sessions: a GitHub sign-in that Loom renews, or a pasted personal access
+    //! token. Near write-only: no operation here ever
     //! returns the full token value, only whether one is set and its last 8
     //! characters.
     pub(super) use super::prelude;
     pub mod get {
         use super::prelude::*;
 
-        /// Whether the caller has a personal GitHub token on file, and when it last
+        /// Whether the caller has a GitHub credential on file, and when it last
         /// changed.
         #[operation(id = "auth.github_token.get", actor = User, scope = Global, risk = Read,
                     cli = "auth github-token get")]
@@ -183,7 +184,7 @@ pub mod github_token {
     pub mod remove {
         use super::prelude::*;
 
-        /// Remove the caller's personal GitHub token.
+        /// Remove the caller's GitHub sign-in or personal GitHub token.
         #[operation(id = "auth.github_token.remove", actor = User, scope = Global, risk = Write,
                     cli = "auth github-token rm")]
         pub struct Input {}
@@ -207,6 +208,18 @@ pub mod github_token {
         }
 
         pub type Output = GithubTokenStatusView;
+    }
+
+    pub mod sign_in {
+        use super::prelude::*;
+
+        /// Sign in to GitHub with a one-time code. Enter the returned code at the
+        /// returned address; Loom then stores the sign-in and renews it.
+        #[operation(id = "auth.github_token.sign_in", actor = User, scope = Global, risk = Write,
+                    cli = "auth github-token sign-in")]
+        pub struct Input {}
+
+        pub type Output = GithubSignInView;
     }
 }
 
@@ -518,6 +531,7 @@ static OPERATIONS: &[&OperationSpec] = &[
     github_token::get::SPEC,
     github_token::set::SPEC,
     github_token::remove::SPEC,
+    github_token::sign_in::SPEC,
     github_config::get::SPEC,
     github_config::set::SPEC,
 ];

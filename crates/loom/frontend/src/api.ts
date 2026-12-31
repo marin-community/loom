@@ -438,11 +438,14 @@ export const validateRepoRevision = (cwd: string, revision: string) =>
 
 // --- Your GitHub token (per-user) ------------------------------------------
 
-/** Status of the signed-in user's Loom-stored GitHub PAT, including its last8. */
+/** Status of the signed-in user's Loom-stored GitHub credential, including its last8. */
 export interface GithubTokenStatus {
   set: boolean;
   updated_at: string | null;
   last8: string | null;
+  /** A GitHub sign-in that Loom renews, rather than a pasted PAT. */
+  signed_in: boolean;
+  sign_in_available: boolean;
 }
 
 export const getMyGithubToken = () => invokeOperation('auth.github_token.get', {});
@@ -451,7 +454,10 @@ export const getMyGithubToken = () => invokeOperation('auth.github_token.get', {
 export const setMyGithubToken = (token: string) =>
   invokeOperation('auth.github_token.set', { token });
 
-/** Remove the PAT; new sessions fall back to profile-approved GitHub App access. */
+/** Start a GitHub sign-in; the status reports it once the user enters the code. */
+export const signInToGithub = () => invokeOperation('auth.github_token.sign_in', {});
+
+/** Remove the GitHub credential; new sessions fall back to profile-approved GitHub App access. */
 export const deleteMyGithubToken = () => invokeOperation('auth.github_token.remove', {});
 
 interface RepoEnvEnvelope {

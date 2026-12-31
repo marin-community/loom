@@ -2877,14 +2877,28 @@ pub struct GithubConfigView {
     pub app_slug: String,
 }
 
-/// Whether the caller has a personal GitHub token on file, and when it last
-/// changed (`auth.github_token.get`/`.set`/`.remove`). The full value is
-/// never returned, only this status and the token's last 8 characters.
+/// Whether the caller has a GitHub credential on file, and when it last changed
+/// (`auth.github_token.get`/`.set`/`.remove`). The full value is never returned,
+/// only this status and the token's last 8 characters.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GithubTokenStatusView {
     pub set: bool,
     pub updated_at: Option<String>,
     pub last8: Option<String>,
+    /// Whether the credential is a GitHub sign-in, which Loom renews. `false`
+    /// for a pasted personal access token.
+    pub signed_in: bool,
+    /// Whether this Loom has a GitHub App client id, which sign-in needs.
+    pub sign_in_available: bool,
+}
+
+/// The code to enter on GitHub (`auth.github_token.sign_in`).
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GithubSignInView {
+    pub user_code: String,
+    pub verification_uri: String,
+    /// Seconds until the code expires.
+    pub expires_in: u64,
 }
 
 /// Result of `auth.tokens.revoke`.

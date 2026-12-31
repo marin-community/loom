@@ -47,6 +47,7 @@ pub fn bindings() -> Vec<CliBinding> {
         bind::<auth::github_token::get::Op>(),
         bind::<auth::github_token::remove::Op>(),
         bind::<auth::github_token::set::Op>(),
+        bind::<auth::github_token::sign_in::Op>(),
         bind::<auth::me::Op>(),
         bind::<auth::oauth_clients::create::Op>(),
         bind::<auth::oauth_clients::list::Op>(),

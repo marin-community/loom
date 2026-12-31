@@ -3,6 +3,7 @@
 pub mod github;
 pub mod github_app;
 pub mod github_manifest;
+pub mod github_sign_in;
 pub mod github_trigger;
 pub mod lifecycle;
 pub mod repo;

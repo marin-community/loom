@@ -161,10 +161,14 @@ async fn personal_github_token_is_self_service_and_write_only() {
         .json()
         .await
         .unwrap();
-    assert_eq!(
-        initial,
-        json!({ "set": false, "updated_at": null, "last8": null })
-    );
+    let unset = json!({
+        "set": false,
+        "updated_at": null,
+        "last8": null,
+        "signed_in": false,
+        "sign_in_available": false,
+    });
+    assert_eq!(initial, unset);
 
     let stored: Value = http
         .post(&set_endpoint)
@@ -195,14 +199,59 @@ async fn personal_github_token_is_self_service_and_write_only() {
         .unwrap();
     assert_eq!(deleted.status(), StatusCode::OK);
     let deleted: Value = deleted.json().await.unwrap();
-    assert_eq!(
-        deleted,
-        json!({ "set": false, "updated_at": null, "last8": null })
-    );
+    assert_eq!(deleted, unset);
     assert!(loom::user_token::get(&ts.state.db, "rjpower")
         .await
         .unwrap()
         .is_none());
+}
+
+/// Without any GitHub App, a session gets the current token of its creator's
+/// GitHub sign-in from the broker, including one renewed after launch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn session_broker_returns_the_creators_github_sign_in() {
+    let ts = TestServer::start().await;
+    let session = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({ "goal": "push", "cwd": ts.cwd(), "agent": "shell" }),
+        )
+        .await
+        .unwrap();
+    let id = session["id"].as_str().unwrap();
+    let stored = loom::session::get(&ts.state.db, id).await.unwrap().unwrap();
+    let session_token = loom::auth::create_session_token(
+        &ts.state.db,
+        stored.created_by.as_deref(),
+        id,
+        &stored.branch_id,
+    )
+    .await
+    .unwrap();
+
+    for token in ["first-token", "renewed-token"] {
+        let sign_in = loom::user_token::SignIn {
+            token: token.to_string(),
+            expires_at: weaver_core::db::iso_in_seconds(28_800).unwrap(),
+            refresh_token: "refresh".to_string(),
+        };
+        loom::user_token::set_sign_in(&ts.state.db, "rjpower", &sign_in)
+            .await
+            .unwrap();
+        let brokered: Value = reqwest::Client::new()
+            .post(url(&ts, "/api/permissions/github/token"))
+            .bearer_auth(&session_token)
+            .json(&json!({ "session": id, "repository": "acme/widgets" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(brokered["token"], token);
+    }
 }
 
 #[tokio::test]

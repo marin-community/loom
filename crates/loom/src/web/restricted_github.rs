@@ -41,6 +41,17 @@ pub(super) async fn github_token_operation(
             "restricted sessions may use only Loom's server-side GitHub tools",
         ));
     }
+    // GitHub itself limits a sign-in token to what the user and the App may do.
+    if let Some(username) = session.created_by.as_deref().filter(|_| {
+        crate::runtime::user_github_token_allowed(&session.class, session.policy_restricted)
+    }) {
+        if let Some(token) = crate::github_sign_in::token(&st.db, username)
+            .await
+            .map_err(|error| AppError::new(StatusCode::BAD_GATEWAY, error.to_string()))?
+        {
+            return Ok(GithubTokenView { token });
+        }
+    }
     let repositories = super::github_access::effective_repositories(&st.db, &session)
         .await
         .map_err(|error| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
