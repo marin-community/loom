@@ -1652,7 +1652,9 @@ async fn warm_session_is_re_adopted_across_restart_independent_of_auto_adopt() {
     );
 
     // Simulate the daemon being down: its terminal is gone, the row remains.
-    backend::kill_session(&warm.term_session).await.ok();
+    backend::kill_session_and_wait(&warm.term_session)
+        .await
+        .unwrap();
     assert!(
         !backend::has_session(&warm.term_session).await,
         "terminal is gone, as after a restart"
@@ -1660,7 +1662,8 @@ async fn warm_session_is_re_adopted_across_restart_independent_of_auto_adopt() {
 
     // The managed reconcile pass — the startup adopt for warm sessions — runs even
     // though `server.auto_adopt` is false, and recreates the terminal.
-    server::reconcile_managed_sessions(&state).await;
+    let pending = server::prepare_startup_adoptions(&state).await.unwrap();
+    loom::lifecycle::adopt_sessions(&state, pending).await;
     // Adoption recreates the SAME row's terminal; poll briefly for the async launch.
     let mut recreated = false;
     for _ in 0..40 {
@@ -1698,9 +1701,12 @@ async fn warm_session_is_re_adopted_across_restart_independent_of_auto_adopt() {
     );
 
     // Inverse: a warm session whose owner is gone is archived, not adopted.
-    backend::kill_session(&still.term_session).await.ok();
+    backend::kill_session_and_wait(&still.term_session)
+        .await
+        .unwrap();
     watch_store::delete(&state.db, &o.id).await.unwrap();
-    server::reconcile_managed_sessions(&state).await;
+    let pending = server::prepare_startup_adoptions(&state).await.unwrap();
+    loom::lifecycle::adopt_sessions(&state, pending).await;
     let orphaned = session_mod::get(&state.db, &warm_id)
         .await
         .unwrap()

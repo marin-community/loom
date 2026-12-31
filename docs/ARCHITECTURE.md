@@ -975,10 +975,19 @@ Both operations publish a durable `lifecycle_transition` (`archiving` or
 flight. REST detail/summary views expose these as `transition`; the SPA shows
 the stage and suppresses lifecycle actions until completion. Transition claims
 are atomic across overlapping server generations. A marker whose owner process
-is gone, or that has outlived `TRANSITION_STALE_SECS`, is abandoned: startup
-reconciles it before normal supervisor inventory runs, and the monitor
-reconciles it again on the retention cadence. Those passes judge the marker
-alone, so a marker this very process stamped is never stale to them: only an
+is gone, or that has outlived `TRANSITION_STALE_SECS`, is abandoned.
+Startup completes interrupted teardown and reattaches live relays before it
+serves HTTP. For each confirmed dead runtime selected for replacement, Loom
+revokes the previous session token before it accepts requests. A failed probe
+leaves the token intact.
+
+Loom serves HTTP during adoption so that agents can complete their startup
+callbacks. Interrupted adoptions keep their markers until the retry owns the
+lifecycle lock. They run before automatic adoption of ordinary and warm sessions.
+Periodic ACP repair and the monitor start after adoption. The monitor completes
+interrupted operations before each retention pass.
+
+The startup and monitor passes judge the marker alone. Only an
 operation that holds the lifecycle lock takes over a marker its own process
 left behind, because every owner holds that lock for the marker's whole life
 and a cancelled request or panicked operation drops the lock without clearing

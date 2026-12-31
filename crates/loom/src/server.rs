@@ -111,24 +111,6 @@ pub async fn run(addr: &str) -> Result<()> {
         launch_gate: crate::launch_gate::RepoLaunchGate::default(),
     };
 
-    // A process can exit between publishing a lifecycle transition and
-    // committing its stable status. Resume those durable operations before the
-    // ordinary supervisor inventory interprets their partial external state.
-    crate::lifecycle::reconcile_interrupted_transitions(&state).await;
-
-    // Detached supervisors outlive this control process. Before reattaching or
-    // adopting anything, remove only Loom-namespaced runtimes that have no
-    // durable session/active-reservation owner. This is the inverse of the
-    // monitor's missing-supervisor -> orphaned transition.
-    match session_manager::reconcile_supervisors(&state.db, &state.acp).await {
-        Ok(report) if !report.warnings.is_empty() => tracing::warn!(
-            warnings = report.warnings.len(),
-            "session resource reconciliation completed with warnings"
-        ),
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "initial session resource reconciliation failed"),
-    }
-
     let server_state = ServerState {
         pid: std::process::id(),
         addr: actual.to_string(),
@@ -147,15 +129,6 @@ pub async fn run(addr: &str) -> Result<()> {
         Err(e) => tracing::warn!("could not serialize server state: {e}"),
     }
 
-    // Re-attach to every ACP session whose relay supervisor outlived this loom
-    // restart, unconditionally (it is resuming supervision of a *live* agent, not
-    // adopting an orphan): without it the relay keeps spooling frames loom no
-    // longer journals. A dead relay is left for the monitor to mark `orphaned`,
-    // exactly as for a terminal session.
-    repair_acp_sessions(&state).await;
-
-    tracing::info!(addr = %actual, pid = std::process::id(), "loom started");
-    println!("loom listening on http://{actual}");
     let result = serve(state, listener).await;
 
     remove_state_if_ours(&path, std::process::id());
@@ -240,13 +213,31 @@ async fn repair_acp_sessions_loop(state: AppState) {
     }
 }
 
-/// Apply the two startup adopt policies. `server.auto_adopt` recreates every
-/// recoverable ordinary session's runtime. `watch.adopt_warm` recovers
-/// engine-managed (watch) sessions, so a watcher keeps its across-round memory
-/// even when ordinary sessions are deliberately left orphaned.
-async fn adopt_on_startup(state: AppState) {
+/// Complete teardown and reattach surviving relays before the first HTTP request.
+/// Return the sessions that must start a new runtime, with interrupted work first.
+pub async fn prepare_startup_adoptions(state: &AppState) -> Result<Vec<String>> {
+    let mut pending = crate::lifecycle::prepare_interrupted_transitions(state).await?;
+
+    // Detached supervisors outlive this control process. Before reattaching or
+    // adopting anything, remove only Loom-namespaced runtimes that have no
+    // durable session/active-reservation owner. This is the inverse of the
+    // monitor's missing-supervisor -> orphaned transition.
+    match session_manager::reconcile_supervisors(&state.db, &state.acp).await {
+        Ok(report) if !report.warnings.is_empty() => tracing::warn!(
+            warnings = report.warnings.len(),
+            "session resource reconciliation completed with warnings"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "initial session resource reconciliation failed"),
+    }
+
+    repair_acp_sessions(state).await;
     if config::get_bool(&state.db, "server.auto_adopt", config::DEFAULT_AUTO_ADOPT).await {
-        reconcile_sessions(&state).await;
+        for session in session_mod::list(&state.db).await? {
+            if session.managed_by.is_none() && needs_respawn(&session).await {
+                pending.push(session.id);
+            }
+        }
     }
     if config::get_bool(
         &state.db,
@@ -255,132 +246,59 @@ async fn adopt_on_startup(state: AppState) {
     )
     .await
     {
-        reconcile_managed_sessions(&state).await;
+        pending.extend(prepare_managed_sessions(state).await?);
     }
+
+    // A callback from the first agent can delay every subsequent adoption.
+    // Invalidate all predecessor tokens before HTTP can accept one of them.
+    for id in &pending {
+        crate::auth::revoke_session_tokens(&state.db, id).await?;
+    }
+    Ok(pending)
 }
 
-/// On startup, adopt every recoverable *ordinary* session whose terminal is gone.
-/// Engine-managed (warm) sessions are skipped here — they have their own adopt
-/// policy in [`reconcile_managed_sessions`], gated on `watch.adopt_warm`. A live
-/// ACP session was already re-attached by [`repair_acp_sessions`]; a dead-relay
-/// ACP session falls through to `web::adopt`, which respawns it via `session/load`.
-async fn reconcile_sessions(state: &AppState) {
-    let sessions = match session_mod::list(&state.db).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("auto-adopt: listing sessions failed: {e}");
-            return;
-        }
-    };
-    for session in sessions {
-        if session.managed_by.is_some() {
-            continue;
-        }
-        // A suspended session's missing supervisor is deliberate dormancy —
-        // adoption would undo the very memory saving suspend performed. Wake
-        // is the only thing that un-parks it.
-        if session_mod::is_suspended(&session.status) {
-            continue;
-        }
-        if session_mod::is_terminal(&session.status) {
-            continue;
-        }
-        if backend::has_session(&session.term_session).await {
-            continue;
-        }
-        let Ok(Some(branch)) = branch_mod::get(&state.db, &session.branch_id).await else {
-            continue;
-        };
-        match crate::lifecycle::adopt(state, &session, &branch).await {
-            Ok(()) => tracing::info!("auto-adopt: adopted session {}", session.id),
-            Err(e) => tracing::warn!("auto-adopt: could not adopt session {}: {}", session.id, e),
-        }
-    }
+async fn needs_respawn(session: &session_mod::Session) -> bool {
+    session.lifecycle_transition.is_none()
+        && !session_mod::is_terminal(&session.status)
+        && !session_mod::is_suspended(&session.status)
+        && backend::supervisor_state(&session.term_session).await == backend::SupervisorState::Gone
 }
 
-/// Reconcile engine-managed (warm) watch sessions on startup, independent
-/// of `server.auto_adopt`. For each managed session:
-///
-/// * its **owning watch is gone** (deleted) → the session is orphaned
-///   infrastructure with no owner, so it is **archived** (terminal killed, worktree
-///   removed), not adopted — it would never be surveyed or reused again;
-/// * otherwise, if it is **non-terminal and its terminal is gone** → it is
-///   **re-adopted** (terminal recreated, agent resumed) so the watcher resumes its
-///   across-round memory. Its session id (and the watch's
-///   `warm_session_id` linkage) is stable across the restart — adoption recreates
-///   terminal for the *same* row rather than spawning a new session.
-pub async fn reconcile_managed_sessions(state: &AppState) {
-    let sessions = match session_mod::list_managed(&state.db).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("warm-adopt: listing managed sessions failed: {e}");
-            return;
-        }
-    };
-    for session in sessions {
+/// A warm session keeps its watch identity across restarts. Archive it only
+/// when its owner is gone. A failed read leaves it for the next restart.
+async fn prepare_managed_sessions(state: &AppState) -> Result<Vec<String>> {
+    let mut pending = Vec::new();
+    for session in session_mod::list_managed(&state.db).await? {
         let Some(owner_id) = session.managed_by.as_deref() else {
             continue;
         };
-        // Distinguish "owner deleted" from "owner unreadable": only a definitive
-        // miss archives the warm session. A transient DB error leaves it intact —
-        // destroying a live watcher's session over a flaky read is far worse than
-        // deferring its recovery to the next restart.
-        let owner = match watch_store::get(&state.db, owner_id).await {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::warn!(
-                    "warm-adopt: reading owner of managed session {} failed, leaving it intact: {e}",
-                    session.id
-                );
-                continue;
+        match watch_store::get(&state.db, owner_id).await {
+            Ok(Some(_)) => {
+                if needs_respawn(&session).await {
+                    pending.push(session.id);
+                }
             }
-        };
-        let Ok(Some(branch)) = branch_mod::get(&state.db, &session.branch_id).await else {
-            continue;
-        };
-
-        // The owner is gone: this warm session is unreferenced infrastructure.
-        // Tear it down rather than leave it dangling.
-        if owner.is_none() {
-            if session_mod::is_terminal(&session.status) {
-                continue;
+            Ok(None) if !session_mod::is_terminal(&session.status) => {
+                let Some(branch) = branch_mod::get(&state.db, &session.branch_id).await? else {
+                    continue;
+                };
+                match crate::lifecycle::auto_archive(state, &session, &branch).await {
+                    Ok(Some(_)) => {
+                        tracing::info!(session = %session.id, "archived session without a watch")
+                    }
+                    Ok(None) => tracing::info!(session = %session.id, "automatic archive disabled"),
+                    Err(error) => {
+                        tracing::warn!(session = %session.id, %error, "warm-adopt: archive failed")
+                    }
+                }
             }
-            match crate::lifecycle::auto_archive(state, &session, &branch).await {
-                Ok(Some(_)) => tracing::info!(
-                    "warm-adopt: archived orphaned managed session {} (owner gone)",
-                    session.id
-                ),
-                Ok(None) => tracing::info!(
-                    "warm-adopt: automatic archive disabled for owner-less session {}",
-                    session.id
-                ),
-                Err(e) => tracing::warn!(
-                    "warm-adopt: could not archive managed session {}: {}",
-                    session.id,
-                    e
-                ),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(session = %session.id, %error, "warm-adopt: could not read owner")
             }
-            continue;
-        }
-
-        // The owner is alive: re-adopt a recoverable warm session whose terminal is
-        // gone, so the watcher resumes its across-round memory. A manually
-        // suspended session stays parked — its next delivered round wakes it.
-        if session_mod::is_terminal(&session.status) || session_mod::is_suspended(&session.status) {
-            continue;
-        }
-        if backend::has_session(&session.term_session).await {
-            continue;
-        }
-        match crate::lifecycle::adopt(state, &session, &branch).await {
-            Ok(()) => tracing::info!("warm-adopt: adopted managed session {}", session.id),
-            Err(e) => tracing::warn!(
-                "warm-adopt: could not adopt managed session {}: {}",
-                session.id,
-                e
-            ),
         }
     }
+    Ok(pending)
 }
 
 pub async fn serve(state: AppState, listener: TcpListener) -> Result<()> {
@@ -396,19 +314,24 @@ pub async fn serve(state: AppState, listener: TcpListener) -> Result<()> {
         Ok(_) => tracing::debug!("machine-local token ready"),
         Err(e) => tracing::warn!("could not prepare the machine-local token: {e}"),
     }
+    let pending = prepare_startup_adoptions(&state).await?;
+    let actual = listener.local_addr()?;
+    tracing::info!(addr = %actual, pid = std::process::id(), "loom started");
+    println!("loom listening on http://{actual}");
     // Discover each installed harness's models in the background. Serving and
     // launch never wait on this; the picker reads whatever rows already exist.
     weaver_core::spawn_boxed(Box::pin(crate::catalog::run(
         state.db.clone(),
         opencode_credentials,
     )));
-    weaver_core::spawn_boxed(Box::pin(monitor::run(state.clone())));
-    weaver_core::spawn_boxed(Box::pin(repair_acp_sessions_loop(state.clone())));
-    // A resuming agent calls back into this server: Claude's `SessionStart` hook
-    // must get its answer before the agent finishes its handshake. Adoption
-    // therefore runs beside the HTTP server; awaiting it here would deadlock
-    // each session until its setup timeout.
-    weaver_core::spawn_boxed(Box::pin(adopt_on_startup(state.clone())));
+    // HTTP must answer SessionStart during adoption. Delay retention and
+    // periodic repair so neither can take a session from its startup owner.
+    let startup = state.clone();
+    weaver_core::spawn_boxed(Box::pin(async move {
+        crate::lifecycle::adopt_sessions(&startup, pending).await;
+        weaver_core::spawn_boxed(monitor::run(startup.clone()));
+        repair_acp_sessions_loop(startup).await;
+    }));
     weaver_core::spawn_boxed(Box::pin(reap_expired_github_authorizations(state.clone())));
     weaver_core::spawn_boxed(Box::pin(session_manager::run(
         state.db.clone(),

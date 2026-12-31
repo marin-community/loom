@@ -1891,8 +1891,8 @@ async fn op_launches_resolve(
 
 async fn op_adopt(context: OperationContext, input: ops::adopt::Input) -> ApiResult<SessionView> {
     let st = &context.state;
-    let (session, branch) = require_session(&st.db, &input.session).await?;
-    adopt(st, &session, &branch).await?;
+    let (session, _) = require_session(&st.db, &input.session).await?;
+    adopt(st, &session.id).await?;
     let (session, branch) = require_session(&st.db, &session.id).await?;
     session_view(&st.db, &session, &branch).await
 }

@@ -6838,26 +6838,44 @@ async fn acp_new_and_load_forward_additional_directories() {
     }
 }
 
-/// A server that starts with `server.auto_adopt` answers HTTP while it adopts:
-/// the resuming agent calls Loom before it completes `session/load`.
-#[serial]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn startup_adoption_serves_the_resuming_agent() {
-    let ts = TestServer::start().await;
-    seed_acp_agent(&ts, "fakeacp").await;
-    let created = rest_create(&ts, "fakeacp", "say:before restart").await;
-    let id = created["id"].as_str().unwrap().to_string();
-    poll_chat(&ts, &id, Duration::from_secs(15), |blocks| {
+async fn orphan_acp_session(ts: &TestServer) -> Value {
+    seed_acp_agent(ts, "fakeacp").await;
+    let created = rest_create(ts, "fakeacp", "say:before restart").await;
+    let id = created["id"].as_str().unwrap();
+    poll_chat(ts, id, Duration::from_secs(15), |blocks| {
         blocks.iter().any(|b| b["kind"] == "turn_end")
     })
     .await;
-
-    // The machine restarted: the driver and the relay are gone.
-    assert!(ts.state.acp.stop(&id), "a task was running");
-    backend::kill_session(created["term_session"].as_str().unwrap())
+    assert!(ts.state.acp.stop(id));
+    backend::kill_session_and_wait(created["term_session"].as_str().unwrap())
         .await
-        .ok();
-    assert!(session_mod::mark_orphaned(&ts.state.db, &id).await.unwrap());
+        .unwrap();
+    assert!(session_mod::mark_orphaned(&ts.state.db, id).await.unwrap());
+    created
+}
+
+/// Use the new listener for the agent callback and all subsequent requests.
+async fn restart_for_adoption(ts: &mut TestServer) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    ts.addr = listener.local_addr().unwrap();
+    ts.state.ctx.addr = ts.addr.to_string();
+    ts.state.acp = acp::AcpRegistry::new();
+    ts.client = weaver_api::Client::new(format!("http://{}", ts.addr));
+    tokio::spawn(loom::server::serve(ts.state.clone(), listener));
+    tokio::time::timeout(Duration::from_secs(15), ts.client.get("/api/health"))
+        .await
+        .expect("startup must serve HTTP before adoption finishes")
+        .unwrap();
+}
+
+/// The first request must reject the previous token even if adoption cannot start.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_adoption_serves_the_resuming_agent() {
+    let mut ts = TestServer::start().await;
+    let dead = orphan_acp_session(&ts).await;
+    let id = dead["id"].as_str().unwrap();
+    let live = rest_create(&ts, "fakeacp", "say:still here").await;
 
     weaver_core::config::apply(
         &ts.state.db,
@@ -6865,17 +6883,122 @@ async fn startup_adoption_serves_the_resuming_agent() {
     )
     .await
     .unwrap();
-    let _calls_server = EnvVarSet::set("FAKE_ACP_LOAD_CALLS_SERVER", "1");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut restarted = ts.state.clone();
-    restarted.ctx.addr = listener.local_addr().unwrap().to_string();
-    let server = tokio::spawn(loom::server::serve(restarted, listener));
-
-    poll_view(&ts, &id, Duration::from_secs(15), |view| {
-        view["status"] == "running"
+    let mut credentials = Vec::new();
+    for (session, expected) in [
+        (&dead, reqwest::StatusCode::UNAUTHORIZED),
+        (&live, reqwest::StatusCode::OK),
+    ] {
+        let session_id = session["id"].as_str().unwrap();
+        let token = loom::auth::create_session_token(
+            &ts.state.db,
+            None,
+            session_id,
+            session["branch"]["id"].as_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        credentials.push((session_id, token, expected));
+    }
+    let permit = ts.state.launch_gate.acquire_session(id).await;
+    let _callback = EnvVarSet::set("FAKE_ACP_LOAD_CALLS_SERVER", "1");
+    restart_for_adoption(&mut ts).await;
+    let http = reqwest::Client::new();
+    for (session, token, expected) in credentials {
+        let response = http
+            .post(format!("{}/api/sessions/get", ts.client.base()))
+            .bearer_auth(token)
+            .json(&json!({ "session": session }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    drop(permit);
+    poll_view(&ts, id, Duration::from_secs(15), |view| {
+        view["status"] == "running" && view["transition"].is_null()
     })
     .await;
-    server.abort();
+}
+
+/// An interrupted probe must leave the session credential and recovery marker intact.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_preserves_ownership_after_a_failed_probe() {
+    let ts = TestServer::start().await;
+    let id = "uncertain";
+    make_session(&ts, id).await;
+    let session = session_mod::get(&ts.state.db, id).await.unwrap().unwrap();
+    let token = loom::auth::create_session_token(&ts.state.db, None, id, &session.branch_id)
+        .await
+        .unwrap();
+    crate::recover::plant_abandoned_transition(&ts, id, "adopting", "Resuming agent").await;
+
+    // The supervisor accepts connections but disconnects before it answers a ping.
+    let socket = tapestry::paths::socket_path(&session.term_session);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let supervisor = tokio::spawn(async move {
+        loop {
+            drop(listener.accept().await.unwrap());
+        }
+    });
+    let pending = loom::server::prepare_startup_adoptions(&ts.state)
+        .await
+        .unwrap();
+    supervisor.abort();
+    assert!(pending.is_empty());
+    assert!(loom::auth::lookup_token(&ts.state.db, &token)
+        .await
+        .unwrap()
+        .is_some());
+    let current = session_mod::get(&ts.state.db, id).await.unwrap().unwrap();
+    assert_eq!(current.lifecycle_transition.as_deref(), Some("adopting"));
+}
+
+/// An archive must finish before the adoption can wait for a callback.
+/// Interrupted adoption must resume even with automatic adoption off.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_finishes_archive_before_interrupted_adoption() {
+    let mut ts = TestServer::start().await;
+    let archive = rest_create(&ts, "shell", "archive me").await;
+    let archived_id = archive["id"].as_str().unwrap();
+    let dead = orphan_acp_session(&ts).await;
+    let id = dead["id"].as_str().unwrap();
+    crate::recover::plant_abandoned_transition(&ts, id, "adopting", "Resuming agent").await;
+    crate::recover::plant_abandoned_transition(&ts, archived_id, "archiving", "Stopping agent")
+        .await;
+
+    let permit = ts.state.launch_gate.acquire_session(id).await;
+    let _callback = EnvVarSet::set("FAKE_ACP_LOAD_CALLS_SERVER", "1");
+    restart_for_adoption(&mut ts).await;
+    let archived = session_mod::get(&ts.state.db, archived_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(archived.status, "archived");
+    let queued = session_mod::get(&ts.state.db, id).await.unwrap().unwrap();
+    assert_eq!(queued.lifecycle_transition.as_deref(), Some("adopting"));
+    drop(permit);
+
+    poll_view(&ts, id, Duration::from_secs(15), |view| {
+        view["status"] == "running" && view["transition"].is_null()
+    })
+    .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monitor_finishes_interrupted_adoption_before_retention() {
+    let ts = TestServer::start().await;
+    let dead = orphan_acp_session(&ts).await;
+    let id = dead["id"].as_str().unwrap();
+    crate::recover::plant_abandoned_transition(&ts, id, "adopting", "Resuming agent").await;
+    loom::lifecycle::reconcile_interrupted_transitions(&ts.state).await;
+    let resumed = session_mod::get(&ts.state.db, id).await.unwrap().unwrap();
+    assert_eq!(resumed.status, "running");
+    assert!(resumed.lifecycle_transition.is_none());
+    assert!(ts.state.acp.is_live(id));
 }
 
 /// K. Phase 7, adopt-after-the-flip: an orphaned *terminal* session whose
