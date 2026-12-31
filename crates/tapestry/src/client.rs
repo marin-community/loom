@@ -5,6 +5,7 @@
 //! interactive attach (the xterm bridge) uses [`Client::attach`], which splits
 //! the connection into an output stream + an input sink.
 
+use std::io::ErrorKind;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -46,24 +47,35 @@ impl Client {
         })
     }
 
-    /// Whether a supervisor is alive for `name` — connect and ping. A stale
-    /// socket file (no listener), a supervisor reporting a dead child, and one
-    /// that does not answer within [`CONTROL_TIMEOUT`] all read as not-alive:
-    /// a probe that cannot be answered is indistinguishable from a dead
-    /// supervisor to every caller that acts on the result.
-    pub async fn is_alive(name: &str) -> bool {
+    /// Return false for a missing listener or an exited child. A failed
+    /// probe leaves the runtime state unknown.
+    pub async fn probe(name: &str) -> Result<bool> {
         let probe = async {
-            let mut client = Self::connect(name).await.ok()?;
-            client.ping().await.ok()
+            let mut client = match Self::connect(name).await {
+                Ok(client) => client,
+                Err(error) => {
+                    let kind = error
+                        .downcast_ref::<std::io::Error>()
+                        .map(std::io::Error::kind);
+                    return match kind {
+                        Some(ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(false),
+                        _ => Err(error),
+                    };
+                }
+            };
+            Ok(client.ping().await?.alive)
         };
-        match tokio::time::timeout(CONTROL_TIMEOUT, probe).await {
-            Ok(Some(pong)) => pong.alive,
-            Ok(None) => false,
-            Err(_) => {
-                tracing::warn!(session = %name, "supervisor did not answer a liveness probe");
-                false
-            }
-        }
+        tokio::time::timeout(CONTROL_TIMEOUT, probe)
+            .await
+            .context("supervisor did not answer a liveness probe")?
+    }
+
+    /// Treat an unreachable supervisor as unavailable.
+    pub async fn is_alive(name: &str) -> bool {
+        Self::probe(name).await.unwrap_or_else(|error| {
+            tracing::warn!(session = %name, %error, "supervisor probe failed");
+            false
+        })
     }
 
     /// Ping: liveness + screen info.

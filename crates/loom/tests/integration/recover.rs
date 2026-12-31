@@ -457,7 +457,12 @@ async fn respawn_accepts_same_profile_lifetime_and_rejects_recreate() {
 /// killed server, or an archive that ran inside the session container it was
 /// tearing down. `begin_transition` stamps the running process, so the owner is
 /// rewritten afterwards.
-async fn plant_abandoned_transition(ts: &TestServer, id: &str, transition: &str, step: &str) {
+pub(super) async fn plant_abandoned_transition(
+    ts: &TestServer,
+    id: &str,
+    transition: &str,
+    step: &str,
+) {
     assert!(
         loom::session::begin_transition(&ts.state.db, id, transition, step)
             .await
@@ -665,16 +670,11 @@ async fn adopt_survives_a_dropped_caller() {
         .await
         .unwrap();
 
-    let (session, branch) = loom::session::with_branch(&ts.state.db, &id)
-        .await
-        .unwrap()
-        .unwrap();
-
     // Holding the lifecycle lock keeps the spawned task from finishing, so the
     // future is dropped while the operation is still in flight.
     let lifecycle = loom::runtime::LIFECYCLE_LOCK.lock().await;
     {
-        let adopt = loom::lifecycle::adopt(&ts.state, &session, &branch);
+        let adopt = loom::lifecycle::adopt(&ts.state, &id);
         tokio::pin!(adopt);
         // One poll spawns the server-owned task and parks on its result; leaving
         // this block then drops the future, exactly as a closed connection does.

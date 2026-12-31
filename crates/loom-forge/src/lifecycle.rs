@@ -1300,23 +1300,19 @@ pub async fn raise_attention(st: &AppState, session: &session_mod::Session, why:
     .await;
 }
 
-/// Finish every lifecycle transition whose owner can no longer finish it.
-///
-/// A process can exit between publishing a transition and committing its stable
-/// status — a killed server, a rolling restart, or an operation running inside
-/// the very session container it tears down. The marker it leaves behind refuses
-/// both archive and adopt, so this runs at startup *and* on the monitor's
-/// retention cadence: a session must never need a server restart to become
-/// operable again.
+/// Finish abandoned operations before the monitor applies retention rules.
 pub async fn reconcile_interrupted_transitions(state: &AppState) {
-    let sessions = match session_mod::list(&state.db).await {
-        Ok(sessions) => sessions,
-        Err(error) => {
-            tracing::warn!(%error, "transition recovery: listing sessions failed");
-            return;
-        }
-    };
-    for session in sessions {
+    match prepare_interrupted_transitions(state).await {
+        Ok(ids) => adopt_sessions(state, ids).await,
+        Err(error) => tracing::warn!(%error, "transition recovery: listing sessions failed"),
+    }
+}
+
+/// Finish interrupted operations that can run before HTTP starts.
+/// Keep each pending adoption marker until the retry owns the lifecycle lock.
+pub async fn prepare_interrupted_transitions(state: &AppState) -> Result<Vec<String>> {
+    let mut pending = Vec::new();
+    for session in session_mod::list(&state.db).await? {
         let Some(transition) = session.lifecycle_transition.as_deref() else {
             continue;
         };
@@ -1352,7 +1348,11 @@ pub async fn reconcile_interrupted_transitions(state: &AppState) {
                 }
             }
             "adopting" => {
-                if backend::has_session(&session.term_session).await {
+                let supervisor = backend::supervisor_state(&session.term_session).await;
+                if supervisor == backend::SupervisorState::Unknown {
+                    continue;
+                }
+                if supervisor == backend::SupervisorState::Live {
                     let status = agent::initial_status(&state.db, &session.agent_kind).await;
                     if let Err(error) = session_mod::complete_interrupted_transition(
                         &state.db,
@@ -1369,30 +1369,7 @@ pub async fn reconcile_interrupted_transitions(state: &AppState) {
                         tracing::warn!(session = %session.id, %error, "transition recovery: could not reopen session channel");
                     }
                 } else if std::path::Path::new(&session.work_dir).exists() {
-                    match session_mod::clear_interrupted_transition(
-                        &state.db,
-                        &session.id,
-                        "adopting",
-                    )
-                    .await
-                    {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            tracing::warn!(session = %session.id, "transition recovery: adoption marker changed before release");
-                            continue;
-                        }
-                        Err(error) => {
-                            tracing::warn!(session = %session.id, %error, "transition recovery: could not release adoption marker");
-                            continue;
-                        }
-                    }
-                    if let Err(error) = adopt(state, &session, &branch).await {
-                        tracing::warn!(session = %session.id, %error, "transition recovery: adoption failed");
-                    } else if let Err(error) =
-                        crate::channels::reopen_session_channel(&state.db, &session.id).await
-                    {
-                        tracing::warn!(session = %session.id, %error, "transition recovery: could not reopen session channel");
-                    }
+                    pending.push(session.id);
                 } else if session.status == "created" {
                     // Recovery had not rebuilt its worktree yet (or adoption
                     // lost it externally). The branch/history still make this
@@ -1517,6 +1494,17 @@ pub async fn reconcile_interrupted_transitions(state: &AppState) {
             other => {
                 tracing::warn!(session = %session.id, transition = other, "transition recovery: unknown transition left intact");
             }
+        }
+    }
+    Ok(pending)
+}
+
+/// Resume queued sessions in order while the server answers agent callbacks.
+pub async fn adopt_sessions(state: &AppState, ids: Vec<String>) {
+    for id in ids {
+        match adopt(state, &id).await {
+            Ok(()) => tracing::info!(session = %id, "adopted session"),
+            Err(error) => tracing::warn!(session = %id, %error, "could not adopt session"),
         }
     }
 }
@@ -1950,9 +1938,9 @@ pub async fn require_resume_capacity(
 /// suspend, wake, and handoff: a client disconnecting mid-adopt must not cancel
 /// a respawn whose marker is already stamped, because this process owns that
 /// marker and no reconciliation can tell it apart from live work.
-pub async fn adopt(st: &AppState, session: &Session, _branch: &Branch) -> Result<()> {
+pub async fn adopt(st: &AppState, session_id: &str) -> Result<()> {
     let st = st.clone();
-    let session_id = session.id.clone();
+    let session_id = session_id.to_owned();
     let (result_tx, result_rx) = oneshot::channel();
     weaver_core::spawn_boxed(Box::pin(async move {
         let result = adopt_locked(&st, &session_id).await;
@@ -1981,6 +1969,7 @@ async fn adopt_locked(st: &AppState, session_id: &str) -> Result<()> {
     else {
         return Err(anyhow!("session not found"));
     };
+    let interrupted = current_session.lifecycle_transition.as_deref() == Some("adopting");
     let refreshed = release_abandoned_transition_locked(&st.db, &current_session).await?;
     let session = &refreshed;
     let branch = &current_branch;
@@ -2080,6 +2069,12 @@ async fn adopt_locked(st: &AppState, session_id: &str) -> Result<()> {
         .await
     }
     .await;
+    // Recovery of an archived session also restores its channel.
+    if interrupted && result.is_ok() {
+        if let Err(error) = crate::channels::reopen_session_channel(&st.db, session_id).await {
+            tracing::warn!(session = %session_id, %error, "transition recovery: could not reopen session channel");
+        }
+    }
     let cleared = session_mod::clear_transition(&st.db, &session.id, "adopting").await;
     match (result, cleared) {
         (Ok(()), Ok(true)) => Ok(()),

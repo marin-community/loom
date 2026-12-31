@@ -66,6 +66,25 @@ pub async fn has_session(name: &str) -> bool {
     tapestry::Client::is_alive(name).await
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SupervisorState {
+    Live,
+    Gone,
+    Unknown,
+}
+
+/// Only a confirmed runtime loss permits startup to revoke its credentials.
+pub async fn supervisor_state(name: &str) -> SupervisorState {
+    match tapestry::Client::probe(name).await {
+        Ok(true) => SupervisorState::Live,
+        Ok(false) => SupervisorState::Gone,
+        Err(error) => {
+            tracing::warn!(session = %name, %error, "could not confirm runtime loss");
+            SupervisorState::Unknown
+        }
+    }
+}
+
 /// The delegated cgroup-v2 subtree sessions confine themselves under. Created
 /// and chowned to the loom user at container boot by `loom-cgroup-init` (see
 /// the Dockerfile); absent (the normal case outside the standalone deploy)
