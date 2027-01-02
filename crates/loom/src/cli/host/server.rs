@@ -202,12 +202,20 @@ pub(crate) async fn spawn_server() -> Result<()> {
     drop(child);
 
     let base = format!("http://{addr}");
-    if wait_for_health(&base, true, std::time::Duration::from_secs(10)).await {
+    // The server deliberately delays its HTTP bind behind the first-boot
+    // catalogue gate: on a cold install it legally takes up to
+    // `GATE_TIMEOUT` (60s) for the parallel harness probes before the port
+    // even opens. Budget for the gate plus a margin for the bind and the
+    // health probe itself, so the CLI does not report failure while the
+    // server is correctly still waiting on probes.
+    let startup_budget = crate::catalog::GATE_TIMEOUT + std::time::Duration::from_secs(30);
+    if wait_for_health(&base, true, startup_budget).await {
         println!("loom started at {base}");
         Ok(())
     } else {
         bail!(
-            "loom did not come up within 10s — check the log at {}",
+            "loom did not come up within {}s — check the log at {}",
+            startup_budget.as_secs(),
             log_path.display()
         )
     }

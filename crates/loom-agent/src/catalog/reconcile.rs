@@ -4,6 +4,7 @@
 //! pass keeps its progress and the next boot's incremental scope finishes it.
 //! A failed probe leaves whatever rows already exist (stale-if-present).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -36,6 +37,91 @@ pub enum Trigger {
 const REFRESH_AGE: chrono::Duration = chrono::Duration::days(7);
 const BOOTSTRAP_INITIAL: Duration = Duration::from_secs(2);
 const BOOTSTRAP_CAP: Duration = Duration::from_secs(15 * 60);
+
+/// How long [`first_boot_gate`] waits for its parallel probes before the
+/// HTTP port opens anyway. The probes are not stopped on fall-through —
+/// they finish in the background. Callers that wait for the server's port
+/// (the CLI's daemonized-start health wait) must budget for this delay,
+/// so it is exported as the ceiling a boot can legally take.
+pub const GATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether [`first_boot_gate`] already ran this process's boot probes, so
+/// [`run`] skips its own boot pass.
+static FIRST_BOOT_PROBES_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Tests reset the process-global done mark so each gate test observes its
+/// own run.
+#[cfg(test)]
+fn reset_first_boot_gate_for_test() {
+    FIRST_BOOT_PROBES_DONE.store(false, Ordering::Release);
+}
+
+/// The first-boot catalogue gate, run before the HTTP port opens.
+///
+/// On a database with no catalogue rows at all (a fresh install), probe every
+/// installed harness in parallel so a first visit renders a populated picker
+/// instead of an empty one — builtins ship no static model lists. The overall
+/// wait is capped at [`GATE_TIMEOUT`]: on fall-through the port opens with a
+/// warning and the probes finish in the background, each harness's bootstrap
+/// retry loop still fetching whatever is missing.
+///
+/// Returns whether the probes ran; when they did, [`run`] skips its own boot
+/// pass. The Opencode credential payload is imported first so the probes see
+/// whatever the operator declared for this boot — and so a normal restart,
+/// which does not gate, still gets its import from the caller's perspective.
+pub async fn first_boot_gate(db: &Db, opencode_credentials: Option<String>) -> bool {
+    if disabled() {
+        return false;
+    }
+    // The switch gates provisioning too: a test server must not touch the
+    // host's real credential store.
+    super::provision::import_opencode_credentials(db, opencode_credentials.as_deref()).await;
+    first_boot_gate_with(db, installed_harnesses().await, GATE_TIMEOUT).await
+}
+
+/// [`first_boot_gate`] over an explicit harness set and cap, so tests drive
+/// the gating condition, the fall-through, and the done mark without needing
+/// an installed harness or a real 60-second wait.
+async fn first_boot_gate_with(db: &Db, harnesses: Vec<String>, cap: Duration) -> bool {
+    if harnesses.is_empty() {
+        return false;
+    }
+    for harness in &harnesses {
+        if !store::list(db, harness)
+            .await
+            .unwrap_or_default()
+            .is_empty()
+        {
+            // Some harness already has a catalogue: a normal restart, where
+            // the background boot pass refreshes as before.
+            return false;
+        }
+    }
+    let mut probes = tokio::task::JoinSet::new();
+    for harness in harnesses {
+        let db = db.clone();
+        probes.spawn(async move {
+            if let Err(error) =
+                reconcile_harness(&db, &harness, Some(Scope::Full), Trigger::Boot).await
+            {
+                tracing::warn!(harness = %harness, %error, "first-boot catalogue probe failed");
+            }
+        });
+    }
+    let drained = async { while probes.join_next().await.is_some() {} };
+    if tokio::time::timeout(cap, drained).await.is_err() {
+        tracing::warn!(
+            timeout = ?cap,
+            "first-boot catalogue probes still running; opening the port and letting them finish in the background"
+        );
+    } else {
+        tracing::info!("first-boot catalogue probes finished; opening the port");
+    }
+    // On fall-through the probes are detached, not stopped.
+    probes.detach_all();
+    FIRST_BOOT_PROBES_DONE.store(true, Ordering::Release);
+    true
+}
 
 pub fn scope_for(rows: &[CatalogRow], version: &str, fingerprint: &str, stale: bool) -> Scope {
     let fetched: Vec<_> = rows
@@ -194,21 +280,12 @@ fn models_to_fetch(
 }
 
 pub async fn credential_fingerprint(db: &Db, harness: &str) -> String {
-    let keys: &[&str] = match harness {
-        "cursor-agent" => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
-        // A credential rotation is applied by the boot import and by the
-        // per-pass list/prune; the payload itself is stripped from the
-        // environment before this runs, so it cannot be fingerprinted here.
-        "opencode" => &["OPENCODE_CONFIG_CONTENT"],
-        "claude" => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
-        "codex" => &["OPENAI_API_KEY"],
-        "antigravity" => &[
-            "GEMINI_API_KEY",
-            "GOOGLE_CLOUD_PROJECT",
-            "GOOGLE_CLOUD_LOCATION",
-        ],
-        _ => &[],
-    };
+    // A credential rotation is applied by the boot import and by the
+    // per-pass list/prune; the payload itself is stripped from the
+    // environment before this runs, so it cannot be fingerprinted here.
+    let keys: &[&str] = crate::harnesses::for_kind_str(harness)
+        .map(|harness| harness.credentials())
+        .unwrap_or(&[]);
     let stored = crate::agent_env::pairs(db).await.unwrap_or_default();
     let mut material = String::new();
     for key in keys {
@@ -238,7 +315,9 @@ pub async fn run(db: Db) {
     if disabled() {
         return;
     }
-    if let Err(error) = pass(&db, Trigger::Boot).await {
+    if FIRST_BOOT_PROBES_DONE.load(Ordering::Acquire) {
+        // The first-boot gate already ran this process's boot probes.
+    } else if let Err(error) = pass(&db, Trigger::Boot).await {
         tracing::warn!(%error, "catalogue boot reconcile failed");
     }
     loop {
@@ -460,6 +539,128 @@ mod tests {
     use crate::acp::probe::{Handshake, ListedModel, ScriptedSession};
     use serde_json::json;
     use std::collections::HashMap;
+
+    /// Save each named variable's previous value, apply the test's override
+    /// (`None` removes it), and restore everything on drop — serial tests
+    /// mutate process state.
+    struct TestEnv {
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl TestEnv {
+        fn set(overrides: &[(&'static str, Option<&str>)]) -> Self {
+            let mut previous = Vec::new();
+            for (name, value) in overrides {
+                previous.push((*name, std::env::var_os(name)));
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            for (name, value) in self.previous.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_gate_stays_off_when_the_catalogue_is_disabled() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let previous = std::env::var_os("LOOM_CATALOG_DISABLED");
+        std::env::set_var("LOOM_CATALOG_DISABLED", "1");
+        assert!(!first_boot_gate(&db, None).await);
+        match previous {
+            Some(value) => std::env::set_var("LOOM_CATALOG_DISABLED", value),
+            None => std::env::remove_var("LOOM_CATALOG_DISABLED"),
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_gate_yields_to_an_existing_catalogue() {
+        reset_first_boot_gate_for_test();
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let previous = std::env::var_os("LOOM_CATALOG_DISABLED");
+        std::env::remove_var("LOOM_CATALOG_DISABLED");
+        // Any stored row means a normal restart, not a first boot: the gate
+        // must return without probing anything. The harness set is injected
+        // so the row check actually runs, whatever is installed on the host.
+        store::note_listed(&db, "claude", "some-model", "Some model")
+            .await
+            .unwrap();
+        assert!(
+            !first_boot_gate_with(&db, vec!["claude".to_string()], Duration::from_secs(5)).await
+        );
+        assert!(
+            !FIRST_BOOT_PROBES_DONE.load(Ordering::Acquire),
+            "the gate must not mark the boot pass done when it yielded"
+        );
+        match previous {
+            Some(value) => std::env::set_var("LOOM_CATALOG_DISABLED", value),
+            None => std::env::remove_var("LOOM_CATALOG_DISABLED"),
+        }
+    }
+
+    /// The gate's probes are real catalogue probes: they run against whatever
+    /// adapter command the harness resolves, so point claude's adapter at a
+    /// command that dies instantly and assert the gate still runs, drains,
+    /// and marks the boot pass done for an empty catalogue.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_gate_probes_an_empty_catalogue_and_marks_the_boot_pass_done() {
+        reset_first_boot_gate_for_test();
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let _env = TestEnv::set(&[
+            ("LOOM_CATALOG_DISABLED", None),
+            ("WEAVER_CLAUDE_ACP_CMD", Some("false")),
+            ("LOOM_ACP_REQUEST_TIMEOUT_MS", Some("500")),
+        ]);
+        assert!(
+            first_boot_gate_with(&db, vec!["claude".to_string()], Duration::from_secs(5)).await
+        );
+        assert!(
+            FIRST_BOOT_PROBES_DONE.load(Ordering::Acquire),
+            "a gate that ran its probes marks the boot pass done"
+        );
+    }
+
+    /// The 60-second cap is an overall budget, not a probe lifetime: a probe
+    /// that outlives it must not stop — the gate falls through, the port
+    /// opens, and the probe finishes in the background.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_gate_falls_through_its_cap_and_leaves_the_probe_running() {
+        reset_first_boot_gate_for_test();
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let _env = TestEnv::set(&[
+            ("LOOM_CATALOG_DISABLED", None),
+            // An adapter that never speaks: the probe outlives any small cap.
+            ("WEAVER_CLAUDE_ACP_CMD", Some("sleep 30")),
+            ("LOOM_ACP_REQUEST_TIMEOUT_MS", Some("500")),
+        ]);
+        let start = std::time::Instant::now();
+        assert!(
+            first_boot_gate_with(&db, vec!["claude".to_string()], Duration::from_millis(150)).await
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the cap bounds the gate's wait, not the probe's lifetime"
+        );
+        assert!(
+            FIRST_BOOT_PROBES_DONE.load(Ordering::Acquire),
+            "a gate that fell through still marks the boot pass done"
+        );
+    }
 
     fn fetched(version: &str) -> store::CatalogRow {
         store::CatalogRow {
